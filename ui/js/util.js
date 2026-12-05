@@ -151,8 +151,10 @@ export function copyText(t) {
 }
 
 // ---------------------------------------------------------------- bildirim / pencere / menü
-export function toast(text, kind = '', ms = 4200) {
-  const t = h('div', { class: `toast ${kind}` }, text);
+export function toast(text, kind = '', ms = 4200, onclick = null) {
+  const t = h('div', { class: `toast ${kind}${onclick ? ' link' : ''}` }, text);
+  // Tıklanabilir bildirim (ör. "başka sohbette onay gerekiyor" → o sohbeti aç).
+  if (onclick) t.addEventListener('click', () => { t.remove(); onclick(); });
   document.getElementById('toasts').append(t);
   setTimeout(() => t.remove(), ms);
 }

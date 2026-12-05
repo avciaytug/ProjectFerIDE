@@ -23,6 +23,17 @@ pub struct SessionMeta {
     pub message_count: usize,
     pub turns: u32,
     pub pinned: bool,
+    /// Sohbeti FerIDE dışından başlatan istemci (ör. "claude-code": MCP sunucusu üzerinden). Arayüzde gösterilir.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+/// Ajanın bir turda değiştirdiği dosya (kontrol noktasından).
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ChangedFile {
+    pub path: PathBuf,
+    /// Dosya o turdan önce yoktu (ajan oluşturdu).
+    pub created: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -241,6 +252,16 @@ impl Sessions {
         v
     }
 
+    /// Bir turda ajanın dosya araçlarıyla değiştirdiği dosyalar (değişiklik sırasıyla).
+    pub fn changed_files(&self, id: &str, turn: u32) -> Vec<ChangedFile> {
+        let Ok(d) = self.dir(id) else { return vec![] };
+        let entries: Vec<CheckpointEntry> = std::fs::read(d.join("checkpoints").join(turn.to_string()).join("manifest.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        entries.into_iter().map(|e| ChangedFile { path: e.path, created: e.backup.is_none() }).collect()
+    }
+
     /// Belirtilen turdan itibaren ajanın yaptığı tüm dosya değişikliklerini geri alır.
     pub fn revert_from(&self, id: &str, turn: u32) -> anyhow::Result<Vec<PathBuf>> {
         let d = self.dir(id)?;
@@ -308,6 +329,13 @@ mod tests {
         std::fs::write(&newf, "oluşturuldu").unwrap();
         s.checkpoint_file(&m.id, 2, &f).unwrap();
         std::fs::write(&f, "yine değişti").unwrap();
+
+        assert_eq!(
+            s.changed_files(&m.id, 1),
+            vec![ChangedFile { path: f.clone(), created: false }, ChangedFile { path: newf.clone(), created: true }]
+        );
+        assert_eq!(s.changed_files(&m.id, 2).len(), 1);
+        assert!(s.changed_files(&m.id, 3).is_empty());
 
         let restored = s.revert_from(&m.id, 1).unwrap();
         assert_eq!(restored.len(), 2);

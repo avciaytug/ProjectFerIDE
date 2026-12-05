@@ -11,10 +11,11 @@ pub mod edit;
 pub mod oscmd;
 pub mod permissions;
 pub mod prompt;
+pub mod report;
 pub mod tools;
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -43,6 +44,37 @@ pub struct Run {
     pub voice: bool,
     /// Turun toplam token kullanımı (`done` olayında ve kayıtlı mesajda gösterilir).
     pub usage: Mutex<UsageTotals>,
+    /// Kullanıcının yanıtını bekleyen onay kartları (`approval` olayındaki veri, `id` dahil). Sohbeti sonradan açan
+    /// arayüz ve MCP raporu bunları buradan görür.
+    pub pending: Mutex<Vec<Value>>,
+    /// MCP raporuyla istemciye bildirilmiş onay kartlarının kimlikleri: istemcinin beklemesi aynı onay için tekrar
+    /// kesilmez, henüz bildirilmemiş bir onay ise beklemeyi hemen bitirir.
+    pub reported: Mutex<HashSet<String>>,
+}
+
+/// Bitmiş bir turun sonucu. Yalnızca bellekte tutulur (MCP raporu ajanın neden durduğunu buradan söyler).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Outcome {
+    pub turn: u32,
+    /// completed | error | cancelled | loop | max_steps | length
+    pub reason: String,
+    pub error: Option<String>,
+    pub seconds: f64,
+    pub steps: u32,
+}
+
+/// Yeni bir tur için seçenekler.
+#[derive(Default)]
+pub struct StartOptions {
+    /// Var olan oturum; verilmezse yeni oturum açılır.
+    pub session: Option<String>,
+    pub text: String,
+    pub images: Vec<String>,
+    pub voice: bool,
+    /// Yeni oturumun çalışma klasörü (verilmezse FerIDE'de seçili çalışma alanı). Var olan oturumda kullanılmaz.
+    pub workspace: Option<PathBuf>,
+    /// Yeni oturumu başlatan istemci (ör. "claude-code").
+    pub origin: Option<String>,
 }
 
 /// Bir kullanıcı turunun (tüm model adımlarının) toplam token kullanımı.
@@ -136,43 +168,75 @@ fn emit(core: &Core, session: &str, kind: &str, mut data: Value) {
 
 /// Kullanıcı mesajıyla yeni bir tur başlatır (arka planda). Oturum yoksa oluşturur.
 pub fn start(core: &Arc<Core>, session_id: Option<String>, text: String, images: Vec<String>, voice: bool) -> anyhow::Result<String> {
+    start_with(core, StartOptions { session: session_id, text, images, voice, ..Default::default() }).map(|(sid, _)| sid)
+}
+
+/// `start` gibi; çalışma klasörü ve kaynak da verilebilir. Dönüş: oturum kimliği ve başlayan turun numarası.
+pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, u32)> {
     let settings = core.settings();
-    let session_id = match session_id.filter(|s| crate::sessions::valid_id(s)) {
-        Some(s) => s,
+    let session_id = match o.session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if !crate::sessions::valid_id(s) || core.sessions.meta(s).is_err() {
+                anyhow::bail!("FerIDE'de böyle bir oturum yok: {s}");
+            }
+            s.to_string()
+        }
         None => {
-            let ws = core.workspace();
-            core.sessions.create(Some(ws), settings.model.selected.as_ref().map(|p| crate::gguf::base_name(p)))?.id
+            let ws = o.workspace.unwrap_or_else(|| core.workspace());
+            let meta = core.sessions.create(Some(ws), settings.model.selected.as_ref().map(|p| crate::gguf::base_name(p)))?;
+            if o.origin.is_some() {
+                core.sessions.touch(&meta.id, |m| m.origin = o.origin.clone())?;
+            }
+            meta.id
         }
     };
-    if core.runs.lock().unwrap().contains_key(&session_id) {
-        anyhow::bail!("Bu sohbette ajan zaten çalışıyor. Durdurup tekrar deneyin.");
-    }
+    let turn = core.sessions.meta(&session_id).map(|m| m.turns + 1).unwrap_or(1);
     let run = Arc::new(Run {
         session_id: session_id.clone(),
         cancel: CancellationToken::new(),
         approvals: Mutex::new(HashMap::new()),
         started: Instant::now(),
-        voice,
+        voice: o.voice,
         usage: Mutex::new(UsageTotals::default()),
+        pending: Mutex::new(vec![]),
+        reported: Mutex::new(HashSet::new()),
     });
-    core.runs.lock().unwrap().insert(session_id.clone(), run.clone());
+    {
+        let mut runs = core.runs.lock().unwrap();
+        if runs.contains_key(&session_id) {
+            anyhow::bail!("Bu sohbette ajan zaten çalışıyor. Durdurup tekrar deneyin.");
+        }
+        runs.insert(session_id.clone(), run.clone());
+    }
     let core2 = Arc::clone(core);
     let sid = session_id.clone();
+    let (text, images) = (o.text, o.images);
     tokio::spawn(async move {
-        let res = run_turn(&core2, &run, text, images).await;
-        core2.runs.lock().unwrap().remove(&sid);
+        let res = run_turn(&core2, &run, text, images, turn).await;
         let (reason, error) = match res {
             Ok(r) => (r, None),
             Err(e) => ("error".to_string(), Some(e.to_string())),
         };
         let reason = if run.cancel.is_cancelled() && reason != "completed" { "cancelled".to_string() } else { reason };
         let usage = run.usage.lock().unwrap().clone();
+        let seconds = run.started.elapsed().as_secs_f64();
+        // Sonuç, tur "çalışıyor" listesinden çıkmadan önce yazılır: arada rapor isteyen sonucu bulabilsin.
+        core2.outcomes.lock().unwrap().insert(
+            sid.clone(),
+            Outcome { turn, reason: reason.clone(), error: error.clone(), seconds, steps: usage.steps },
+        );
+        core2.runs.lock().unwrap().remove(&sid);
         let usage = if usage.steps > 0 { serde_json::to_value(&usage).ok() } else { None };
         emit(&core2, &sid, "done", json!({
-            "reason": reason, "error": error, "seconds": run.started.elapsed().as_secs_f64(), "usage": usage, "voice": run.voice
+            "reason": reason, "error": error, "seconds": seconds, "usage": usage, "voice": run.voice
         }));
     });
-    Ok(session_id)
+    Ok((session_id, turn))
+}
+
+/// Sohbette yanıt bekleyen onay kartları (yalnızca ajan çalışıyorsa).
+pub fn pending_approvals(core: &Core, session_id: &str) -> Vec<Value> {
+    core.runs.lock().unwrap().get(session_id).map(|r| r.pending.lock().unwrap().clone()).unwrap_or_default()
 }
 
 pub fn stop(core: &Core, session_id: &str) -> bool {
@@ -209,13 +273,12 @@ fn user_message(text: &str, images: &[String]) -> Value {
     json!({"role": "user", "content": parts})
 }
 
-async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<String>) -> anyhow::Result<String> {
+async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<String>, turn: u32) -> anyhow::Result<String> {
     let sid = run.session_id.clone();
     let settings = core.settings();
     let meta = core.sessions.meta(&sid)?;
     let workspace = meta.workspace.clone().filter(|w| w.is_dir()).unwrap_or_else(|| core.workspace());
     let history = core.sessions.messages(&sid)?;
-    let turn = meta.turns + 1;
 
     // Kullanıcı mesajını hemen kaydet (model yüklenirken uygulama kapansa bile kaybolmaz).
     let umsg = user_message(&text, &images);
@@ -232,7 +295,8 @@ async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<St
             m.title = crate::util::truncate_end(text.lines().next().unwrap_or("Yeni sohbet").trim(), 60);
         }
     })?;
-    emit(core, &sid, "start", json!({"turn": turn, "title_needed": title_needed}));
+    // origin: turu başlatan istemci (ör. "claude-code"); arayüz başka sohbetteyse kullanıcıya haber verir.
+    emit(core, &sid, "start", json!({"turn": turn, "title_needed": title_needed, "origin": meta.origin}));
 
     let status = {
         let core = Arc::clone(core);
@@ -783,6 +847,7 @@ pub(crate) async fn approval(ctx: &ToolCtx, mut card: Value, timeout: std::time:
     let (tx, rx) = oneshot::channel();
     ctx.run.approvals.lock().unwrap().insert(id.clone(), tx);
     card["id"] = json!(id);
+    ctx.run.pending.lock().unwrap().push(card.clone());
     emit(&ctx.core, &ctx.session_id, "approval", card);
     let answer = tokio::select! {
         a = rx => a.unwrap_or(ApprovalAnswer::Deny(None)),
@@ -790,6 +855,7 @@ pub(crate) async fn approval(ctx: &ToolCtx, mut card: Value, timeout: std::time:
         _ = ctx.cancel.cancelled() => ApprovalAnswer::Deny(Some("Ajan durduruldu.".into())),
     };
     ctx.run.approvals.lock().unwrap().remove(&id);
+    ctx.run.pending.lock().unwrap().retain(|c| c["id"] != json!(id));
     emit(&ctx.core, &ctx.session_id, "approval_resolved", json!({"id": id, "answer": format!("{answer:?}")}));
     answer
 }

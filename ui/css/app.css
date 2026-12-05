@@ -447,8 +447,9 @@ mark { background: rgba(139, 123, 255, .28); color: inherit; border-radius: 3px;
 
 /* ------------------------------------------------------------ katmanlar */
 #toasts { position: fixed; right: 16px; bottom: 36px; display: flex; flex-direction: column; gap: 8px; z-index: 100; }
-.toast { background: var(--bg-3); border: 1px solid var(--line-2); border-left: 3px solid var(--accent); border-radius: 8px; padding: 9px 12px; box-shadow: var(--shadow); max-width: 420px; white-space: pre-wrap; animation: slidein .18s ease-out; }
+.toast { background: var(--bg-3); border: 1px solid var(--line-2); border-left: 3px solid var(--accent); border-radius: 8px; padding: 9px 12px; box-shadow: var(--shadow); max-width: 420px; white-space: pre-wrap; overflow-wrap: anywhere; animation: slidein .18s ease-out; }
 .toast.err { border-left-color: var(--err); } .toast.ok { border-left-color: var(--ok); } .toast.warn { border-left-color: var(--warn); }
+.toast.link { cursor: pointer; } .toast.link:hover { border-color: var(--accent); }
 @keyframes slidein { from { transform: translateY(8px); opacity: 0; } }
 .modal-back { position: fixed; inset: 0; background: rgba(5, 7, 12, .55); display: grid; place-items: center; z-index: 90; backdrop-filter: blur(2px); }
 .modal { background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: var(--shadow); width: min(560px, 92vw); max-height: 86vh; display: flex; flex-direction: column; }

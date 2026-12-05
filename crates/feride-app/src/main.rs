@@ -7,6 +7,7 @@
 //! `feride install`       kurulum sihirbazı (program ve veri klasörü seçimi)
 //! `feride uninstall`     FerIDE'yi kaldırır
 //! `feride update`        GitHub'daki yeni sürümü indirip kurar
+//! `feride mcp`           MCP sunucusu (stdio): Claude Code gibi istemciler açık FerIDE'ye iş verir
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -101,6 +102,9 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// MCP sunucusu (stdio): Claude Code gibi MCP istemcileri açık FerIDE'ye görev verir ve soru sorar.
+    /// İstemcinin yapılandırmasına komut olarak yazılır; elle çalıştırılmaz.
+    Mcp,
     /// Kurulum'daki yönetici adımı: FerIDE bunu kendisini yönetici olarak (UAC onayıyla) açarak çalıştırır.
     #[command(hide = true)]
     AdminSetup {
@@ -151,9 +155,9 @@ fn attach_console() {
     }
 }
 
-fn init_logging(paths: &Paths, to_stderr: bool) -> tracing_appender::non_blocking::WorkerGuard {
+fn init_logging(paths: &Paths, to_stderr: bool, file_name: &str) -> tracing_appender::non_blocking::WorkerGuard {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-    let file = tracing_appender::rolling::daily(paths.logs(), "feride.log");
+    let file = tracing_appender::rolling::daily(paths.logs(), file_name);
     let (nb, guard) = tracing_appender::non_blocking(file);
     let filter = EnvFilter::try_from_env("FERIDE_LOG").unwrap_or_else(|_| EnvFilter::new("info,hyper=warn,reqwest=warn"));
     let reg = tracing_subscriber::registry().with(filter).with(fmt::layer().with_writer(nb).with_ansi(false));
@@ -198,7 +202,9 @@ fn main() {
     // Alt süreçlerde (llama-server, ses motorları) Windows hata pencereleri açılmasın; hata çıkış koduna dönüşür.
     feride_core::winsec::suppress_error_dialogs();
     let cli = Cli::parse();
-    if cli.cmd.is_some() {
+    // MCP sunucusunun standart girdi/çıktısı istemciye bağlı borulardır: konsola bağlanılmaz, günlük yalnızca dosyaya.
+    let mcp = matches!(cli.cmd, Some(Cmd::Mcp));
+    if cli.cmd.is_some() && !mcp {
         attach_console();
     }
     if let Some(pid) = cli.restart_after {
@@ -236,7 +242,7 @@ fn main() {
         _ => {}
     }
     let paths = Paths::detect();
-    let _guard = init_logging(&paths, cli.cmd.is_some());
+    let _guard = init_logging(&paths, cli.cmd.is_some() && !mcp, if mcp { "feride-mcp.log" } else { "feride.log" });
     std::panic::set_hook(Box::new(|info| {
         tracing::error!("beklenmedik hata: {info}");
         eprintln!("FerIDE beklenmedik bir hatayla karşılaştı: {info}");
@@ -249,6 +255,21 @@ fn main() {
         Some(Cmd::Update { check }) => std::process::exit(rt.block_on(update_cmd(paths, check))),
         Some(Cmd::AdminSetup { .. }) => unreachable!("yukarıda işlendi"),
         Some(Cmd::Setup { ids }) => rt.block_on(setup(paths, ids)),
+        Some(Cmd::Mcp) => {
+            let cfg = feride_core::mcp_server::Config::detect(&paths);
+            tracing::info!("MCP sunucusu başladı; FerIDE aranacak veri klasörleri: {:?}", cfg.data_dirs);
+            let code = match rt.block_on(feride_core::mcp_server::serve_stdio(cfg)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    tracing::error!("MCP sunucusu: {e:#}");
+                    1
+                }
+            };
+            // Süren araç çağrıları beklenmez (FerIDE'deki görevler FerIDE'de sürer).
+            rt.shutdown_timeout(std::time::Duration::from_millis(500));
+            drop(_guard);
+            std::process::exit(code);
+        }
         Some(Cmd::Serve { port, listen, open }) => {
             let Some(_lock) = instance_lock(&paths) else {
                 eprintln!("FerIDE zaten çalışıyor.");

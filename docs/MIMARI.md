@@ -57,15 +57,54 @@ Amaç: her işletim sisteminde aynı davranan, kurulumu kendi yapan, çökmeye d
 | `hub` | Hugging Face arama, devam ettirilebilir indirme, SHA-256 doğrulama. |
 | `deps` | Bağımlılık tespiti ve kurulumu; yönetici isteyen işler **tek seferde** toplanır. |
 | `llm` | OpenAI uyumlu akışlı istemci; yerel araç çağrısı ayrıştırma (`<tool_call>`). |
-| `agent` | Ajan döngüsü, araçlar, izin katmanı, bağlam yönetimi (`context.rs`: sunucunun gerçek token sayısıyla ölçüm, görev içinde kısaltma/özet, geçmişi silmeyen `compaction` kaydı; Otomatik bağlamı büyütme/küçültme `Core::grow_context` / `shrink_context`), alt ajan, kontrol noktaları. |
+| `agent` | Ajan döngüsü, araçlar, izin katmanı, bağlam yönetimi (`context.rs`: sunucunun gerçek token sayısıyla ölçüm, görev içinde kısaltma/özet, geçmişi silmeyen `compaction` kaydı; Otomatik bağlamı büyütme/küçültme `Core::grow_context` / `shrink_context`), alt ajan, kontrol noktaları; `report.rs`: dışarıdan verilen görevlerin kısa raporu ve bekleme (`feride mcp`). |
 | `sessions` | JSONL oturum günlüğü, başlık, yapılacaklar, geri alma noktaları. |
 | `skills` | `SKILL.md` dosyaları tek doğru kaynak; veritabanı kopyası yok. |
 | `memory` | Aegis hafıza: SQLite + FTS5 (v5.3.8 deneyimleri taşınır). |
 | `mcp` | MCP stdio istemcisi: başlatma, araç listesi, çağrı, `roots`, `ping`. |
+| `mcp_server` | MCP stdio **sunucusu** (`feride mcp`): Claude Code gibi istemciler için açık FerIDE'ye bağlanan ince köprü (aşağıda). |
+| `ask` | Araçsız tek soru (`llm.ask`, MCP aracı `feride_sor`): dosyaları FerIDE okur (gizli dosyalar hariç), modele doğrudan gider. |
 | `voice` | İsteğe bağlı Python STT/TTS sunucularının denetimi; ses arayüzde çalınır. |
 | `terminal` | Gerçek terminal (ConPTY / PTY) + xterm.js. |
 | `fsops` | Gezgin, düzenleyici, arama ve git durumu için dosya işlemleri. |
 | `browser` | FerIDE'nin tarayıcısı, iki motor tek CDP diliyle: **gömülü** (Windows masaüstü; `embedded`: sekmeler pencerenin içinde WebView2 görünümleri, `feride-app/src/webhost.rs` arayüz iş parçacığında oluşturur ve Tarayıcı panelinin alanına yerleştirir, komutlar WebView2'nin DevTools kanalına gider, `Target.*` burada taklit edilir; veri `<veri>/browser/webview`) ve **Chrome** (ayrı pencere, `<veri>/browser/profile`: WebSocket CDP, canlı görüntü akışı ve panel girdisi, kontrolsüz hesap giriş penceresi). Ortak: sekmeler, sayfa betiği (`page.js`, yalıtılmış dünyada: numaralı öğeli metin görüntüsü, tıklama noktası, yazma hazırlığı), güvenlik kuralları (`safety`). Ajan aracı: `agent/browse.rs`. |
+
+## MCP sunucusu (`feride mcp`)
+
+Amaç, Claude Code'un (bulut modeli) kullanım hakkını korumak: Claude Code planlar ve yönetir, ağır işi FerIDE'nin
+yerel modeli yapar, Claude'a yalnızca kısa raporlar döner. Claude Pro'da API kredisi olmadığı için yön Claude Code →
+FerIDE'dir.
+
+```
+Claude Code ──stdio (satır başına JSON-RPC, MCP)──► feride mcp  (köprü süreç; model çalıştırmaz)
+                                                       │  ws://127.0.0.1:<port>/ws?token=…&events=agent
+                                                       │  port + jeton: <veri>/run/instance.json
+                                                       ▼
+                                                açık FerIDE (masaüstü ya da serve)
+                                                chat.send · chat.report · chat.stop · chat.sessions · llm.ask
+```
+
+- **Durumsuz köprü:** her araç çağrısı kendi WebSocket bağlantısını açar. Bağlantı kapanınca sunucu o bağlantının
+  süren isteklerini iptal eder (`server.rs`'teki bağlantı başına `CancellationToken`): bekleme ve `llm.ask` biter.
+  `events=agent` ile bağlantı yalnızca ajan olaylarını alır (tarayıcı görüntüleri gelmez).
+- **Araçlar:** `feride_gorev` → `chat.send` (`workspace`, `origin: "claude-code"`) + `chat.report`;
+  `feride_gorev_durum` → `chat.report` / `chat.stop` / `chat.sessions`; `feride_sor` → `llm.ask` (`ask.rs`).
+- **Bekleme sunucuda:** `chat.report {session, wait_secs}` (`agent::report::wait`) tur bitene, istemciye henüz
+  bildirilmemiş bir onay isteği çıkana ya da süre dolana kadar bekler. Bildirilen onaylar `Run.reported`'a yazılır;
+  istemci aynı onay için art arda sorup kullanım hakkı harcamaz. Uzun beklemede köprü MCP ilerleme bildirimi gönderir
+  (ajanın adımları ve 20 sn'de bir "çalışıyor").
+- **Kısa rapor** (`agent/report.rs`): son yanıt en çok ~300 kelime (uzun kod blokları kısaltılır), değişen dosyalar
+  turun geri alma noktası listesinden (`Sessions::changed_files`, yalnızca yollar), sürüyorsa son adımlar,
+  yapılacaklar ve bekleyen onaylar. Turun neden bittiği (`Outcome`) bellekte tutulur.
+- **Onaylar:** bekleyen onay kartları `Run.pending`'de tutulur; `chat.load` bunları da verir, böylece sonradan açılan
+  sohbette onay kartı görünür. Arayüz başka bir sohbetteki onay isteğini ve Claude Code'un verdiği görevi tıklanabilir
+  bildirimle gösterir; oturumun kaynağı `SessionMeta.origin`'de durur.
+- **İptal:** istemci `feride_gorev` çağrısını iptal ederse FerIDE'deki görev de durdurulur (izlenmeyen bir ajan
+  dosya değiştirmeyi sürdürmesin). `feride_gorev_durum` iptali yalnızca beklemeyi bırakır. İstemci kapanırsa
+  (girdinin sonu) süren görevler FerIDE'de sürer.
+- **Windows:** sürüm derlemesi GUI alt sistemlidir; `mcp` alt komutu konsola bağlanmaz (standart girdi/çıktı
+  istemcinin borularıdır), günlük yalnızca `<veri>/logs/feride-mcp.log`'a yazılır. Standart çıktıya MCP iletisinden
+  başka bir şey yazılmaz.
 
 ## Güvenlik katmanları
 
@@ -78,6 +117,11 @@ Amaç: her işletim sisteminde aynı davranan, kurulumu kendi yapan, çökmeye d
 7. **Kontrol noktaları:** ajanın değiştirdiği her dosyanın önceki hali saklanır; tek tıkla geri alınır.
 8. **Tarayıcı:** ayrı profil; şifre, kart, IBAN ve doğrulama kodu alanlarına ajan hiçbir modda yazamaz; ödeme, satın alma, gönderme, başvuru, silme, indirme ve kimlik numarası girişi her modda, işlemden hemen önce, öğenin o anki hâline göre kullanıcıya sorulur; tarayıcının iç sayfaları açılamaz; uzaktan kontrol sitelere gizlenmez (hesap girişi kontrolsüz pencerede yapılır).
 9. **Markdown:** DOMPurify ile temizlenir; harici bağlantılar sistem tarayıcısında açılır.
+10. **MCP sunucusu (`feride mcp`):** dışarıdan gelen görevlerde de FerIDE'nin izin modu ve onay kartları aynen
+    geçerlidir; köprü hiçbir onayı veremez, onayı kullanıcı FerIDE'de verir. Köprü yalnızca `127.0.0.1`'deki FerIDE'ye
+    `instance.json`'daki jetonla bağlanır. `feride_sor` FerIDE'nin ayar, sır ve oturum dosyalarını, kimlik bilgisi
+    klasörlerini (`.ssh`, `.aws`…) ve parola/anahtar dosyalarını (`.env`, `*.pem`, `id_*`…) okumaz. İptal edilen
+    görev FerIDE'de de durur.
 
 ## Kurulum akışı (ilk açılış)
 

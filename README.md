@@ -11,6 +11,9 @@ Windows, Linux ve macOS'ta aynı davranış.
 
 - **Ajan:** dosya okuma/yazma/düzenleme, arama, kabuk komutları (Windows'ta Git Bash), web araması, belge ve CAD
   stüdyosu, alt ajanlar, yapılacaklar listesi, kalıcı hafıza, skill'ler, MCP araçları.
+- **Claude Code ile:** `feride mcp` MCP sunucusuyla Claude Code ağır işleri (dosya okuma, kod yazma, çeviri, özet)
+  FerIDE'nin yerel modeline verir; kendisine yalnızca kısa bir rapor döner, Claude kullanım hakkınız korunur.
+  Bkz. [Claude Code ile kullanım](#claude-code-ile-kullanım-mcp-sunucusu).
 - **Tarayıcı:** ajan gerçek bir tarayıcı kullanır: JavaScript'li siteler, form doldurma, fiyat ve rezervasyon
   karşılaştırma, giriş yaptığınız hesaplar. Windows'ta tarayıcı FerIDE'nin içinde, Tarayıcı panelinde açılır (WebView2):
   sayfayı orada doğrudan kullanır, hesaplarınıza orada girersiniz; kontrolü istediğiniz an alabilirsiniz. Google gibi
@@ -176,6 +179,62 @@ cargo build --release
 ./target/release/feride serve --open   # başsız: tarayıcıdan
 ```
 
+## Claude Code ile kullanım (MCP sunucusu)
+
+Claude Code (ya da başka bir MCP istemcisi) ağır işleri FerIDE'ye devredebilir. Dosya okuyup özetleme, çeviri, kod
+yazma ve düzenleme, komut çalıştırma bilgisayarınızdaki yerel modelde yapılır; Claude'a yalnızca kısa bir rapor döner.
+Böylece Claude Pro/Max kullanım hakkınız daha geç dolar. API anahtarı gerekmez: Claude Code planlar ve yönetir, işi
+FerIDE yapar.
+
+**1. FerIDE'yi açın** (masaüstü uygulaması ya da `feride serve`) ve bir model seçin. MCP sunucusu kendi başına model
+çalıştırmaz, açık FerIDE'ye bağlanır. FerIDE açık değilse araçlar bunu açıkça söyler.
+
+**2. Claude Code'a ekleyin** (bir kez; bütün projelerde geçerli):
+
+```powershell
+claude mcp add --scope user feride -- feride mcp
+```
+
+Linux ve macOS'ta da komut aynıdır. `feride` komut satırında bulunamıyorsa (kurulumda PATH kaydı seçilmediyse) tam
+yolunu yazın, ör. Windows'ta `claude mcp add --scope user feride -- "$env:LOCALAPPDATA\Programs\FerIDE\feride.exe" mcp`.
+Yalnızca bir proje için `--scope project` kullanın (proje klasöründeki `.mcp.json`'a yazılır). Yapılandırması JSON
+olan istemciler (Claude Desktop, `.mcp.json`) için:
+
+```json
+{
+  "mcpServers": {
+    "feride": { "command": "feride", "args": ["mcp"] }
+  }
+}
+```
+
+Kurulu FerIDE'nin veri klasörü kendiliğinden bulunur. FerIDE'yi `FERIDE_HOME` ile başka bir klasörde
+çalıştırıyorsanız aynı değeri sunucuya da verin: `"env": {"FERIDE_HOME": "D:\\FerIDE-Veri"}`.
+
+**3. Kullanın.** Claude Code'da `/mcp` bağlantıyı gösterir. Claude araçları kendisi seçer; isterseniz açıkça
+söyleyin: "Bu dosyaları feride_sor ile özetlet", "Testleri düzeltme işini FerIDE'ye ver".
+
+| Araç | Ne yapar |
+|---|---|
+| `feride_gorev` | FerIDE ajanına görev verir: yeni sohbet açar (`oturum` ile var olan sohbette sürdürür, `klasor` ile çalışma klasörünü seçer). `bekle_sn` kadar bekler (varsayılan 50): görev biterse kısa rapor, bitmezse oturum kimliği döner. |
+| `feride_gorev_durum` | Görevi bekler (`bekle_sn`, en çok 1800), durumunu bildirir ya da durdurur (`durdur: true`). `oturum` verilmezse Claude Code'un son görevlerini listeler. |
+| `feride_sor` | Araçsız, hızlı tek soru: çeviri, özet, kısa yanıt. `dosyalar` ile verilen metin dosyalarını FerIDE kendisi okur; Claude dosya okumak için kullanım hakkı harcamaz. |
+
+- **Rapor kısadır:** ajanın son yanıtı (en çok ~300 kelime, uzun kod blokları kısaltılır), değişen dosyaların
+  yalnızca yolları; görev sürüyorsa son adımlar, yapılacaklar ve onay bekleyen işlemler. Dosya içerikleri Claude'a
+  gönderilmez; tamamı FerIDE'deki sohbette durur.
+- **Güvenlik:** FerIDE'nin izin modu aynen geçerlidir (Plan · Sor · Düzenlemelere izin ver · Tam otonom). MCP sunucusu
+  hiçbir onayı veremez. Onay gereken bir işlem çıkınca FerIDE tıklanabilir bir bildirim gösterir, Claude'a dönen
+  raporda da "ONAY BEKLENİYOR" yazar; onayı siz FerIDE'de verirsiniz. Claude Code'un başlattığı sohbetler listede
+  **Claude Code** etiketiyle görünür. Claude Code'da çağrıyı durdurursanız FerIDE'deki görev de durur. `feride_sor`
+  parola ve anahtar dosyalarını (`.env`, `.ssh`, `*.pem`…) ve FerIDE'nin kendi ayar dosyalarını okumaz. Sunucu
+  yalnızca bu bilgisayardaki FerIDE'ye bağlanır (127.0.0.1, her açılışta değişen jeton).
+- **Uzun görevler:** Bazı istemciler (ör. Claude Desktop) 60 saniyeden uzun araç çağrılarını keser; varsayılan
+  bekleme bu yüzden 50 sn'dir. Claude Code'da uzun işlerde `feride_gorev_durum`'a `bekle_sn` olarak 300–900 vermek
+  sık sık sormaktan daha az kullanım harcar. Gerekirse istemcinin araç zaman aşımını `MCP_TOOL_TIMEOUT`
+  (milisaniye) ortam değişkeniyle artırın. FerIDE'de bir görev çalışırken `feride_sor` sıraya girer: yerel model aynı
+  anda tek istek işler.
+
 ## Komut satırı
 
 | Komut | Görev |
@@ -187,6 +246,7 @@ cargo build --release
 | `feride install [--dir D] [--data D] [--yes]` | Kurulum sihirbazı; `--yes` ile sormadan kurar (`--no-shortcuts`, `--no-path`, `--no-launch`) |
 | `feride uninstall [--purge] [--yes]` | Kaldırır; `--purge` modelleri ve sohbetleri de siler |
 | `feride update [--check]` | GitHub'daki yeni sürümü indirip kurar; `--check` yalnızca denetler |
+| `feride mcp` | MCP sunucusu (stdio): Claude Code gibi istemciler açık FerIDE'ye görev verir. Elle çalıştırılmaz; istemciye eklenir (bkz. [Claude Code ile kullanım](#claude-code-ile-kullanım-mcp-sunucusu)) |
 
 ## Veri klasörü
 

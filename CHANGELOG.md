@@ -1,5 +1,43 @@
 # Sürüm notları
 
+## v5.4.29 beta — Claude Code ağır işi FerIDE'ye veriyor (MCP sunucusu)
+
+**Claude Code ile birlikte çalışma**
+
+- Yeni `feride mcp` komutu: FerIDE'yi Claude Code'a (ve başka MCP istemcilerine) araç olarak ekleyen bir MCP
+  sunucusu. Claude Code planlıyor ve yönetiyor; dosya okuma, kod yazma, çeviri, özet gibi ağır işleri bilgisayarınızdaki
+  yerel model yapıyor. Claude'a yalnızca kısa raporlar dönüyor, böylece Claude kullanım hakkınız daha geç doluyor.
+  API anahtarı gerekmiyor. Eklemek için: `claude mcp add --scope user feride -- feride mcp` (ayrıntılar README'de).
+- Üç araç:
+  - `feride_gorev`: FerIDE ajanına görev verir (yeni sohbet ya da var olan sohbette yeni tur; istenirse çalışma
+    klasörü). Görev kısa sürede biterse rapor, bitmezse oturum kimliği döner.
+  - `feride_gorev_durum`: görevi bekler, durumunu bildirir ya da durdurur. Oturum verilmezse Claude Code'un son
+    görevlerini listeler.
+  - `feride_sor`: araçsız, hızlı tek soru (çeviri, özet, kısa yanıt). Verilen dosyaları FerIDE kendisi okur; Claude
+    dosya okumak için kullanım hakkı harcamaz.
+- Rapor bilerek kısa: ajanın son yanıtı (en çok ~300 kelime; uzun kod blokları kısaltılıyor) ve değişen dosyaların
+  yalnızca yolları. Görev sürüyorsa son adımlar, yapılacaklar ve onay bekleyen işlemler. Dosya içerikleri Claude'a
+  gitmiyor.
+- MCP sunucusu kendi başına model çalıştırmıyor, açık FerIDE'ye bağlanıyor. FerIDE açık değilse bunu açıkça söylüyor.
+- Uzun görevlerde Claude Code'a ilerleme bildirimi gidiyor: FerIDE'nin o an yaptığı adım.
+
+**Güvenlik ve onaylar**
+
+- FerIDE'nin izin modu aynen geçerli; MCP sunucusu hiçbir onayı veremiyor. Onay gereken bir işlem çıkınca Claude'a
+  dönen raporda "ONAY BEKLENİYOR" yazıyor; onayı siz FerIDE'de veriyorsunuz.
+- Claude Code'da çağrıyı durdurursanız FerIDE'deki görev de duruyor. Kimsenin izlemediği bir ajan dosyalarınızı
+  değiştirmeyi sürdürmüyor.
+- `feride_sor` parola ve anahtar dosyalarını (`.env`, `.ssh`, `*.pem`…) ve FerIDE'nin kendi ayar ve sır dosyalarını
+  okumuyor.
+
+**Arayüz**
+
+- Claude Code'un başlattığı sohbetler listede "Claude Code" etiketiyle görünüyor.
+- Başka bir sohbette onay gerekince ya da Claude Code bir görev verince tıklanabilir bir bildirim çıkıyor; tıklayınca
+  o sohbet açılıyor.
+- Ajan çalışırken sonradan açılan bir sohbette bekleyen onay kartları ve süren araç adımı görünüyor. Önceden onay
+  kartı yalnızca sohbet o an açıksa çıkıyordu; başka sohbete geçip dönünce kart kayboluyor, onay verilemiyordu.
+
 ## v5.4.28 beta — Tarayıcı FerIDE'nin içinde
 
 **Tarayıcı artık FerIDE'nin içinde (Windows)**

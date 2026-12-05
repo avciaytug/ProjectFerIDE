@@ -1,6 +1,7 @@
 //! FerIDE çekirdeği: model yönetimi, ajan, araçlar, MCP, skill, hafıza, kurulum.
 
 pub mod agent;
+pub mod ask;
 pub mod browser;
 pub mod config;
 pub mod core;
@@ -14,6 +15,7 @@ pub mod install;
 pub mod llama;
 pub mod llm;
 pub mod mcp;
+pub mod mcp_server;
 pub mod memory;
 pub mod paths;
 pub mod planner;

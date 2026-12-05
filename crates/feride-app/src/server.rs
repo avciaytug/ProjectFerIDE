@@ -6,6 +6,10 @@
 //! * Tarayıcıdan gelen bağlantılarda `Origin` yalnızca FerIDE'nin kendi adresi olabilir
 //!   (başka bir web sitesi yerel FerIDE'ye bağlanamaz).
 //! * Sıkı içerik güvenlik politikası (CSP): satır içi betik yok, dış kaynak yok.
+//!
+//! Bağlantı kapanınca o bağlantıdan gelen süren istekler (ör. `chat.report` beklemesi, `llm.ask`) iptal edilir.
+//! `events=agent,model.status` gibi bir sorgu parametresiyle bağlantı yalnızca istediği olay konularını alır
+//! (ör. `feride mcp` köprüsü tarayıcı görüntülerini almaz).
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -20,6 +24,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Notify};
+use tokio_util::sync::CancellationToken;
 
 use feride_core::Core;
 
@@ -103,10 +108,13 @@ async fn ws_handler(
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    ws.max_message_size(64 << 20).on_upgrade(move |socket| client(socket, st))
+    // Bağlantının almak istediği olay konuları (verilmezse hepsi).
+    let topics: Option<Vec<String>> =
+        q.get("events").map(|e| e.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect());
+    ws.max_message_size(64 << 20).on_upgrade(move |socket| client(socket, st, topics))
 }
 
-async fn client(socket: WebSocket, st: AppState) {
+async fn client(socket: WebSocket, st: AppState, topics: Option<Vec<String>>) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     // Yazıcı
@@ -124,6 +132,9 @@ async fn client(socket: WebSocket, st: AppState) {
         loop {
             match events.recv().await {
                 Ok(ev) => {
+                    if topics.as_ref().is_some_and(|t| !t.iter().any(|x| x == &ev.topic)) {
+                        continue;
+                    }
                     if etx.send(json!({"event": ev.topic, "data": ev.data}).to_string()).is_err() {
                         break;
                     }
@@ -135,6 +146,8 @@ async fn client(socket: WebSocket, st: AppState) {
             }
         }
     });
+    // Bağlantı kapanınca bu bağlantının süren istekleri biter.
+    let conn = CancellationToken::new();
     while let Some(Ok(msg)) = stream.next().await {
         let text = match msg {
             Message::Text(t) => t.to_string(),
@@ -147,8 +160,9 @@ async fn client(socket: WebSocket, st: AppState) {
         let params = req.get("params").cloned().unwrap_or(json!({}));
         let st2 = st.clone();
         let tx2 = tx.clone();
+        let conn2 = conn.clone();
         tokio::spawn(async move {
-            let res = crate::rpc::handle(&st2, &method, params).await;
+            let res = crate::rpc::handle(&st2, &method, params, &conn2).await;
             let out = match res {
                 Ok(v) => json!({"id": id, "result": v}),
                 Err(e) => {
@@ -159,6 +173,7 @@ async fn client(socket: WebSocket, st: AppState) {
             let _ = tx2.send(out.to_string());
         });
     }
+    conn.cancel();
     forwarder.abort();
     drop(tx);
     let _ = writer.await;

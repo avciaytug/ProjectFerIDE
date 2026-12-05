@@ -317,12 +317,16 @@ export async function load(id) {
   meta = data.meta;
   checkpoints = data.checkpoints || [];
   titleEl.textContent = meta.title;
-  renderMessages(data.messages);
+  const unfinished = renderMessages(data.messages);
   renderTodos(data.todos);
   setRunning(data.running);
   if (data.running) {
     live = newLiveBlock();
     live.status.append(icon('loader', 'spin'), 'Çalışıyor…');
+    // Sohbet sonradan açıldı (ör. görevi Claude Code verdi): süren araç adımları canlı akışa bağlanır (bitince
+    // işaretlenir), yanıt bekleyen onay kartları gösterilir.
+    for (const [id, c] of unfinished) { c.st.innerHTML = ''; c.st.append(icon('loader', 'spin')); live.cards.set(id, c); }
+    for (const a of data.approvals || []) showApproval(a);
   }
   Sessions.refresh();
   scrollBottom(true);
@@ -364,11 +368,13 @@ function renderMessages(messages) {
       }
     } else if (m.role === 'tool') {
       const c = cards.get(m.tool_call_id);
-      if (c) finishCard(c, isOkOutput(m.content), m.content, null);
+      if (c) { finishCard(c, isOkOutput(m.content), m.content, null); cards.delete(m.tool_call_id); }
     }
   }
   if (!messages.length) renderEmpty();
   renderFoot();
+  // Sonucu henüz kaydedilmemiş araç çağrıları (ajan çalışıyorsa sürüyorlar).
+  return cards;
 }
 
 const AUTO_NOTE = 'Yanıt uzunluk sınırına takılıp yarıda kesildi; ajan kaldığı yerden devam etti.';
@@ -533,7 +539,7 @@ function scrollBottom(force) {
 
 export function onAgentEvent(ev) {
   if (ev.kind === 'todos' && ev.session === session) renderTodos(ev.todos);
-  if (ev.session !== session) return;
+  if (ev.session !== session) { otherSessionEvent(ev); return; }
   if (!live && ev.kind !== 'done') live = newLiveBlock();
   handleEvent(ev);
   Live.onAgentEvent(ev);
@@ -613,6 +619,25 @@ function handleEvent(ev) {
       break;
   }
   scrollBottom();
+}
+
+const ORIGINS = { 'claude-code': 'Claude Code' };
+
+/** Açık olmayan bir sohbetteki olaylar: onay istekleri ve dışarıdan (ör. Claude Code) verilen görevler kullanıcıya
+ *  bildirilir; bildirime tıklanınca o sohbet açılır. */
+function otherSessionEvent(ev) {
+  const open = () => { window.focus(); load(ev.session); };
+  const short = (t) => (t && t.length > 160 ? `${t.slice(0, 159)}…` : t || '');
+  if (ev.kind === 'approval') {
+    const title = ev.wait ? 'Başka bir sohbette ajan seni bekliyor' : 'Başka bir sohbette onay gerekiyor';
+    toast(`${title}: ${short(ev.summary)}\nGörmek için tıklayın.`, 'warn', 20000, open);
+    if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+      const n = new Notification(ev.wait ? 'FerIDE: ajan seni bekliyor' : 'FerIDE: onay gerekiyor', { body: short(ev.summary) });
+      n.onclick = open;
+    }
+  } else if (ev.kind === 'start' && ORIGINS[ev.origin]) {
+    toast(`${ORIGINS[ev.origin]} FerIDE'ye bir görev verdi. Görmek için tıklayın.`, '', 8000, open);
+  }
 }
 
 function showApproval(ev) {

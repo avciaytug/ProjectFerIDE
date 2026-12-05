@@ -29,7 +29,8 @@ async function fill(list) {
     const running = data.running.includes(s.id);
     const row = h('div', { class: `list-item ${Chat.currentId() === s.id ? 'active' : ''}`, onclick: () => Chat.load(s.id) },
       running ? h('span', { class: 'dot warn', title: 'Çalışıyor' }) : s.pinned ? icon('pin') : icon('chat'),
-      h('div', { class: 'grow' }, h('div', { class: 't' }, s.title), h('div', { class: 'muted tiny' }, relTime(s.updated_at), s.workspace ? ` • ${String(s.workspace).split(/[\\/]/).pop()}` : '')),
+      h('div', { class: 'grow' }, h('div', { class: 't' }, s.title), h('div', { class: 'muted tiny' }, relTime(s.updated_at), s.workspace ? ` • ${String(s.workspace).split(/[\\/]/).pop()}` : '',
+        s.origin === 'claude-code' ? h('span', { title: 'Bu görevi Claude Code verdi (FerIDE MCP sunucusu üzerinden)' }, ' • Claude Code') : null)),
       h('div', { class: 'acts' }, h('button', { class: 'icon-btn', title: 'Diğer', onclick: (e) => { e.stopPropagation(); menu(e, s); } }, icon('more'))));
     row.addEventListener('contextmenu', (e) => { e.preventDefault(); menu(e, s); });
     list.append(row);

@@ -1066,7 +1066,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "feride-app"
-version = "5.4.28-beta"
+version = "5.4.29-beta"
 dependencies = [
  "anyhow",
  "axum",
@@ -1084,6 +1084,7 @@ dependencies = [
  "sysinfo",
  "tao",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -1096,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "feride-core"
-version = "5.4.28-beta"
+version = "5.4.29-beta"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

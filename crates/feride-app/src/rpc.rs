@@ -4,6 +4,8 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use feride_core::agent::{self, ApprovalAnswer};
 use feride_core::config::ComputeMode;
@@ -22,7 +24,8 @@ fn p_path(p: &Value, k: &str) -> Result<PathBuf> {
 
 const SECRET_KEYS: &[&str] = &["provider_api_key", "hf_token"];
 
-pub async fn handle(st: &AppState, method: &str, p: Value) -> Result<Value> {
+/// `conn`: isteğin geldiği bağlantı kapanınca iptal edilir (uzun bekleyen istekler o zaman biter).
+pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationToken) -> Result<Value> {
     let core = &st.core;
     Ok(match method {
         // ------------------------------------------------------------ uygulama
@@ -346,6 +349,8 @@ pub async fn handle(st: &AppState, method: &str, p: Value) -> Result<Value> {
                 "todos": core.sessions.todos(id),
                 "checkpoints": cps,
                 "running": core.runs.lock().unwrap().contains_key(id),
+                // Sohbet sonradan açıldıysa (ör. görevi Claude Code başlattı) yanıt bekleyen onay kartları.
+                "approvals": agent::pending_approvals(core, id),
             })
         }
         "chat.new" => {
@@ -360,8 +365,46 @@ pub async fn handle(st: &AppState, method: &str, p: Value) -> Result<Value> {
             }
             let images: Vec<String> = serde_json::from_value(p["images"].clone()).unwrap_or_default();
             let voice = p["voice"].as_bool().unwrap_or(false);
-            let sid = agent::start(core, p["session"].as_str().map(String::from), text, images, voice)?;
-            json!({"session": sid})
+            // Yeni oturumun çalışma klasörü (ör. Claude Code'un proje klasörü); verilmezse seçili çalışma alanı.
+            let workspace = match p["workspace"].as_str().map(str::trim).filter(|w| !w.is_empty()) {
+                Some(w) => {
+                    let w = fsops::sanitize_ui_path(w)?;
+                    if !w.is_dir() {
+                        bail!("Klasör bulunamadı: {}", w.display());
+                    }
+                    Some(w)
+                }
+                None => None,
+            };
+            // Oturumu başlatan istemci (sohbet listesinde gösterilir): kısa, yalnızca harf/rakam/tire.
+            let origin = p["origin"]
+                .as_str()
+                .map(str::trim)
+                .filter(|o| !o.is_empty() && o.len() <= 40 && o.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+                .map(String::from);
+            let (sid, turn) = agent::start_with(
+                core,
+                agent::StartOptions { session: p["session"].as_str().map(String::from), text, images, voice, workspace, origin },
+            )?;
+            json!({"session": sid, "turn": turn})
+        }
+        // Kısa görev raporu (MCP köprüsü): `wait_secs` > 0 ise tur bitene, yeni bir onay isteği çıkana ya da süre
+        // dolana kadar bekler. Dönüş: rapor, istemciye gidecek metin ve beklemenin neden bittiği.
+        "chat.report" => {
+            let id = p_str(&p, "session")?;
+            let max_words = p["max_words"]
+                .as_u64()
+                .map(|n| n.clamp(20, 3000) as usize)
+                .unwrap_or(agent::report::DEFAULT_MAX_WORDS);
+            // Oturum yoksa beklemeden hata ver.
+            if !feride_core::sessions::valid_id(id) || core.sessions.meta(id).is_err() {
+                bail!("FerIDE'de böyle bir oturum yok: {id}");
+            }
+            let wait = p["wait_secs"].as_u64().unwrap_or(0).min(3600);
+            let ended = agent::report::wait(core, id, Duration::from_secs(wait), conn).await;
+            let report = agent::report::build(core, id, max_words)?;
+            agent::report::mark_reported(core, &report);
+            json!({"text": report.to_text(), "report": report, "ended": ended})
         }
         "chat.stop" => json!(agent::stop(core, p_str(&p, "session")?)),
         "chat.prewarm" => {
@@ -397,6 +440,26 @@ pub async fn handle(st: &AppState, method: &str, p: Value) -> Result<Value> {
             }
             let turn = p["turn"].as_u64().ok_or_else(|| anyhow!("turn eksik"))? as u32;
             json!(core.sessions.revert_from(id, turn)?)
+        }
+
+        // Araçsız tek soru (MCP aracı `feride_sor`): yerel modele doğrudan gider, isteğe bağlı dosyaları FerIDE okur.
+        "llm.ask" => {
+            let mut files = vec![];
+            for f in p["files"].as_array().cloned().unwrap_or_default() {
+                let Some(f) = f.as_str() else { bail!("'files' yalnızca dosya yollarından oluşmalı") };
+                files.push(fsops::sanitize_ui_path(f)?);
+            }
+            let req = feride_core::ask::AskRequest {
+                prompt: p_str(&p, "prompt")?.to_string(),
+                system: p["system"].as_str().map(String::from),
+                files,
+                max_tokens: p["max_tokens"]
+                    .as_u64()
+                    .map(|n| n.min(feride_core::ask::MAX_TOKENS_LIMIT as u64) as u32)
+                    .unwrap_or(feride_core::ask::DEFAULT_MAX_TOKENS),
+                thinking: p["thinking"].as_bool().unwrap_or(false),
+            };
+            serde_json::to_value(feride_core::ask::ask(core, req, conn).await?)?
         }
 
         // ------------------------------------------------------------ MCP / skill / hafıza

@@ -36,6 +36,8 @@ pub struct Core {
     pub terminals: Terminals,
     pub voice: Voice,
     pub runs: Mutex<HashMap<String, Arc<agent::Run>>>,
+    /// Oturumların son biten turunun sonucu (bellekte; MCP raporu için).
+    pub outcomes: Mutex<HashMap<String, agent::Outcome>>,
     pub session_allow: Mutex<HashMap<String, HashSet<String>>>,
     pub background: agent::tools::Background,
     /// Ajanın oturum başına gördüğü dosyalar (görmeden üzerine yazmayı önler).
@@ -78,6 +80,7 @@ impl Core {
             voice: Voice::new(paths.clone()),
             settings: RwLock::new(settings),
             runs: Mutex::new(HashMap::new()),
+            outcomes: Mutex::new(HashMap::new()),
             session_allow: Mutex::new(HashMap::new()),
             background: agent::tools::Background::default(),
             seen_files: agent::tools::SeenFiles::default(),
