@@ -65,7 +65,8 @@ pub async fn handle(st: &AppState, method: &str, p: Value) -> Result<Value> {
                 "skills" => core.paths.skills(),
                 "models" => core.paths.models(),
                 "browser" => {
-                    let d = core.browser.profile_dir();
+                    // İki motorun da verisi: browser/webview (FerIDE'nin içindeki tarayıcı), browser/profile (ayrı pencere).
+                    let d = core.paths.data.join("browser");
                     std::fs::create_dir_all(&d)?;
                     d
                 }
@@ -537,6 +538,17 @@ pub async fn handle(st: &AppState, method: &str, p: Value) -> Result<Value> {
         }
         "browser.login" => {
             core.browser.open_login(&core.settings().browser, p["url"].as_str().unwrap_or("")).await.map_err(|e| anyhow!(e))?;
+            json!(true)
+        }
+        "browser.login_done" => json!(core.browser.finish_login().await),
+        // Tarayıcı panelinin pencere içindeki yeri (gömülü tarayıcı oraya yerleşir); `hidden`: panel görünmüyor.
+        "browser.layout" => {
+            let rect = if p["hidden"].as_bool().unwrap_or(false) {
+                None
+            } else {
+                serde_json::from_value::<feride_core::browser::embedded::Rect>(p.clone()).ok()
+            };
+            core.browser.set_layout(rect);
             json!(true)
         }
 

@@ -58,11 +58,13 @@ pub struct BrowserSettings {
     pub kind: String,
     /// kind = custom: tarayıcı programının yolu.
     pub path: Option<PathBuf>,
+    /// auto | embedded | chrome — "auto": FerIDE penceresinin içinde (Windows masaüstü), yoksa ayrı pencerede.
+    pub engine: String,
 }
 
 impl Default for BrowserSettings {
     fn default() -> Self {
-        Self { enabled: true, kind: "auto".into(), path: None }
+        Self { enabled: true, kind: "auto".into(), path: None, engine: "auto".into() }
     }
 }
 

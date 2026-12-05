@@ -155,6 +155,36 @@ fn expand_env(s: &str) -> String {
     String::from_utf16_lossy(&buf[..n.saturating_sub(1)])
 }
 
+/// Verilen sürecin görünür üst düzey pencerelerine kapatma isteği (WM_CLOSE) gönderir; istek giden pencere sayısı.
+/// Uygulama kendi kapanışını yapar (ör. tarayıcı çerezlerini diske yazar); süreç zorla sonlandırılmaz.
+pub fn close_windows_of(pid: u32) -> usize {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE};
+    struct Ctx {
+        pid: u32,
+        n: usize,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        // SAFETY: `lp`, EnumWindows çağrısı sürerken yaşayan `Ctx`'i gösterir.
+        let ctx = unsafe { &mut *(lp as *mut Ctx) };
+        let mut owner = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if owner == ctx.pid && IsWindowVisible(hwnd) != 0 {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                ctx.n += 1;
+            }
+        }
+        1
+    }
+    let mut ctx = Ctx { pid, n: 0 };
+    // SAFETY: geri çağrı yalnızca bu çağrı süresince `ctx`'i kullanır.
+    unsafe {
+        EnumWindows(Some(each), &mut ctx as *mut Ctx as LPARAM);
+    }
+    ctx.n
+}
+
 /// Ortam değişkenleri değişti: açık uygulamalara (Gezgin, yeni terminaller) duyurulur.
 fn broadcast_environment_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};

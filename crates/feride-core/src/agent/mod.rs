@@ -328,7 +328,7 @@ fn tool_specs_for(core: &Core, explore_only: bool, main: bool) -> Vec<Value> {
     let docs = core.paths.pyenv().join(".feride-docs").exists();
     let mut specs = tools::builtin_specs(explore_only, main, docs);
     // Tarayıcı yalnızca ana ajanda (alt ajanlar aynı sekmeyi paylaşıp birbirini bozmasın).
-    if !explore_only && main && crate::browser::available(&core.settings().browser) {
+    if !explore_only && main && core.browser.available(&core.settings().browser) {
         specs.push(browse::spec());
     }
     if !explore_only {

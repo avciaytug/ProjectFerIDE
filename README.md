@@ -11,10 +11,11 @@ Windows, Linux ve macOS'ta aynı davranış.
 
 - **Ajan:** dosya okuma/yazma/düzenleme, arama, kabuk komutları (Windows'ta Git Bash), web araması, belge ve CAD
   stüdyosu, alt ajanlar, yapılacaklar listesi, kalıcı hafıza, skill'ler, MCP araçları.
-- **Tarayıcı:** ajan bilgisayardaki Chrome / Edge / Brave'i FerIDE'ye ayrılmış bir profille kullanır: JavaScript'li
-  siteler, form doldurma, fiyat ve rezervasyon karşılaştırma, bu profilde giriş yaptığınız hesaplar (Gmail, Takvim,
-  Drive…). Tarayıcı paneli canlı görüntüyü gösterir; kontrolü istediğiniz an alabilirsiniz. Hesaplara giriş kontrolsüz,
-  sıradan bir pencerede yapılır.
+- **Tarayıcı:** ajan gerçek bir tarayıcı kullanır: JavaScript'li siteler, form doldurma, fiyat ve rezervasyon
+  karşılaştırma, giriş yaptığınız hesaplar. Windows'ta tarayıcı FerIDE'nin içinde, Tarayıcı panelinde açılır (WebView2):
+  sayfayı orada doğrudan kullanır, hesaplarınıza orada girersiniz; kontrolü istediğiniz an alabilirsiniz. Google gibi
+  uygulama içi tarayıcıya girişi kapatan hesaplar için (ve macOS/Linux'ta) bilgisayardaki Chrome / Edge / Brave
+  FerIDE'ye ayrılmış bir profille ayrı pencerede açılır; panel onun canlı görüntüsünü gösterir.
 - **Güvenlik:** dört izin modu (Plan · Sor · Düzenlemelere izin ver · Tam otonom), yıkıcı komut engeli,
   korumalı yollar, istem enjeksiyonuna karşı güvenilmeyen içerik ayrımı, her değişiklik için geri alma noktası.
   Tarayıcıda ajan şifre, kart ve doğrulama kodu yazamaz; ödeme, satın alma, gönderme gibi geri dönüşü olmayabilecek
@@ -201,7 +202,8 @@ ikisinin de önüne geçer. Kullanılan klasör Ayarlar → Genel'de ve `feride 
 | `sessions/` | Sohbetler (JSONL) ve geri alma noktaları |
 | `memory.db` | Kalıcı hafıza |
 | `mcp_config.json` | MCP sunucuları |
-| `browser/profile/` | FerIDE'nin tarayıcı profili (oturumlar, çerezler) |
+| `browser/webview/` | FerIDE'nin içindeki tarayıcının oturumları ve çerezleri (Windows) |
+| `browser/profile/` | Ayrı pencerede açılan tarayıcının (Chrome/Edge/Brave) FerIDE profili |
 | `bin/llama-cpp/`, `tools/` | llama.cpp, Git, Node.js, uv |
 | `logs/` | Günlükler |
 

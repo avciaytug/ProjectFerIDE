@@ -1,5 +1,34 @@
 # Sürüm notları
 
+## v5.4.28 beta — Tarayıcı FerIDE'nin içinde
+
+**Tarayıcı artık FerIDE'nin içinde (Windows)**
+
+- Tarayıcı baştan yazıldı. Windows'ta sekmeler artık FerIDE penceresinin içinde, Tarayıcı panelinde açılan gerçek
+  tarayıcı görünümleri (WebView2). Önceden ayrı bir Chrome penceresi açılıyor, panel onun görüntüsünü saniyede ~10
+  kareyle yansıtıp tıklamaları iletiyordu. Şimdi sayfayı doğrudan ve akıcı kullanıyorsunuz: yazma, kaydırma,
+  kopyala-yapıştır, Türkçe karakterler.
+- Ajan aynı sekmeleri WebView2'nin kendi DevTools kanalıyla yönetiyor; uzaktan hata ayıklama portu açılmıyor. Sayfa
+  okuma, tıklama, yazma, seçme, sekmeler, ekran görüntüsü ve güvenlik denetimlerinin tamamı aynen geçerli: şifre ve
+  kart alanları, ödeme ve gönderme onayı, `chrome://` engeli.
+- Hesaplarınıza Tarayıcı panelindeki sayfada doğrudan giriyorsunuz; ayrı giriş penceresi yok. Oturumlar
+  `browser/webview` klasöründe kalıyor.
+- Sayfanın açtığı pencereler FerIDE'de yeni sekme olarak açılıyor.
+- FerIDE'nin menüleri ve pencereleri açılınca tarayıcı görünümü geçici olarak gizleniyor; görünüm onların üstünde
+  kalmıyor. Panel kapalıyken de ajan sayfayı okuyup ekran görüntüsü alabiliyor.
+- Ajan çalışırken başlayan indirmeler engelleniyor ve ajana bildiriliyor; tarayıcıyı siz kullanırken indirme serbest.
+- Google, uygulama içi tarayıcılarda hesap girişine izin vermiyor. Google hesabı gereken işler için: Ayarlar →
+  Tarayıcı → "Tarayıcı nerede açılsın" → "Ayrı pencerede (Chrome / Edge / Brave)". macOS ve Linux'ta tarayıcı yine
+  ayrı pencerede açılıyor.
+
+**Ayrı pencere (Chrome) düzeltmesi**
+
+- "Hesaplarıma giriş yap" penceresi açık kalınca tarayıcı kalıcı olarak kilitleniyordu ("Hesap giriş penceresi açık…").
+  Chrome, penceresi kapansa da arka planda çalışmayı sürdürebiliyordu. Artık:
+  - Tarayıcı arka plan kipi kapalı açılıyor.
+  - Ajan seni beklerken "Devam et"e ya da paneldeki "Girişi bitirdim"e basınca FerIDE giriş penceresini düzgünce
+    kapatıyor (oturum diske yazılıyor) ve tarayıcıyı yeniden açıyor.
+
 ## v5.4.27 beta — Uzun görevler bağlam dolunca durmuyor; Otomatik bağlam bellekle büyüyüp küçülüyor
 
 **Bağlam dolunca görev durmuyor**

@@ -26,8 +26,10 @@ description: "Gerçek tarayıcıyla (browser aracı) çalışma yöntemi: JavaSc
 
 ## Kullanıcıyı çağır (wait_for_user)
 Şunları kendin yapma; `wait_for_user {message}` ile kullanıcıdan iste ve ne yapacağını açıkça yaz:
-- Hesaba giriş (şifre, iki adımlı doğrulama). Site girişi engellerse kullanıcıya şunu söyle: "Tarayıcı panelindeki
-  **Hesaplarıma giriş yap** ile normal pencerede gir, sonra o pencereyi kapatıp Devam'a bas."
+- Hesaba giriş (şifre, iki adımlı doğrulama): kullanıcı girişi Tarayıcı panelindeki sayfada kendisi yapar. Google
+  girişi "Bu tarayıcı güvenli olmayabilir" diye engellenirse kullanıcıya şunu söyle: "Ayarlar → Tarayıcı'da **Ayrı
+  pencerede (Chrome/Edge)** seçeneğini seç, Tarayıcı panelindeki **Hesaplarıma giriş yap** ile gir, sonra o pencereyi
+  kapatıp Devam'a bas."
 - CAPTCHA / "robot değilim" doğrulaması.
 - Ödeme bilgileri (kart, CVV, IBAN) ve ödemenin kendisi.
 - Dosya yükleme (pasaport taraması, fotoğraf) ve imza.

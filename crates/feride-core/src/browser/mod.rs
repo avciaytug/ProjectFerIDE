@@ -1,12 +1,18 @@
-//! FerIDE'nin kontrol ettiği gerçek tarayıcı (Chrome / Edge / Brave / Chromium).
+//! FerIDE'nin tarayıcısı. İki motor, aynı Chrome DevTools Protocol diliyle yönetilir:
 //!
-//! Tarayıcı, FerIDE'ye ayrılmış bir profille (`<veri>/browser/profile`) normal bir pencere olarak açılır ve Chrome
-//! DevTools Protocol ile yönetilir. Kullanıcı bu pencerede hesaplarına kendisi girer; oturumlar profilde kalır. Ajan
-//! aynı tarayıcıyı `browser` aracıyla kullanır (bkz. `agent::browse`); arayüz canlı görüntüsünü gösterir ve
-//! kullanıcının fare/klavye girdisini iletir. Otomasyon bayrağı (`--enable-automation`) kullanılmaz: tarayıcı
-//! sıradan bir pencere gibi davranır, böylece hesap girişleri "güvenli olmayan tarayıcı" diye engellenmez.
+//! - **Gömülü** (Windows masaüstü penceresinde varsayılan): sekmeler FerIDE penceresinin içinde, Tarayıcı panelinin
+//!   yerinde açılan WebView2 görünümleridir (bkz. `embedded`). Kullanıcı sayfayı FerIDE'nin içinde doğrudan kullanır;
+//!   oturumlar `<veri>/browser/webview` klasöründe kalır.
+//! - **Chrome** (ayrı pencere; macOS/Linux'ta ve `serve` kipinde tek seçenek): bilgisayardaki Chrome / Edge / Brave /
+//!   Chromium, FerIDE'ye ayrılmış bir profille (`<veri>/browser/profile`) açılır; panel canlı görüntüsünü gösterir ve
+//!   fare/klavye girdisini iletir. Google gibi uygulama içi tarayıcıda girişe izin vermeyen hesaplar için de bu motor
+//!   kullanılır: "Hesaplarıma giriş yap" tarayıcıyı aynı profille kontrolsüz bir pencerede açar.
+//!
+//! Ajan tarayıcıyı `browser` aracıyla kullanır (bkz. `agent::browse`). Otomasyon bayrağı kullanılmaz, uzaktan
+//! kontrol sitelerden gizlenmez.
 
 pub mod cdp;
+pub mod embedded;
 pub mod input;
 pub mod safety;
 
@@ -24,6 +30,7 @@ use crate::config::BrowserSettings;
 use crate::events::EventBus;
 use crate::paths::Paths;
 use cdp::Cdp;
+use embedded::{Embedded, Host, HostCmd, HostEvent, Rect};
 
 /// Sayfada çalışan yardımcı betik (bkz. page.js).
 const PAGE_JS: &str = include_str!("page.js");
@@ -109,8 +116,8 @@ pub fn find(s: &BrowserSettings) -> Option<Installed> {
     all.iter().find(|b| b.kind == s.kind).cloned().or_else(|| all.into_iter().next())
 }
 
-/// Ajan bu bilgisayarda tarayıcı kullanabilir mi?
-pub fn available(s: &BrowserSettings) -> bool {
+/// Bu bilgisayarda ayrı pencerede açılacak bir tarayıcı (Chrome motoru) var mı?
+pub fn chrome_available(s: &BrowserSettings) -> bool {
     s.enabled && find(s).is_some()
 }
 
@@ -137,6 +144,10 @@ pub struct Status {
     pub user_control: bool,
     pub viewing: bool,
     pub profile: PathBuf,
+    /// Çalışan motor: "embedded" (FerIDE'nin içinde) | "chrome" (ayrı pencere) | "" (kapalı).
+    pub engine: String,
+    /// Bu pencerede gömülü tarayıcı kullanılabilir (Windows masaüstü).
+    pub embedded_available: bool,
 }
 
 /// Bağlı bir sekme.
@@ -149,14 +160,26 @@ pub struct Tab {
 #[derive(Default)]
 struct PageState {
     target: String,
+    /// Ana çerçevenin kimliği (Chrome'da sekme kimliğiyle aynı, FerIDE'nin içindeki tarayıcıda değil).
+    frame: Option<String>,
     /// FerIDE betiğinin yalıtılmış dünyası (yeni belgede yeniden oluşturulur).
     world: Option<i64>,
     loading: bool,
 }
 
+impl PageState {
+    fn main_frame(&self) -> &str {
+        self.frame.as_deref().unwrap_or(&self.target)
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     cdp: Option<Arc<Cdp>>,
+    /// Gömülü motor açıksa bağlantısı (pencereden gelen olaylar ona iletilir).
+    embedded: Option<Arc<Embedded>>,
+    /// Tarayıcı panelinin pencere içindeki yeri (gömülü motor için); `None`: panel görünmüyor.
+    layout: Option<Rect>,
     child: Option<Child>,
     /// Hesap girişi için kontrolsüz açılan pencere (bkz. `open_login`).
     login: Option<Child>,
@@ -190,6 +213,8 @@ pub struct BrowserManager {
     /// Ajanın tarayıcı işlemleri sırayla yapılır.
     pub op: tokio::sync::Mutex<()>,
     control: watch::Sender<bool>,
+    /// Masaüstü penceresi gömülü tarayıcı sağlıyorsa (Windows).
+    host: Mutex<Option<Arc<dyn Host>>>,
 }
 
 fn page_targets(v: &Value) -> Vec<TabInfo> {
@@ -250,16 +275,51 @@ impl BrowserManager {
             launch: tokio::sync::Mutex::new(()),
             op: tokio::sync::Mutex::new(()),
             control,
+            host: Mutex::new(None),
         }
     }
 
+    /// Chrome motorunun profili.
     pub fn profile_dir(&self) -> PathBuf {
         self.paths.data.join("browser").join("profile")
     }
 
+    /// Gömülü tarayıcının veri klasörü (çerezler, oturumlar).
+    pub fn webview_dir(&self) -> PathBuf {
+        self.paths.data.join("browser").join("webview")
+    }
+
+    /// Masaüstü penceresi gömülü tarayıcı sağlıyor (Windows'ta pencere açılınca çağrılır).
+    pub fn set_host(&self, host: Arc<dyn Host>) {
+        let layout = self.inner.lock().unwrap().layout;
+        host.send(HostCmd::Layout { rect: layout });
+        *self.host.lock().unwrap() = Some(host);
+        self.emit_status();
+    }
+
+    fn host(&self) -> Option<Arc<dyn Host>> {
+        self.host.lock().unwrap().clone()
+    }
+
+    /// Bu ayarlarla gömülü motor mu kullanılır?
+    pub fn uses_embedded(&self, s: &BrowserSettings) -> bool {
+        s.engine != "chrome" && self.host().is_some()
+    }
+
+    /// Ajan tarayıcı kullanabilir mi (gömülü motor ya da kurulu bir Chromium tabanlı tarayıcı var mı)?
+    pub fn available(&self, s: &BrowserSettings) -> bool {
+        s.enabled && (self.uses_embedded(s) || find(s).is_some())
+    }
+
     pub fn status(&self) -> Status {
+        let embedded_available = self.host().is_some();
         let i = self.inner.lock().unwrap();
         let active = i.active.as_ref().map(|t| t.target.clone());
+        let engine = match &i.cdp {
+            Some(c) if c.is_embedded() => "embedded",
+            Some(_) => "chrome",
+            None => "",
+        };
         Status {
             state: i.state.clone(),
             name: i.name.clone(),
@@ -269,7 +329,56 @@ impl BrowserManager {
             user_control: *self.control.borrow(),
             viewing: i.viewing,
             profile: self.profile_dir(),
+            engine: engine.into(),
+            embedded_available,
         }
+    }
+
+    /// Pencereden (arayüz iş parçacığından) gelen olay.
+    pub fn host_event(&self, ev: HostEvent) {
+        if let HostEvent::Download { url, allowed } = &ev {
+            let note = if *allowed {
+                format!("Bir dosya indirilmeye başladı (İndirilenler klasörüne): {}", crate::util::truncate_end(url, 200))
+            } else {
+                format!(
+                    "Sayfa bir dosya indirmeye çalıştı; ajan çalışırken indirme engellenir: {}. Dosya gerekiyorsa kullanıcıdan \
+                     indirmesini iste (wait_for_user).",
+                    crate::util::truncate_end(url, 200)
+                )
+            };
+            self.inner.lock().unwrap().notes.push(note);
+            return;
+        }
+        let e = self.inner.lock().unwrap().embedded.clone();
+        if let Some(e) = e {
+            e.on_event(ev);
+        }
+    }
+
+    /// Gömülü tarayıcıda indirmeye izin var mı? Kullanıcı tarayıcıyı kullanırken evet; ajan bir işlem yaparken hayır
+    /// (dosya indirmek kullanıcının kararı).
+    pub fn download_allowed(&self) -> bool {
+        *self.control.borrow() || self.inner.lock().unwrap().agent.is_none()
+    }
+
+    /// Arayüz, Tarayıcı panelinin yerini bildirir (gömülü görünüm oraya yerleşir); `None`: panel görünmüyor.
+    pub fn set_layout(&self, rect: Option<Rect>) {
+        let rect = rect.filter(|r| r.w >= 2.0 && r.h >= 2.0);
+        {
+            let mut i = self.inner.lock().unwrap();
+            if i.layout == rect {
+                return;
+            }
+            i.layout = rect;
+        }
+        if let Some(h) = self.host() {
+            h.send(HostCmd::Layout { rect });
+        }
+    }
+
+    /// Arayüzden Tarayıcı panelini açmasını iste (gömülü motor; ör. ajan kullanıcıyı beklerken).
+    pub fn reveal(&self) {
+        self.events.emit("browser.reveal", json!({}));
     }
 
     fn emit_status(&self) {
@@ -289,18 +398,27 @@ impl BrowserManager {
         self.inner.lock().unwrap().child.as_ref().map(|c| c.id())
     }
 
-    /// Tarayıcı açık değilse açar (FerIDE'nin önceki oturumundan açık kalmışsa ona bağlanır).
+    /// Tarayıcı açık değilse açar: gömülü motorda FerIDE'nin içinde, Chrome motorunda ayrı pencerede (FerIDE'nin önceki
+    /// oturumundan açık kalmışsa ona bağlanır).
     pub async fn ensure(self: &Arc<Self>, s: &BrowserSettings) -> Result<Arc<Cdp>, String> {
-        if let Some(c) = self.live() {
+        let want_embedded = self.uses_embedded(s);
+        if let Some(c) = self.live().filter(|c| c.is_embedded() == want_embedded) {
             return Ok(c);
         }
         let _g = self.launch.lock().await;
         if let Some(c) = self.live() {
-            return Ok(c);
+            if c.is_embedded() == want_embedded {
+                return Ok(c);
+            }
+            // Motor ayarı değişti: öbür motoru kapat.
+            self.close().await;
+        }
+        if want_embedded {
+            return self.start_embedded();
         }
         if self.login_open() {
-            return Err("Hesap giriş penceresi açık (aynı profili iki pencere birden kullanamaz). Kullanıcı girişini bitirip o tarayıcı \
-                        penceresini kapatınca tarayıcı yeniden kullanılabilir; gerekirse wait_for_user ile bunu iste."
+            return Err("Hesap giriş penceresi hâlâ açık (aynı profili iki pencere birden kullanamaz). wait_for_user ile kullanıcıdan \
+                        girişini bitirmesini iste; Devam'a basınca FerIDE o pencereyi kapatıp tarayıcıyı yeniden açar."
                 .into());
         }
         let profile = self.profile_dir();
@@ -323,6 +441,8 @@ impl BrowserManager {
                 "--remote-debugging-port=0",
                 "--no-first-run",
                 "--no-default-browser-check",
+                // Pencere kapanınca tarayıcı arka planda (sistem tepsisinde) çalışmaya devam etmesin.
+                "--disable-background-mode",
                 // Pencere küçültülse ya da arkada kalsa da sayfalar çizilmeye devam etsin (ajan ve canlı görüntü için).
                 "--disable-backgrounding-occluded-windows",
                 "--disable-renderer-backgrounding",
@@ -332,6 +452,10 @@ impl BrowserManager {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // Test kancası: ayrı pencere motoru ekranda pencere açmadan (başsız) denenebilsin.
+        if std::env::var_os("FERIDE_TEST_CHROME_HEADLESS").is_some() {
+            cmd.arg("--headless=new");
+        }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -368,6 +492,31 @@ impl BrowserManager {
                 Err(e)
             }
         }
+    }
+
+    /// Gömülü motoru başlatır: sekmeler ajan ya da kullanıcı açtıkça pencerenin içinde oluşur.
+    fn start_embedded(self: &Arc<Self>) -> Result<Arc<Cdp>, String> {
+        let host = self.host().ok_or("FerIDE'nin iç tarayıcısı bu pencerede kullanılamıyor.")?;
+        let e = Embedded::new(host.clone());
+        let cdp = Cdp::embedded(e.clone());
+        let layout = {
+            let mut i = self.inner.lock().unwrap();
+            i.cdp = Some(cdp.clone());
+            i.embedded = Some(e);
+            i.name = "FerIDE tarayıcısı".into();
+            i.state = "ready".into();
+            i.error = None;
+            i.active = None;
+            i.sessions.clear();
+            i.pages.clear();
+            i.popup = None;
+            i.tabs.clear();
+            i.layout
+        };
+        host.send(HostCmd::Layout { rect: layout });
+        tokio::spawn(Arc::clone(self).events_loop(cdp.clone()));
+        self.emit_status();
+        Ok(cdp)
     }
 
     fn set_state(&self, state: &str, error: Option<String>, name: &str) {
@@ -440,7 +589,13 @@ impl BrowserManager {
                 "Page.frameNavigated" => {
                     if ev.params["frame"]["parentId"].as_str().is_none() {
                         if let Some(s) = sess {
-                            self.with_page(s, |p| p.world = None);
+                            let fid = ev.params["frame"]["id"].as_str().map(String::from);
+                            self.with_page(s, |p| {
+                                p.world = None;
+                                if fid.is_some() {
+                                    p.frame = fid;
+                                }
+                            });
                         }
                     }
                 }
@@ -449,7 +604,7 @@ impl BrowserManager {
                         let fid = ev.params["frameId"].as_str().unwrap_or("").to_string();
                         let start = ev.method.ends_with("StartedLoading");
                         self.with_page(s, |p| {
-                            if p.target == fid {
+                            if p.main_frame() == fid {
                                 p.loading = start;
                             }
                         });
@@ -527,6 +682,7 @@ impl BrowserManager {
                 return;
             }
             i.cdp = None;
+            i.embedded = None;
             i.state = if i.login.is_some() { "login" } else { "off" }.into();
             i.active = None;
             i.sessions.clear();
@@ -598,6 +754,13 @@ impl BrowserManager {
             i.pages.insert(session.clone(), PageState { target: target.to_string(), ..Default::default() });
         }
         cdp.call(Some(&session), "Page.enable", json!({})).await?;
+        // Ana çerçevenin gerçek kimliği (betik ortamı ve yükleme olayları için).
+        if let Ok(t) = cdp.call(Some(&session), "Page.getFrameTree", json!({})).await {
+            if let Some(fid) = t["frameTree"]["frame"]["id"].as_str() {
+                let fid = fid.to_string();
+                self.with_page(&session, |p| p.frame = Some(fid));
+            }
+        }
         Ok(session)
     }
 
@@ -611,7 +774,7 @@ impl BrowserManager {
             let old = i.active.replace(tab.clone());
             (old, i.viewing)
         };
-        if viewing && old.as_ref().map(|o| o.session != tab.session).unwrap_or(true) {
+        if viewing && !cdp.is_embedded() && old.as_ref().map(|o| o.session != tab.session).unwrap_or(true) {
             if let Some(o) = old {
                 let _ = cdp.call(Some(&o.session), "Page.stopScreencast", json!({})).await;
             }
@@ -698,10 +861,15 @@ impl BrowserManager {
     // ------------------------------------------------------------- sayfa
 
     async fn world(&self, cdp: &Cdp, tab: &Tab) -> Result<i64, String> {
-        if let Some(w) = self.inner.lock().unwrap().pages.get(&tab.session).and_then(|p| p.world) {
-            return Ok(w);
-        }
-        let r = cdp.call(Some(&tab.session), "Page.createIsolatedWorld", json!({"frameId": tab.target, "worldName": "feride"})).await?;
+        let frame = {
+            let i = self.inner.lock().unwrap();
+            let p = i.pages.get(&tab.session);
+            if let Some(w) = p.and_then(|p| p.world) {
+                return Ok(w);
+            }
+            p.map(|p| p.main_frame().to_string()).unwrap_or_else(|| tab.target.clone())
+        };
+        let r = cdp.call(Some(&tab.session), "Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "feride"})).await?;
         let id = r["executionContextId"].as_i64().ok_or("sayfada betik ortamı oluşturulamadı")?;
         self.with_page(&tab.session, |p| p.world = Some(id));
         Ok(id)
@@ -848,7 +1016,8 @@ impl BrowserManager {
             i.viewing = on;
             (i.cdp.clone(), i.active.clone())
         };
-        if let (Some(cdp), Some(tab)) = (cdp, tab) {
+        // Gömülü motorda sayfa zaten panelin içinde: görüntü akışı yok.
+        if let (Some(cdp), Some(tab)) = (cdp.filter(|c| !c.is_embedded()), tab) {
             if on {
                 self.start_screencast(&cdp, &tab).await;
             } else {
@@ -864,7 +1033,8 @@ impl BrowserManager {
             let i = self.inner.lock().unwrap();
             (i.cdp.clone(), i.active.clone())
         };
-        let (Some(cdp), Some(tab)) = (cdp, tab) else { return Ok(()) };
+        // Gömülü motorda kullanıcı sayfayı doğrudan kullanır; girdi iletilmez.
+        let (Some(cdp), Some(tab)) = (cdp.filter(|c| !c.is_embedded()), tab) else { return Ok(()) };
         let s = Some(tab.session.as_str());
         let x = p["x"].as_f64().unwrap_or(0.0);
         let y = p["y"].as_f64().unwrap_or(0.0);
@@ -951,9 +1121,14 @@ impl BrowserManager {
         self.activate(&cdp, id).await.map(|_| ())
     }
 
-    /// Gerçek tarayıcı penceresini öne getirir (küçültülmüşse açar).
+    /// Tarayıcıyı kullanıcıya gösterir: gömülü motorda Tarayıcı panelini açtırır, Chrome motorunda gerçek pencereyi öne
+    /// getirir (küçültülmüşse açar).
     pub async fn front(self: &Arc<Self>, s: &BrowserSettings) -> Result<(), String> {
         let (cdp, tab) = self.tab(s).await?;
+        if cdp.is_embedded() {
+            self.reveal();
+            return cdp.call(Some(&tab.session), "Page.bringToFront", json!({})).await.map(|_| ());
+        }
         if let Ok(w) = cdp.call(None, "Browser.getWindowForTarget", json!({"targetId": tab.target})).await {
             if let Some(id) = w["windowId"].as_i64() {
                 if w["bounds"]["windowState"] == "minimized" {
@@ -1021,6 +1196,15 @@ impl BrowserManager {
     /// bazı siteler böyle bir tarayıcıda hesap girişine izin vermez. Kullanıcı bu pencerede kendisi girer (şifre, iki
     /// adımlı doğrulama) ve pencereyi kapatır; oturumlar profilde kalır, ajan sonra onları kullanır.
     pub async fn open_login(self: &Arc<Self>, s: &BrowserSettings, url: &str) -> Result<(), String> {
+        // Gömülü motorda ayrı pencere yok: kullanıcı hesabına doğrudan Tarayıcı panelinde girer.
+        if self.uses_embedded(s) {
+            let (cdp, tab) = self.tab(s).await?;
+            if !url.trim().is_empty() {
+                let _ = cdp.call(Some(&tab.session), "Page.navigate", json!({"url": user_url(url)})).await;
+            }
+            self.reveal();
+            return Ok(());
+        }
         let _g = self.launch.lock().await;
         if self.login_open() {
             return Err("Giriş penceresi zaten açık.".into());
@@ -1049,7 +1233,8 @@ impl BrowserManager {
         let url = if url.trim().is_empty() { "https://accounts.google.com/".to_string() } else { user_url(url) };
         let child = std::process::Command::new(&b.path)
             .arg(format!("--user-data-dir={}", profile.display()))
-            .args(["--no-first-run", "--no-default-browser-check", &url])
+            // Pencere kapanınca tarayıcı arka planda kalmasın: FerIDE girişin bittiğini süreç bitince anlar.
+            .args(["--no-first-run", "--no-default-browser-check", "--disable-background-mode", &url])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1088,6 +1273,57 @@ impl BrowserManager {
             }
         });
         Ok(())
+    }
+
+    /// Kullanıcı girişini bitirdi (Devam'a ya da "Girişi bitirdim"e bastı): giriş penceresi hâlâ açıksa kapatılır ki
+    /// tarayıcı yeniden kullanılabilsin. Önce pencerelere kapatma isteği gönderilir (tarayıcı oturumu diske yazar), en
+    /// fazla 8 sn sonra süreç sonlandırılır. Kapatılacak bir pencere yoksa `false`.
+    pub async fn finish_login(&self) -> bool {
+        let pid = {
+            let mut i = self.inner.lock().unwrap();
+            match i.login.as_mut() {
+                Some(c) => matches!(c.try_wait(), Ok(None)).then(|| c.id()),
+                None => None,
+            }
+        };
+        let Some(pid) = pid else {
+            let mut i = self.inner.lock().unwrap();
+            i.login = None;
+            if i.state == "login" {
+                i.state = "off".into();
+            }
+            drop(i);
+            self.emit_status();
+            return false;
+        };
+        #[cfg(windows)]
+        crate::winint::close_windows_of(pid);
+        #[cfg(unix)]
+        // SAFETY: FerIDE'nin kendi başlattığı sürece kapatma isteği.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        for _ in 0..80 {
+            if !self.login_open() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if self.login_open() {
+            if let Some(c) = self.inner.lock().unwrap().login.as_mut() {
+                let _ = c.kill();
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        {
+            let mut i = self.inner.lock().unwrap();
+            i.login = None;
+            if i.state == "login" {
+                i.state = "off".into();
+            }
+        }
+        self.emit_status();
+        true
     }
 
     /// FerIDE kapanırken: tarayıcıyı düzgünce kapat (oturumlar kaydedilsin). Giriş penceresi kullanıcınındır, açık kalır.

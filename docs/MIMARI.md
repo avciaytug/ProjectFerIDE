@@ -65,7 +65,7 @@ Amaç: her işletim sisteminde aynı davranan, kurulumu kendi yapan, çökmeye d
 | `voice` | İsteğe bağlı Python STT/TTS sunucularının denetimi; ses arayüzde çalınır. |
 | `terminal` | Gerçek terminal (ConPTY / PTY) + xterm.js. |
 | `fsops` | Gezgin, düzenleyici, arama ve git durumu için dosya işlemleri. |
-| `browser` | FerIDE'nin kontrol ettiği gerçek tarayıcı (Chrome / Edge / Brave / Chromium, ayrı profil `<veri>/browser/profile`): Chrome DevTools Protocol istemcisi (`cdp`), sekmeler, sayfa betiği (`page.js`, yalıtılmış dünyada: numaralı öğeli metin görüntüsü, tıklama noktası, yazma hazırlığı), canlı görüntü akışı ve panel girdisi, kontrolsüz hesap giriş penceresi, güvenlik kuralları (`safety`). Ajan aracı: `agent/browse.rs`. |
+| `browser` | FerIDE'nin tarayıcısı, iki motor tek CDP diliyle: **gömülü** (Windows masaüstü; `embedded`: sekmeler pencerenin içinde WebView2 görünümleri, `feride-app/src/webhost.rs` arayüz iş parçacığında oluşturur ve Tarayıcı panelinin alanına yerleştirir, komutlar WebView2'nin DevTools kanalına gider, `Target.*` burada taklit edilir; veri `<veri>/browser/webview`) ve **Chrome** (ayrı pencere, `<veri>/browser/profile`: WebSocket CDP, canlı görüntü akışı ve panel girdisi, kontrolsüz hesap giriş penceresi). Ortak: sekmeler, sayfa betiği (`page.js`, yalıtılmış dünyada: numaralı öğeli metin görüntüsü, tıklama noktası, yazma hazırlığı), güvenlik kuralları (`safety`). Ajan aracı: `agent/browse.rs`. |
 
 ## Güvenlik katmanları
 

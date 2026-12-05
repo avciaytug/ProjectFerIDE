@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 default = ["desktop"]
 # Masaüstü penceresi (WebView). Başsız sunucu derlemesi için: --no-default-features
-desktop = ["dep:tao", "dep:wry", "dep:rfd"]
+desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:webview2-com", "dep:windows"]
 
 [dependencies]
 feride-core = { path = "../feride-core" }
@@ -40,3 +40,6 @@ rfd = { version = "0.15", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console"] }
+# FerIDE penceresinin içindeki tarayıcı: WebView2'nin DevTools kanalı (wry'nin kullandığı sürümler).
+webview2-com = { version = "0.38", optional = true }
+windows = { version = "0.61", optional = true }

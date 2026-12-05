@@ -172,17 +172,32 @@ async function browser(body) {
   const pathIn = h('input', { type: 'text', value: b.path || '', placeholder: 'ör. C:\\Program Files\\Vivaldi\\Application\\vivaldi.exe', style: { width: '100%' },
     onchange: (e) => saveSettings({ browser: { path: e.target.value.trim() || null } }) });
   const login = () => S.rpc.call('browser.login', { url: '' }).then(() => toast('Giriş penceresi açıldı. Hesaplarınıza girin, sonra o pencereyi kapatın.', 'ok', 7000)).catch((e) => toast(e.message, 'err'));
+  const engine = b.engine || 'auto';
+  const canEmbed = !!st?.embedded_available;
+  const emb = canEmbed && engine !== 'chrome';
+  const engines = [
+    ['auto', canEmbed ? 'Otomatik (FerIDE\'nin içinde)' : 'Otomatik (ayrı pencerede)'],
+    ...(canEmbed ? [['embedded', 'FerIDE\'nin içinde']] : []),
+    ['chrome', 'Ayrı pencerede (Chrome / Edge / Brave)'],
+  ];
   body.append(h('div', { class: 'section' },
     h('div', { class: 'sh' }, h('h3', { class: 'grow' }, 'Tarayıcı'),
       h('button', { class: 'btn sm', onclick: () => import('./browser.js').then((m) => m.open()) }, icon('globe'), 'Tarayıcı panelini aç')),
-    h('div', { class: 'small muted', style: { marginBottom: '8px' } }, 'Ajan, bilgisayarınızdaki Chrome / Edge / Brave tarayıcısını FerIDE\'ye ayrılmış bir profille kullanır: JavaScript\'li siteleri gezer, form doldurur, fiyat ve rezervasyon karşılaştırır, bu profilde giriş yaptığınız hesaplarla (Gmail, Takvim, Drive…) çalışır. Kişisel tarayıcınız ve oradaki oturumlarınız etkilenmez. Ajanın ne yaptığını Tarayıcı panelinden canlı izleyebilir, isterseniz kontrolü alabilirsiniz.'),
-    field('Ajanın tarayıcı kullanması', found.length ? null : 'Bu bilgisayarda Chrome, Edge, Brave ya da Chromium bulunamadı.', check(b.enabled !== false, (v) => saveSettings({ browser: { enabled: v } }), 'Açık')),
-    field('Kullanılacak tarayıcı', null, select(b.kind || 'auto', opts, async (v) => { await saveSettings({ browser: { kind: v } }); render(); })),
-    b.kind === 'custom' ? field('Tarayıcı programı', 'Chromium tabanlı bir tarayıcının (Chrome, Edge, Brave, Vivaldi, Opera…) çalıştırılabilir dosyası', pathIn) : null,
-    field('Hesaplar', 'Google gibi bazı siteler uzaktan kontrol edilen tarayıcıda hesap girişine izin vermez. Bu düğme tarayıcıyı aynı profille, kontrol olmadan sıradan bir pencere olarak açar: hesaplarınıza orada girin (şifre ve iki adımlı doğrulama sizde kalır), sonra pencereyi kapatın. Oturumlar profilde kalır ve ajan onları kullanır.',
-      h('button', { class: 'btn sm', onclick: login }, icon('login'), 'Hesaplarıma giriş yap')),
-    field('Profil klasörü', 'Oturumlar ve çerezler burada saklanır. Profildeki oturumlardan çıkmak için giriş penceresinde hesaplardan çıkış yapın.',
-      h('div', { class: 'row', style: { minWidth: '0' } }, h('span', { class: 'mono small nowrap grow', title: st?.profile || '' }, st?.profile || ''),
+    h('div', { class: 'small muted', style: { marginBottom: '8px' } }, 'Ajan gerçek bir tarayıcıyla JavaScript\'li siteleri gezer, form doldurur, fiyat ve rezervasyon karşılaştırır, giriş yaptığınız hesaplarla çalışır. Kişisel tarayıcınız ve oradaki oturumlarınız etkilenmez. Ajanın ne yaptığını Tarayıcı panelinden izleyebilir, isterseniz kontrolü alabilirsiniz.'),
+    field('Ajanın tarayıcı kullanması', emb || found.length ? null : 'Bu bilgisayarda Chrome, Edge, Brave ya da Chromium bulunamadı.', check(b.enabled !== false, (v) => saveSettings({ browser: { enabled: v } }), 'Açık')),
+    field('Tarayıcı nerede açılsın', canEmbed
+      ? 'FerIDE\'nin içinde: sekmeler Tarayıcı panelinde gerçek tarayıcı olarak açılır, sayfayı doğrudan kullanırsınız. Ayrı pencerede: bilgisayardaki Chrome/Edge/Brave FerIDE\'ye ayrılmış bir profille açılır, panel onun canlı görüntüsünü gösterir. Google, uygulama içi tarayıcılarda hesap girişine izin vermediği için Google hesabı gereken işlerde ayrı pencereyi seçin.'
+      : 'Bu sistemde tarayıcı ayrı pencerede açılır (FerIDE\'nin içinde açma Windows masaüstü uygulamasında var).',
+    select(engine, engines, async (v) => { await saveSettings({ browser: { engine: v } }); render(); })),
+    emb ? null : field('Kullanılacak tarayıcı', null, select(b.kind || 'auto', opts, async (v) => { await saveSettings({ browser: { kind: v } }); render(); })),
+    !emb && b.kind === 'custom' ? field('Tarayıcı programı', 'Chromium tabanlı bir tarayıcının (Chrome, Edge, Brave, Vivaldi, Opera…) çalıştırılabilir dosyası', pathIn) : null,
+    emb
+      ? field('Hesaplar', 'Hesaplarınıza Tarayıcı panelindeki sayfada doğrudan girin; oturumlar FerIDE\'nin tarayıcısında kalır ve ajan onları kullanır. Şifre ve doğrulama kodlarını siz yazarsınız; ajan yazamaz.',
+        h('button', { class: 'btn sm', onclick: () => import('./browser.js').then((m) => m.open()) }, icon('login'), 'Tarayıcı panelinde giriş yap'))
+      : field('Hesaplar', 'Google gibi bazı siteler uzaktan kontrol edilen tarayıcıda hesap girişine izin vermez. Bu düğme tarayıcıyı aynı profille, kontrol olmadan sıradan bir pencere olarak açar: hesaplarınıza orada girin (şifre ve iki adımlı doğrulama sizde kalır), sonra pencereyi kapatın. Oturumlar profilde kalır ve ajan onları kullanır.',
+        h('button', { class: 'btn sm', onclick: login }, icon('login'), 'Hesaplarıma giriş yap')),
+    field('Veri klasörü', 'Oturumlar ve çerezler burada saklanır (FerIDE\'nin içindeki tarayıcı: browser/webview, ayrı pencere: browser/profile).',
+      h('div', { class: 'row', style: { minWidth: '0' } }, h('span', { class: 'mono small nowrap grow', title: st?.profile || '' }, (st?.profile || '').replace(/[\\/]profile$/, '')),
         h('button', { class: 'btn sm', onclick: () => S.rpc.call('app.open_path', { path: 'browser' }).catch((e) => toast(e.message, 'err')) }, icon('folder'), 'Aç')))));
   const li = (t) => h('li', {}, t);
   body.append(h('div', { class: 'section' }, h('div', { class: 'sh' }, h('h3', {}, 'Güvenlik')),

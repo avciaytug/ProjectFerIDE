@@ -238,7 +238,7 @@ pub fn run_wizard(no_launch: bool, update: bool, print_url: bool) -> i32 {
         let (slot, done) = (launch_slot.clone(), installed.clone());
         let webview_dir = std::env::temp_dir().join("feride-kurulum-webview");
         // Pencere kapanınca süreç sonlanır (bkz. desktop::run); kurulan FerIDE ondan önce başlatılır.
-        if let Err(e) = crate::desktop::run(url.clone(), origin, webview_dir, crate::desktop::WindowSpec::installer(), quit.clone(), move || {
+        if let Err(e) = crate::desktop::run(url.clone(), origin, webview_dir, crate::desktop::WindowSpec::installer(), None, quit.clone(), move || {
             launch_pending(&slot);
             std::process::exit(wizard_exit_code(&done));
         }) {

@@ -1,5 +1,8 @@
-//! Chrome DevTools Protocol istemcisi: tarayıcının kendi WebSocket ucuna bağlanır ve sekmelerle "flatten" oturum
-//! kipinde konuşur (her komut ilgili sekmenin `sessionId`'siyle gider, olaylar aynı bağlantıdan gelir).
+//! Chrome DevTools Protocol istemcisi. İki taşıyıcı:
+//! - **Ws**: ayrı pencerede açılan tarayıcının (Chrome/Edge/Brave) kendi WebSocket ucu; sekmelerle "flatten" oturum
+//!   kipinde konuşulur (her komut ilgili sekmenin `sessionId`'siyle gider, olaylar aynı bağlantıdan gelir).
+//! - **Embedded**: FerIDE penceresinin içindeki tarayıcı (bkz. `embedded`); aynı komutlar WebView2'nin DevTools
+//!   kanalına gider.
 
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -9,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+
+use super::embedded::Embedded;
 
 /// Tarayıcıdan gelen olay. `session`: olayın ait olduğu sekme oturumu (tarayıcı düzeyindeki olaylarda yok).
 #[derive(Clone, Debug)]
@@ -23,12 +28,21 @@ pub const CLOSED: &str = "_closed";
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
-pub struct Cdp {
+struct Ws {
     tx: mpsc::UnboundedSender<String>,
     pending: Pending,
     next: AtomicU64,
     events: broadcast::Sender<CdpEvent>,
     closed: Arc<AtomicBool>,
+}
+
+enum Transport {
+    Ws(Ws),
+    Embedded(Arc<Embedded>),
+}
+
+pub struct Cdp {
+    t: Transport,
 }
 
 impl Cdp {
@@ -85,18 +99,34 @@ impl Cdp {
                 let _ = events.send(CdpEvent { method: CLOSED.into(), params: Value::Null, session: None });
             });
         }
-        Ok(Arc::new(Cdp { tx, pending, next: AtomicU64::new(1), events, closed }))
+        Ok(Arc::new(Cdp { t: Transport::Ws(Ws { tx, pending, next: AtomicU64::new(1), events, closed }) }))
+    }
+
+    /// FerIDE penceresinin içindeki tarayıcıya bağlantı.
+    pub fn embedded(e: Arc<Embedded>) -> Arc<Cdp> {
+        Arc::new(Cdp { t: Transport::Embedded(e) })
+    }
+
+    /// Tarayıcı FerIDE'nin içinde mi (ayrı pencere değil)?
+    pub fn is_embedded(&self) -> bool {
+        matches!(self.t, Transport::Embedded(_))
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        match &self.t {
+            Transport::Ws(w) => w.closed.load(Ordering::SeqCst),
+            Transport::Embedded(e) => e.is_closed(),
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
-        self.events.subscribe()
+        match &self.t {
+            Transport::Ws(w) => w.events.subscribe(),
+            Transport::Embedded(e) => e.subscribe(),
+        }
     }
 
-    fn message(&self, id: u64, session: Option<&str>, method: &str, params: Value) -> String {
+    fn message(id: u64, session: Option<&str>, method: &str, params: Value) -> String {
         let mut m = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             m["sessionId"] = json!(s);
@@ -110,21 +140,25 @@ impl Cdp {
     }
 
     pub async fn call_timeout(&self, session: Option<&str>, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let w = match &self.t {
+            Transport::Embedded(e) => return e.call(session, method, params, timeout).await,
+            Transport::Ws(w) => w,
+        };
         if self.is_closed() {
             return Err("tarayıcı bağlantısı kapalı".into());
         }
-        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let id = w.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        if self.tx.send(self.message(id, session, method, params)).is_err() {
-            self.pending.lock().unwrap().remove(&id);
+        w.pending.lock().unwrap().insert(id, tx);
+        if w.tx.send(Self::message(id, session, method, params)).is_err() {
+            w.pending.lock().unwrap().remove(&id);
             return Err("tarayıcı bağlantısı kapalı".into());
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err("tarayıcı bağlantısı kapandı".into()),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                w.pending.lock().unwrap().remove(&id);
                 Err(format!("tarayıcı yanıt vermedi ({method})"))
             }
         }
@@ -132,7 +166,12 @@ impl Cdp {
 
     /// Yanıtı beklenmeyen komut (ör. ekran akışı karesinin onayı, kapanışta Browser.close).
     pub fn send(&self, session: Option<&str>, method: &str, params: Value) {
-        let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let _ = self.tx.send(self.message(id, session, method, params));
+        match &self.t {
+            Transport::Ws(w) => {
+                let id = w.next.fetch_add(1, Ordering::SeqCst);
+                let _ = w.tx.send(Self::message(id, session, method, params));
+            }
+            Transport::Embedded(e) => e.send(session, method, params),
+        }
     }
 }

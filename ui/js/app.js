@@ -284,6 +284,8 @@ async function boot() {
     Settings.onUpdate?.(u);
     if (u.state === 'ready' && was !== 'ready') toast(`FerIDE ${fmtVersion(u.ready_version)} arka planda indirildi ve kuruldu. Yeniden başlatınca geçerli olur (durum çubuğundaki "Güncelleme hazır").`, 'ok', 12000);
   });
+  // Çekirdek tarayıcıyı göstermek isterse (ajan seni bekliyor, hesap girişi…) Tarayıcı panelini aç.
+  S.rpc.on('browser.reveal', () => Browser.open());
   S.rpc.on('agent', (ev) => {
     if (ev.kind === 'usage') { S.usage = ev; renderStatusbar(); }
     if (ev.kind === 'done') refreshGit();

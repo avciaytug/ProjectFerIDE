@@ -11,6 +11,9 @@ use wry::{WebContext, WebViewBuilder};
 
 pub enum UserEvent {
     Quit,
+    /// Gömülü tarayıcı komutu (bkz. `webhost`).
+    #[cfg(windows)]
+    Browser(feride_core::browser::embedded::HostCmd),
 }
 
 /// Pencere başlığı ve boyutları (ana uygulama ya da kurulum sihirbazı).
@@ -30,12 +33,14 @@ impl WindowSpec {
 }
 
 /// Pencereyi açar ve kapanana kadar bekler. WebView açılamazsa `Err` döner
-/// (çağıran taraf arayüzü varsayılan tarayıcıda açar).
+/// (çağıran taraf arayüzü varsayılan tarayıcıda açar). `browser` verilirse (ana pencere) tarayıcı sekmeleri bu
+/// pencerenin içinde açılır (Windows).
 pub fn run(
     url: String,
     origin: String,
     data_dir: std::path::PathBuf,
     spec: WindowSpec,
+    browser: Option<Arc<feride_core::browser::BrowserManager>>,
     quit: Arc<tokio::sync::Notify>,
     on_exit: impl FnOnce() + 'static,
 ) -> anyhow::Result<()> {
@@ -51,12 +56,16 @@ pub fn run(
         }
     });
 
-    let window = WindowBuilder::new()
+    let mut wb = WindowBuilder::new()
         .with_title(spec.title)
         .with_inner_size(LogicalSize::new(spec.size.0, spec.size.1))
         .with_min_inner_size(LogicalSize::new(spec.min_size.0, spec.min_size.1))
-        .with_window_icon(Some(app_icon()))
-        .build(&event_loop)?;
+        .with_window_icon(Some(app_icon()));
+    // Test kancası: pencere ekranın dışında ve odaksız açılır (otomatik denemeler kullanıcının çalışmasını bölmesin).
+    if std::env::var("FERIDE_TEST_WINDOW").as_deref() == Ok("offscreen") {
+        wb = wb.with_position(tao::dpi::LogicalPosition::new(-6000.0, -6000.0)).with_focused(false);
+    }
+    let window = wb.build(&event_loop)?;
 
     let mut ctx = WebContext::new(Some(data_dir));
     let origin_nav = origin.clone();
@@ -91,11 +100,26 @@ pub fn run(
         builder.build_gtk(vbox)?
     };
 
+    // Tarayıcı sekmeleri bu pencerenin içinde (Windows: WebView2).
+    #[cfg(windows)]
+    let mut tabs = browser.map(|mgr| {
+        mgr.set_host(Arc::new(crate::webhost::BrowserHost::new(event_loop.create_proxy())));
+        crate::webhost::Tabs::new(mgr)
+    });
+    #[cfg(not(windows))]
+    drop(browser);
+
     let mut on_exit = Some(on_exit);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        let _keep = (&webview, &ctx);
+        let _keep = (&webview, &ctx, &window);
         match event {
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::Browser(cmd)) => {
+                if let Some(t) = tabs.as_mut() {
+                    t.handle(&window, cmd);
+                }
+            }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(UserEvent::Quit) => {
                 if let Some(f) = on_exit.take() {
                     f();

@@ -602,6 +602,11 @@ async fn wait_for_user(ctx: &ToolCtx, mgr: &Arc<BrowserManager>, st: &BrowserSet
     mgr.set_agent(None);
     match ans {
         ApprovalAnswer::Allow | ApprovalAnswer::AllowSession => {
+            // Kullanıcı hesap giriş penceresini açık bırakıp Devam'a bastıysa: girişi bitti, pencereyi kapat ki tarayıcı
+            // (aynı profil) yeniden açılabilsin. Önceden ajan bu durumda tarayıcıyı bir daha kullanamıyordu.
+            if mgr.login_open() {
+                mgr.finish_login().await;
+            }
             let _op = mgr.op.lock().await;
             let res = async {
                 let restarted = !mgr.is_running();
