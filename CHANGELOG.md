@@ -1,5 +1,33 @@
 # Sürüm notları
 
+## v5.4.31 beta — Döngüye girme ve takılma düzeltmeleri, Ctrl+J
+
+**Ajan artık döngüye girip saatlerce takılmıyor**
+
+- Model takılıp aynı şeyi tekrar tekrar yazmaya başlarsa (ör. binlerce `/` ya da aynı cümle) FerIDE bunu yazarken
+  fark ediyor, yanıtı hemen kesiyor ve tekrarı önleyen ayarlarla yeniden deniyor. Eskiden yanıt uzunluk sınırına kadar
+  sürüyor, ardından "devam et" ile aynı şey sonsuza dek tekrarlanıyordu. İki denemede de düzelmezse görev durup nedeni
+  söyleniyor.
+- Sunucu ya da izleyici başlatan komutlar (llama-server, `npm run dev`, `python -m http.server`, uvicorn, `docker
+  compose up`…) 20 saniye içinde bitmezse durdurulmadan arka plana alınıyor. Eskiden ajan bu komutları ön planda
+  çalıştırıp süre dolana dek bekliyor ("donuyor"), sonra aynı komutu daha uzun sürelerle (120, 300, 600… 7200 sn)
+  yeniden deniyordu. Aynı komut hâlâ çalışırken yeniden çalıştırılmıyor.
+- Süresi dolan komut artık durdurulmuyor, arka plana alınıyor ve o ana kadarki çıktısı ajana veriliyor (eskiden çıktı
+  boş geliyor, ajan nedenini tahmin etmeye çalışıyordu). Uzun derleme ya da indirme boşa gitmiyor.
+- Ajan arka plandaki bir işi `process` aracıyla bitene kadar bekleyebiliyor (sık sık sorup durmak yerine).
+- Döngü denetimi güçlendi: yalnızca bekleme süresini değiştirerek aynı komutu çalıştırmak da tekrar sayılıyor; 2–4
+  adımlık bir işlem dizisi (ör. sunucuyu başlat → denetle → süreçlere bak) aynı sonuçlarla üç kez tekrarlanırsa ajan
+  uyarılıyor, uyarıya rağmen sürerse görev duruyor. Sonucu değişen bekleme ve deneme döngüleri (ör. indirmeyi izlemek)
+  durdurulmuyor.
+- Döngü nedeniyle duran bir görevden sonra "devam et" yazınca bazı model sağlayıcıları hata verebiliyordu (sohbette
+  yanıtsız kalan araç çağrısı). Artık her çağrı yanıtlanıyor; eski sohbetler de kendiliğinden onarılıyor.
+
+**Düzeltmeler**
+
+- Ctrl+J (sohbeti tam ekran yapma) basınca mesajlar ve yazı kutusu hâlâ görünmüyordu. Asıl neden: sohbette çok uzun,
+  boşluksuz bir satır (ör. modelin tekrara düşüp yazdığı binlerce `/`) tam ekran düzende sohbet alanını on binlerce
+  piksel genişletiyor, mesajlar ekranın dışına kayıyordu. Düzen artık pencereye sığıyor; uzun satırlar kırılıyor.
+
 ## v5.4.30 beta — FerIDE bilgisayarı sizin gibi kullanıyor
 
 **Bilgisayarı kullanma (Windows)**

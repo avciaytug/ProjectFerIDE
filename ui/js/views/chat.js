@@ -566,6 +566,16 @@ function handleEvent(ev) {
       live.status.innerHTML = '';
       live.status.append(icon('brain'), 'Düşünüyor…');
       break;
+    case 'discard':
+      // Model takılıp aynı şeyi tekrar tekrar yazdı; o yazı atıldı (ajan yeniden deniyor).
+      clearTimeout(live.renderTimer);
+      live.renderTimer = null;
+      live.textEl?.remove();
+      live.textEl = null;
+      live.text = '';
+      live.reasoningEl?.remove();
+      live.reasoningEl = null;
+      break;
     case 'content':
       liveText();
       live.text += ev.text;
@@ -692,7 +702,7 @@ async function finishLive(ev) {
     autosize();
     toast('Görev, ek talimatınız ajana ulaşmadan bitti; mesajınız kutuya geri kondu. Göndermek için Enter\'a basın.');
   }
-  const reasons = { cancelled: 'Durduruldu.', max_steps: 'En fazla adım sayısına ulaşıldı. "Devam et" yazarak sürdürebilirsiniz.', loop: 'Aynı işlem art arda tekrarlandığı için durduruldu.', length: 'Yanıt uzunluk sınırına ulaştı; "devam et" yazın.' };
+  const reasons = { cancelled: 'Durduruldu.', max_steps: 'En fazla adım sayısına ulaşıldı. "Devam et" yazarak sürdürebilirsiniz.', loop: 'Ajan aynı işlemleri sonuç alamadan tekrarlayıp döngüye girdiği için durduruldu. Ne yapmasını istediğinizi yazarak yönlendirebilirsiniz.', repetition: 'Model takılıp aynı şeyi tekrar tekrar yazmaya başladığı için durduruldu (iki kez yeniden denendi). "Devam et" yazarak yeniden deneyebilirsiniz; sürerse başka bir model seçin.', length: 'Yanıt uzunluk sınırına ulaştı; "devam et" yazın.' };
   if (live) {
     clearTimeout(live.renderTimer);
     flushText();

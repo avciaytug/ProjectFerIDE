@@ -58,7 +58,7 @@ pub struct Report {
     pub title: String,
     pub workspace: Option<PathBuf>,
     pub turn: u32,
-    /// running | completed | error | cancelled | loop | max_steps | length | unknown
+    /// running | completed | error | cancelled | loop | repetition | max_steps | length | unknown
     pub state: String,
     pub error: Option<String>,
     /// Sürüyorsa geçen süre, bittiyse turun süresi (biliniyorsa).
@@ -215,7 +215,8 @@ fn state_label(state: &str) -> &'static str {
         "completed" => "tamamlandı",
         "error" => "hatayla bitti",
         "cancelled" => "durduruldu",
-        "loop" => "durdu: ajan aynı işlemi art arda tekrarlayıp döngüye girdi",
+        "loop" => "durdu: ajan aynı işlemleri sonuç alamadan tekrarlayıp döngüye girdi",
+        "repetition" => "durdu: model takılıp aynı şeyi tekrar tekrar yazmaya başladı",
         "max_steps" => "durdu: en fazla adım sayısına ulaşıldı (sürdürmek için aynı oturuma yeni görev verin)",
         "length" => "bitti, ama son yanıt uzunluk sınırında kesildi",
         _ => "bitmiş; sonucu bilinmiyor (FerIDE bu arada yeniden başlatılmış olabilir)",

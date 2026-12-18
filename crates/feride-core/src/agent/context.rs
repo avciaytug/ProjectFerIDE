@@ -166,6 +166,38 @@ pub fn model_view(history: Vec<Value>) -> Vec<Value> {
             }
         }
     }
+    answer_dangling_calls(out)
+}
+
+/// Yanıtsız kalmış araç çağrılarına (görev o adımda durdu ya da FerIDE kapandı) "çalıştırılmadı" yanıtı ekler. Bazı
+/// sağlayıcılar ve sohbet şablonları yanıtsız araç çağrısı içeren geçmişi reddeder; sohbet "devam et" ile sürebilmeli.
+fn answer_dangling_calls(msgs: Vec<Value>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(msgs.len());
+    let mut it = msgs.into_iter().peekable();
+    while let Some(m) = it.next() {
+        let calls: Vec<(String, String)> = m["tool_calls"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| Some((t["id"].as_str()?.to_string(), t["function"]["name"].as_str().unwrap_or("").to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(m);
+        if calls.is_empty() {
+            continue;
+        }
+        let mut answered = std::collections::HashSet::new();
+        while let Some(t) = it.next_if(|t| t["role"] == "tool") {
+            if let Some(id) = t["tool_call_id"].as_str() {
+                answered.insert(id.to_string());
+            }
+            out.push(t);
+        }
+        for (id, name) in calls.into_iter().filter(|(id, _)| !answered.contains(id)) {
+            out.push(json!({"role": "tool", "tool_call_id": id, "name": name, "content": "ÇALIŞTIRILMADI: görev bu adımda durdu."}));
+        }
+    }
     out
 }
 
@@ -560,7 +592,7 @@ pub async fn compact(
         // talimat işlenir. Araçlar ve düşünme ayarı ana döngüyle aynı olmalı ki istem öneki değişmesin.
         let mut req = messages.clone();
         req.push(json!({"role": "user", "content": SUMMARY_INSTRUCTION}));
-        let opts = CompleteOptions { tools: inp.tools, temperature: 0.3, max_tokens: room.min(8192) as u32, thinking: inp.thinking };
+        let opts = CompleteOptions { tools: inp.tools, temperature: 0.3, max_tokens: room.min(8192) as u32, thinking: inp.thinking, anti_repeat: 0 };
         match generate(llm, &req, &opts, cancel, on_status).await {
             Ok(s) => summary = s,
             Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
@@ -575,7 +607,7 @@ pub async fn compact(
             json!({"role": "system", "content": SUMMARIZER_SYSTEM}),
             json!({"role": "user", "content": format!("{}\n\nÖzetlenecek oturum:\n\n{}", SUMMARY_INSTRUCTION, transcript(&messages[1..tail_start], max_chars.min(400_000)))}),
         ];
-        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens: 4096, thinking: false };
+        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens: 4096, thinking: false, anti_repeat: 0 };
         match generate(llm, &req, &opts, cancel, on_status).await {
             Ok(s) => summary = s,
             Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
@@ -781,6 +813,33 @@ mod tests {
         m.push(json!({"role": "assistant", "content": "yanıt"}));
         push_user(&mut m, json!({"role": "user", "content": "sonraki"}));
         assert_eq!(m.len(), 4);
+    }
+
+    #[test]
+    fn unanswered_tool_calls_get_an_answer() {
+        let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "run_command", "arguments": "{}"}});
+        let h = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [call("1"), call("2")]}),
+            json!({"role": "tool", "tool_call_id": "1", "name": "run_command", "content": "tamam"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [call("3")]}),
+            json!({"role": "user", "content": "devam et"}),
+        ];
+        let v = model_view(h);
+        let roles: Vec<&str> = v.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "assistant", "tool", "user"]);
+        assert_eq!(v[3]["tool_call_id"], "2");
+        assert_eq!(v[3]["name"], "run_command");
+        assert!(v[3]["content"].as_str().unwrap().starts_with("ÇALIŞTIRILMADI"));
+        assert_eq!(v[5]["tool_call_id"], "3");
+        // Eksiksiz geçmiş değişmez.
+        let full = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [call("1")]}),
+            json!({"role": "tool", "tool_call_id": "1", "name": "run_command", "content": "tamam"}),
+            json!({"role": "assistant", "content": "bitti"}),
+        ];
+        assert_eq!(model_view(full.clone()), full);
     }
 
     #[test]

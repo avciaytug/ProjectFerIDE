@@ -59,7 +59,7 @@ pub struct Run {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Outcome {
     pub turn: u32,
-    /// completed | error | cancelled | loop | max_steps | length
+    /// completed | error | cancelled | loop | repetition | max_steps | length
     pub reason: String,
     pub error: Option<String>,
     pub seconds: f64,
@@ -440,7 +440,7 @@ pub async fn prewarm(core: &Arc<Core>, session_id: Option<String>, voice: bool) 
         // Sohbet şablonları bir kullanıcı mesajı bekler; önek (sistem + geçmiş) gerçek istekle aynıdır.
         messages.push(json!({"role": "user", "content": "."}));
         let tool_specs = tool_specs_for(core, false, true);
-        let opts = CompleteOptions { tools: &tool_specs, temperature: settings.agent.temperature, max_tokens: 1, thinking: settings.agent.thinking };
+        let opts = CompleteOptions { tools: &tool_specs, temperature: settings.agent.temperature, max_tokens: 1, thinking: settings.agent.thinking, anti_repeat: 0 };
         let started = Instant::now();
         let mut sink = |_d: Delta| {};
         let t = llm.complete(&messages, &opts, &CancellationToken::new(), &mut sink).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -490,6 +490,116 @@ fn push_auto_user(ctx: &ToolCtx, messages: &mut Vec<Value>, text: &str) {
         }
         emit(&ctx.core, &ctx.session_id, "note", json!({"text": "Yanıt uzunluk sınırına takılıp yarıda kesildi; ajan kaldığı yerden devam ediyor."}));
     }
+}
+
+/// Model takılıp aynı şeyi tekrar tekrar yazınca yeniden denemede modele verilen geçici not.
+const REPEAT_NUDGE: &str = "[FerIDE] Önceki yanıtın aynı karakterleri ya da cümleleri tekrar tekrar yazmaya başladığı için \
+kesildi. Hiçbir şeyi tekrar etmeden, kısa ve net devam et; gerekiyorsa bir araç çağır.";
+
+/// Bu adımın isteğine geçici bir kullanıcı notu ekler (oturuma yazılmaz). Son mesaj zaten kullanıcıdansa nota eklenir
+/// (birçok sohbet şablonu art arda iki kullanıcı mesajını kabul etmez). Dönen değer `pop_transient_user` içindir.
+fn push_transient_user(messages: &mut Vec<Value>, text: &str) -> Option<Value> {
+    if let Some(last) = messages.last_mut().filter(|m| m["role"] == "user") {
+        let old = last.clone();
+        match &mut last["content"] {
+            Value::String(s) => {
+                s.push_str("\n\n");
+                s.push_str(text);
+            }
+            Value::Array(parts) => parts.push(json!({"type": "text", "text": text})),
+            other => *other = json!(text),
+        }
+        return Some(old);
+    }
+    messages.push(json!({"role": "user", "content": text}));
+    None
+}
+
+fn pop_transient_user(messages: &mut Vec<Value>, old: Option<Value>) {
+    match old {
+        Some(o) => {
+            if let Some(last) = messages.last_mut() {
+                *last = o;
+            }
+        }
+        None => {
+            messages.pop();
+        }
+    }
+}
+
+/// Döngü denetimi için araç çağrısının imzası. Yalnızca bekleme süresini değiştirmek yeni bir deneme sayılmaz
+/// (ajan aynı sunucu komutunu 120, 300, 600… sn ile tekrar tekrar çalıştırıyordu).
+fn call_sig(name: &str, args: &Value) -> String {
+    let mut a = args.clone();
+    if let Some(o) = a.as_object_mut() {
+        for k in ["timeout_secs", "timeout", "wait_secs", "seconds"] {
+            o.remove(k);
+        }
+    }
+    format!("{name}:{a}")
+}
+
+/// Döngü denetiminde bir araç çağrısı: imza ve sonucun iki özeti.
+#[derive(Clone, PartialEq, Debug)]
+struct CallRec {
+    sig: String,
+    exact: u64,
+    norm: u64,
+}
+
+/// Araç sonucunun döngü denetimi için özeti. `normalize`: sayı ya da rakam içeren sözcükler (PID, süre, arka plan
+/// id'si) yok sayılır ki yalnızca bunları değişen aynı sonuçlar "aynı" görünsün.
+fn loop_hash(output: &str, normalize: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if !normalize {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        output.hash(&mut h);
+        return h.finish();
+    }
+    let mut norm = String::with_capacity(output.len().min(8192));
+    let mut tok = String::new();
+    let flush = |tok: &mut String, norm: &mut String| {
+        if tok.chars().any(|c| c.is_ascii_digit()) {
+            norm.push('#');
+        } else {
+            norm.push_str(tok);
+        }
+        tok.clear();
+    };
+    for c in output.chars().take(8192) {
+        if c.is_ascii_alphanumeric() {
+            tok.push(c);
+        } else {
+            flush(&mut tok, &mut norm);
+            norm.push(c);
+        }
+    }
+    flush(&mut tok, &mut norm);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    norm.hash(&mut h);
+    h.finish()
+}
+
+/// Aynı çağrı art arda dört kez aynı sonuçla yapıldıysa beşincisi çalıştırılmaz: ilerleme yok, görev durur. Sonuç
+/// değişiyorsa (ör. bir indirmenin durumunu izlemek) bu bir bekleme döngüsüdür ve sürebilir.
+fn stuck_repeat(h: &[CallRec], sig: &str) -> bool {
+    let repeats = h.iter().rev().take_while(|c| c.sig == sig).count();
+    repeats >= 4 && h.iter().rev().take(repeats).map(|c| c.exact).collect::<HashSet<_>>().len() <= 1
+}
+
+/// Son çağrılar 2–4 adımlık bir diziyi aynı sonuçlarla üç kez tekrarlıyor mu (A B C A B C A B C)? Dönen: dizinin
+/// uzunluğu. Tek çağrının art arda tekrarı ayrıca (imzayla) denetlenir.
+fn cycle_period(h: &[CallRec]) -> Option<usize> {
+    (2..=4).find(|&p| {
+        let need = p * 3;
+        if h.len() < need {
+            return false;
+        }
+        let t = &h[h.len() - need..];
+        let same = |a: &CallRec, b: &CallRec| a.sig == b.sig && a.norm == b.norm;
+        (p..need).all(|i| same(&t[i], &t[i - p])) && !(1..p).all(|i| t[i].sig == t[0].sig)
+    })
 }
 
 /// Yanıt sınıra takılıp yarıda kesilince modele eklenen mesaj.
@@ -580,7 +690,16 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
         (true, 0) => u32::MAX,
         (true, n) => n,
     };
-    let mut recent_calls: Vec<String> = vec![];
+    // Döngü denetimi: son araç çağrılarının imzası (zaman aşımı gibi alanlar atılmış) ve sonucunun özeti (aynen ve
+    // sayılar/kimlikler yok sayılarak).
+    let mut recent_calls: Vec<CallRec> = vec![];
+    let mut calls_done = 0usize;
+    // Aynı işlem dizisi aynı sonuçlarla tekrarlandığında modele uyarı verildiği an (çağrı sırası).
+    let mut cycle_warned: Option<usize> = None;
+    // Model aynı şeyi tekrar tekrar yazıp takıldı (ör. "//////…"): art arda yeniden deneme sayısı ve tekrar karşıtı
+    // örnekleme düzeyi; bir sonraki adımda modele geçici bir not da verilir.
+    let mut degenerations = 0u32;
+    let mut anti_repeat = 0u8;
     let mut compacted = false;
     let status = |s: String| {
         if is_main {
@@ -612,6 +731,7 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
             temperature: ctx.settings.agent.temperature,
             max_tokens: context::step_max_tokens(llm.is_local(), n_ctx, meter.tokens(messages, tools_est)),
             thinking: ctx.settings.agent.thinking,
+            anti_repeat,
         };
         let mut on_delta = |d: Delta| {
             if !is_main {
@@ -623,7 +743,13 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
                 Delta::Status(s) => emit(core, sid, "status", json!({"text": s})),
             }
         };
-        let turn = match llm.complete(messages, &opts, &ctx.cancel, &mut on_delta).await {
+        // Önceki deneme tekrara düştüyse modele geçici bir not (oturuma yazılmaz, istekten sonra geri alınır).
+        let nudge = (anti_repeat > 0).then(|| push_transient_user(messages, REPEAT_NUDGE));
+        let res = llm.complete(messages, &opts, &ctx.cancel, &mut on_delta).await;
+        if let Some(old) = nudge {
+            pop_transient_user(messages, old);
+        }
+        let turn = match res {
             Ok(t) => t,
             Err(crate::llm::LlmError::Cancelled) => return Ok("cancelled".into()),
             Err(crate::llm::LlmError::ContextOverflow { n_prompt, n_ctx: server_ctx, message }) if overflows < 3 => {
@@ -687,6 +813,25 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
                        "ctx": n_ctx, "step": step, "compacted": compacted, "turn": totals}),
             );
         }
+
+        // Model takıldı ve aynı şeyi tekrar tekrar yazmaya başladı (llm::degenerate_tail): yanıt kesildi. Tekrarı önleyen
+        // ayarlarla en fazla iki kez yeniden dene; olmazsa görevi durdur. Eskiden yanıt uzunluk sınırına kadar
+        // "//////…" yazıyor, ardından "yarıda kesildi, devam et" ile aynı şey sonsuza dek sürüyordu.
+        if turn.finish_reason.as_deref() == Some("repetition") {
+            degenerations += 1;
+            tracing::warn!("model tekrara düştü ({degenerations}/3)");
+            if is_main {
+                emit(core, sid, "discard", json!({}));
+            }
+            if degenerations <= 2 {
+                anti_repeat = degenerations as u8;
+                status("Model aynı şeyi tekrar tekrar yazmaya başladı; yanıt kesildi, tekrarı önleyen ayarlarla yeniden deneniyor…".into());
+                continue;
+            }
+            return Ok("repetition".into());
+        }
+        degenerations = 0;
+        anti_repeat = 0;
 
         // Yanıt uzunluk sınırına (bağlam ya da adım çıktısı sınırı) takılıp yarıda kesildi mi?
         let cut = turn.finish_reason.as_deref() == Some("length");
@@ -757,15 +902,22 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
         }
 
         let n_calls = turn.tool_calls.len();
+        let mut stop_loop = false;
         for (ci, call) in turn.tool_calls.iter().enumerate() {
+            let mut this_sig: Option<String> = None;
+            let mut repeat_note = false;
             let started = Instant::now();
             let mut images: Vec<String> = vec![];
             // Yanıt yarıda kesildiyse son çağrının argümanları yarım kalmış olabilir: onarılmış (eksik) bir dosya içeriği
             // yazılmasın diye yalnızca kendiliğinden geçerli JSON kabul edilir.
             let truncated = cut && ci + 1 == n_calls;
             let args = if truncated { call.arguments_strict() } else { call.arguments() };
-            let (output, ok, ui) = if ctx.cancel.is_cancelled() {
+            let (mut output, ok, ui) = if ctx.cancel.is_cancelled() {
                 ("İptal edildi.".to_string(), false, None)
+            } else if stop_loop {
+                // Görev döngü nedeniyle duruyor: bu turdaki kalan çağrılar çalıştırılmaz ama yanıtsız da kalmaz (bazı
+                // sağlayıcılar yanıtsız araç çağrısı içeren geçmişi reddeder; "devam et" yazınca sohbet bozulmasın).
+                ("ÇALIŞTIRILMADI: görev döngü nedeniyle durduruldu.".to_string(), false, None)
             } else {
                 match args {
                     None if truncated => (
@@ -780,17 +932,23 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
                         false,
                         None,
                     ),
+                    Some(args) if stuck_repeat(&recent_calls, &call_sig(&call.name, &args)) => {
+                        stop_loop = true;
+                        (
+                            "ÇALIŞTIRILMADI: bu çağrı art arda beşinci kez yapılıyordu ve önceki dördü aynı sonucu verdi. \
+                             Görev döngü nedeniyle durduruldu."
+                                .to_string(),
+                            false,
+                            None,
+                        )
+                    }
                     Some(args) => {
-                        let sig = format!("{}:{}", call.name, args);
-                        let repeats = recent_calls.iter().rev().take_while(|c| **c == sig).count();
-                        recent_calls.push(sig);
-                        // Yalnızca son çağrılar gerekir (sınırsız adımda liste büyümesin).
-                        if recent_calls.len() > 32 {
-                            recent_calls.drain(..16);
-                        }
-                        if repeats >= 4 {
-                            return Ok("loop".into());
-                        }
+                        let sig = call_sig(&call.name, &args);
+                        let repeats = recent_calls.iter().rev().take_while(|c| c.sig == sig).count();
+                        // Aynı çağrı art arda, sonucu hiç değişmeden: ilerleme yok. (Sonuç değişiyorsa, ör. bir indirmenin
+                        // durumunu izlerken, bu bir bekleme döngüsüdür ve sürebilir.)
+                        let unchanged = recent_calls.iter().rev().take(repeats).map(|c| c.exact).collect::<HashSet<_>>().len() <= 1;
+                        this_sig = Some(sig);
                         let asm = match call.name.as_str() {
                             "browser" => browse::assess(ctx, &args).await,
                             "computer" => computer::assess(ctx, &args),
@@ -818,9 +976,9 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
                                         call.name, content
                                     );
                                 }
-                                if repeats >= 2 {
-                                    content.push_str("\n\n[Sistem notu: bu çağrıyı aynı parametrelerle tekrarladın. Sonuç değişmeyecek; farklı bir yaklaşım dene ya da işi bitir.]");
-                                }
+                                // Not, sonuç kaydedildikten sonra eklenir (yoksa sonraki aynı sonuçlar "farklı" görünür).
+                                repeat_note =
+                                    repeats >= 2 && unchanged && recent_calls.last().is_some_and(|c| c.exact == loop_hash(&content, false));
                                 if ctx.vision {
                                     images = r.images;
                                 }
@@ -830,6 +988,39 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
                     }
                 }
             };
+            if let Some(sig) = this_sig {
+                recent_calls.push(CallRec { sig, exact: loop_hash(&output, false), norm: loop_hash(&output, true) });
+                if repeat_note {
+                    output.push_str(if call.name == "process" {
+                        "\n\n[Sistem notu: aynı sonucu birkaç kez aldın; işlem hâlâ sürüyor ve yeni çıktı yok. Sık sık sorma: \
+                         daha uzun bekle (wait_secs=300) ya da bu arada başka bir işe geç.]"
+                    } else {
+                        "\n\n[Sistem notu: bu çağrıyı aynı parametrelerle tekrarladın (yalnızca süre değiştirmek de tekrar \
+                         sayılır). Sonuç değişmeyecek; farklı bir yaklaşım dene ya da işi bitir.]"
+                    });
+                }
+                calls_done += 1;
+                // Yalnızca son çağrılar gerekir (sınırsız adımda liste büyümesin).
+                if recent_calls.len() > 48 {
+                    recent_calls.drain(..16);
+                }
+                if let Some(p) = cycle_period(&recent_calls) {
+                    match cycle_warned {
+                        // Uyarıdan sonra döngü bir tur daha sürdü: dur.
+                        Some(w) if calls_done >= w + p => stop_loop = true,
+                        Some(_) => {}
+                        None => {
+                            cycle_warned = Some(calls_done);
+                            output.push_str(&format!(
+                                "\n\n[Sistem notu: son {} araç çağrısında aynı {p} adımlık işlem dizisini aynı sonuçlarla üç kez \
+                                 tekrarladın; bu bir döngü ve sonuç değişmeyecek. Aynı adımları bir daha deneme: nedenini düşün, \
+                                 farklı bir yol dene ya da kullanıcıya durumu açıklayıp ne yapmak istediğini sor.]",
+                                p * 3
+                            ));
+                        }
+                    }
+                }
+            }
             emit(core, sid, "tool_end", json!({
                 "id": call.id, "name": call.name, "ok": ok, "output": crate::util::truncate_middle(&output, 6000),
                 "ui": ui, "ms": started.elapsed().as_millis() as u64, "sub": ctx.depth > 0
@@ -852,6 +1043,9 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
             let n = 1 + turn.tool_calls.len();
             let _ = core.sessions.touch(sid, |m| m.message_count += n);
             status(format!("Araç sonuçları değerlendiriliyor… ({step}. adım)"));
+        }
+        if stop_loop {
+            return Ok("loop".into());
         }
     }
     Ok("max_steps".into())
@@ -970,4 +1164,168 @@ pub fn run_subagent<'a>(
             Err(e) => tools::ToolResult::err(format!("Alt ajan hatası: {e}")),
         }
     })
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn same_command_with_longer_timeouts_is_a_repeat() {
+        let a = json!({"command": "./llama-server.exe -m q.gguf --port 9999", "timeout_secs": 120});
+        let b = json!({"command": "./llama-server.exe -m q.gguf --port 9999", "timeout_secs": 3600});
+        let c = json!({"command": "./llama-server.exe -m q.gguf --port 9999", "background": true});
+        assert_eq!(call_sig("run_command", &a), call_sig("run_command", &b));
+        assert_ne!(call_sig("run_command", &a), call_sig("run_command", &c));
+    }
+
+    #[test]
+    fn repeating_sequences_are_found() {
+        let e = |sig: &str, out: &str| CallRec { sig: sig.to_string(), exact: loop_hash(out, false), norm: loop_hash(out, true) };
+        // Kullanıcının sohbetindeki döngü: sunucuyu başlat (zaman aşımı) → sağlık denetimi → süreç listesi → yeniden.
+        let round = |pid: &str| {
+            vec![
+                e("server", "çıkış kodu: ?\n[ZAMAN AŞIMI]"),
+                e("curl", "çıkış kodu: 7\n(çıktı yok)"),
+                e("ps", &format!("çıkış kodu: 0\nPID: {pid} :: llama-server.exe")),
+            ]
+        };
+        let mut h = vec![e("başka", "x")];
+        h.extend(round("16456"));
+        h.extend(round("16764"));
+        assert_eq!(cycle_period(&h), None, "iki tur döngü sayılmaz");
+        h.extend(round("17001"));
+        assert_eq!(cycle_period(&h), Some(3), "PID değişse de aynı sonuç");
+        // Düzenle → dene döngüsünde her düzenleme farklıdır: döngü değil.
+        let mut g = vec![];
+        for i in 0..3 {
+            g.push(e(&format!("edit {i}"), "düzenlendi"));
+            g.push(e("test", &format!("{} hata", 5 - i)));
+        }
+        assert_eq!(cycle_period(&g), None);
+        // Aynı iki adım ama sonuç sözcüklerle değişiyor: döngü değil.
+        let mut k = vec![];
+        for w in ["eksik paket: numpy", "eksik paket: torch", "eksik paket: scipy"] {
+            k.push(e("pip", w));
+            k.push(e("run", "çalıştı"));
+        }
+        assert_eq!(cycle_period(&k), None);
+        // Aynı çağrının art arda tekrarı burada değil, stuck_repeat ile yakalanır.
+        let same: Vec<_> = (0..9).map(|_| e("a", "aynı")).collect();
+        assert_eq!(cycle_period(&same), None);
+        assert!(stuck_repeat(&same[..4], "a"));
+        assert!(!stuck_repeat(&same[..3], "a"), "üç tekrar henüz döngü değil");
+        assert!(!stuck_repeat(&same[..4], "b"));
+        let polling: Vec<_> = (0..6).map(|i| e("indirme", &format!("%{}", i * 10))).collect();
+        assert!(!stuck_repeat(&polling, "indirme"), "sonuç değişiyorsa bekleme sürebilir");
+    }
+
+    fn test_ctx(dir: &std::path::Path) -> ToolCtx {
+        let core = Core::new(crate::paths::Paths::with_data_dir(dir.join("veri")));
+        let ws = dir.join("proje");
+        std::fs::create_dir_all(&ws).unwrap();
+        let settings = core.settings();
+        ToolCtx {
+            core: Arc::clone(&core),
+            session_id: "deneme".into(),
+            turn: 1,
+            workspace: ws,
+            cancel: CancellationToken::new(),
+            depth: 0,
+            shell: Shell::detect(&core.paths, &settings.agent.shell),
+            settings,
+            llm: Arc::new(std::sync::RwLock::new(LlmClient::new("http://127.0.0.1:9/v1", "yok", None))),
+            n_ctx: Arc::new(std::sync::atomic::AtomicI64::new(8192)),
+            vision: false,
+            run: Arc::new(Run {
+                session_id: "deneme".into(),
+                cancel: CancellationToken::new(),
+                approvals: Mutex::new(HashMap::new()),
+                started: Instant::now(),
+                voice: false,
+                usage: Mutex::new(UsageTotals::default()),
+                pending: Mutex::new(vec![]),
+                reported: Mutex::new(HashSet::new()),
+                steer: Mutex::new(vec![]),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn long_commands_are_not_killed_and_servers_start_in_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        // Kısa komut: çıktı ve çıkış kodu.
+        let r = tools::execute(&ctx, "run_command", &json!({"command": "echo merhaba"})).await;
+        assert!(r.ok && r.content.contains("çıkış kodu: 0") && r.content.contains("merhaba"), "{}", r.content);
+        // Sunucuya benzeyen ama hemen biten komut her zamanki gibi sonuçlanır (arka plana alınmaz).
+        let r = tools::execute(&ctx, "run_command", &json!({"command": "echo llama-server yok"})).await;
+        assert!(r.ok && r.content.contains("çıkış kodu: 0") && !r.content.contains("arka plan"), "{}", r.content);
+        // Süresi dolan komut öldürülmez, arka plana alınır; çıktısı o ana kadar görünür.
+        let started = Instant::now();
+        let r = tools::execute(&ctx, "run_command", &json!({"command": "echo basladi && sleep 30", "timeout_secs": 5})).await;
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(r.content.contains("arka plana alındı") && r.content.contains("basladi"), "{}", r.content);
+        let id = r.content.split("(id: ").nth(1).unwrap().split(')').next().unwrap().to_string();
+        let out = tools::execute(&ctx, "process", &json!({"action": "output", "id": id})).await;
+        assert!(out.content.contains("çalışıyor"), "{}", out.content);
+        // Aynı komut çalışırken yeniden çalıştırılırsa ikincisi başlatılmaz (arka planda aynı komut).
+        let again = tools::execute(&ctx, "run_command", &json!({"command": "echo basladi && sleep 30", "background": true})).await;
+        assert!(!again.ok && again.content.contains(&id), "{}", again.content);
+        assert!(tools::execute(&ctx, "process", &json!({"action": "kill", "id": id})).await.ok);
+        // wait_secs: süreç bitince bekleme hemen biter.
+        let r = tools::execute(&ctx, "run_command", &json!({"command": "echo kisa", "background": true})).await;
+        let id = r.content.split("(id: ").nth(1).unwrap().split(',').next().unwrap().to_string();
+        let started = Instant::now();
+        let out = tools::execute(&ctx, "process", &json!({"action": "output", "id": id, "wait_secs": 60})).await;
+        assert!(started.elapsed() < Duration::from_secs(20) && out.content.contains("bitti"), "{}", out.content);
+        ctx.core.background.kill_all();
+    }
+
+    #[test]
+    fn server_commands_are_recognised() {
+        for c in [
+            "./llama-server.exe -m q.gguf --port 9999 --ctx-size 2048 2>&1",
+            "cd web && npm run dev",
+            "python -m http.server 8000",
+            "uvicorn app:app --reload",
+            "tail -n 50 -f server.log",
+            "docker compose up",
+            "npx vite",
+        ] {
+            assert!(tools::looks_like_server(c), "{c}");
+        }
+        for c in [
+            "llama-server --help",
+            "llama-server --list-devices",
+            "npm run build",
+            "pip install uvicorn gunicorn",
+            "npm install -g http-server nodemon",
+            "vitest --watch=false",
+            "vite build",
+            "docker compose up -d",
+            "cargo test",
+            "tail -n 50 server.log",
+            "echo serve",
+        ] {
+            assert!(!tools::looks_like_server(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn transient_note_is_merged_and_removed() {
+        let mut m = vec![json!({"role": "system", "content": "s"}), json!({"role": "user", "content": "soru"})];
+        let before = m.clone();
+        let old = push_transient_user(&mut m, "not");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1]["content"], "soru\n\nnot");
+        pop_transient_user(&mut m, old);
+        assert_eq!(m, before);
+        let mut t = vec![json!({"role": "tool", "content": "çıktı"})];
+        let old = push_transient_user(&mut t, "not");
+        assert_eq!(t.len(), 2);
+        pop_transient_user(&mut t, old);
+        assert_eq!(t, vec![json!({"role": "tool", "content": "çıktı"})]);
+    }
 }

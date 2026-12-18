@@ -112,7 +112,9 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
 .spin { animation: spin 1s linear infinite; }
 
 /* ------------------------------------------------------------ yerleşim */
-#app { display: grid; grid-template-rows: 44px 1fr 24px; height: 100vh; }
+/* Sütun en fazla pencere kadar: sohbette boşluksuz çok uzun bir satır (ör. "/////…") pencereyi genişletmesin.
+   Yoksa odak modunda (Ctrl+J) sohbet paneli içeriği kadar genişliyor, mesajlar ve yazı kutusu ekranın dışında kalıyordu. */
+#app { display: grid; grid-template-rows: 44px 1fr 24px; grid-template-columns: minmax(0, 1fr); height: 100vh; }
 #topbar {
   display: flex; align-items: center; gap: 10px; padding: 0 10px;
   background: var(--bg-2); border-bottom: 1px solid var(--line);
@@ -174,9 +176,9 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
   width: 440px; min-width: 320px; max-width: 900px; background: var(--bg-2); border-left: 1px solid var(--line);
   display: flex; flex-direction: column; min-height: 0;
 }
-.steer-note { margin: 6px 0; padding: 6px 10px; border-left: 3px solid var(--accent); background: var(--accent-bg); border-radius: 6px; font-size: 13px; color: var(--fg-2); white-space: pre-wrap; }
+.steer-note { margin: 6px 0; padding: 6px 10px; border-left: 3px solid var(--accent); background: var(--accent-bg); border-radius: 6px; font-size: 13px; color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 body.focus-chat #sidepanel, body.focus-chat #center, body.focus-chat .resizer-x { display: none; }
-body.focus-chat #agentpanel { width: auto !important; max-width: none; flex: 1; border-left: 0; }
+body.focus-chat #agentpanel { width: auto !important; max-width: none; flex: 1 1 0; min-width: 0; border-left: 0; }
 body.focus-chat #agentpanel .chat-inner { max-width: 920px; margin: 0 auto; width: 100%; }
 body.focus-chat #messages { padding-left: max(14px, calc(50% - 460px)); padding-right: max(14px, calc(50% - 460px)); }
 body.focus-chat .todos { margin-left: max(12px, calc(50% - 460px)); margin-right: max(12px, calc(50% - 460px)); }
@@ -241,13 +243,13 @@ body.focus-chat .todos { margin-left: max(12px, calc(50% - 460px)); margin-right
 .msg { margin-bottom: 14px; }
 .msg.user .bubble {
   background: var(--bg-4); border: 1px solid var(--line-2); border-radius: 12px 12px 4px 12px; padding: 9px 12px;
-  margin-left: 36px; white-space: pre-wrap; word-wrap: break-word;
+  margin-left: 36px; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .msg.user .imgs { display: flex; gap: 6px; justify-content: flex-end; margin-top: 6px; }
 .msg.user .imgs img { max-height: 90px; border-radius: 6px; border: 1px solid var(--line); }
 .msg.assistant .who { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--fg-3); margin-bottom: 4px; }
 .msg.assistant .who .logo { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; font-size: 10px; font-weight: 800; color: #fff; background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
-.md { word-wrap: break-word; }
+.md { overflow-wrap: anywhere; }
 .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
 .md p { margin: 0 0 9px; }
 .md h1, .md h2, .md h3 { margin: 14px 0 7px; line-height: 1.3; } .md h1 { font-size: 18px; } .md h2 { font-size: 16px; } .md h3 { font-size: 14px; }

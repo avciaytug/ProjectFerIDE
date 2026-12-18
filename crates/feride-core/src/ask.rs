@@ -81,7 +81,7 @@ pub async fn ask(core: &Arc<Core>, req: AskRequest, cancel: &CancellationToken) 
         );
     }
     let started = Instant::now();
-    let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking: req.thinking };
+    let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking: req.thinking, anti_repeat: 0 };
     let mut sink = |_d: Delta| {};
     let t = llm.complete(&messages, &opts, cancel, &mut sink).await.map_err(|e| anyhow!(e.to_string()))?;
     let truncated = t.finish_reason.as_deref() == Some("length");

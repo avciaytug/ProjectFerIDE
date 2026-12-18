@@ -141,6 +141,9 @@ pub struct CompleteOptions<'a> {
     pub temperature: f32,
     pub max_tokens: u32,
     pub thinking: bool,
+    /// Tekrara karşı örnekleme: 0 yok, 1 hafif, 2 güçlü. Model aynı şeyi tekrar tekrar yazıp takıldıktan sonraki
+    /// yeniden denemede kullanılır (`degenerate_tail`).
+    pub anti_repeat: u8,
 }
 
 impl LlmClient {
@@ -203,6 +206,22 @@ impl LlmClient {
             "max_tokens": opts.max_tokens,
             "temperature": opts.temperature,
         });
+        if opts.anti_repeat > 0 {
+            // Qwen ve benzerlerinin önerisi: sonsuz tekrara karşı presence_penalty ve biraz daha yüksek sıcaklık.
+            // Güçlü düzeyde llama-server'ın DRY örnekleyicisi de açılır (aynı diziyi sürdürmeyi cezalandırır).
+            let strong = opts.anti_repeat > 1;
+            body["temperature"] = json!(opts.temperature.max(if strong { 0.9 } else { 0.7 }));
+            body["presence_penalty"] = json!(if strong { 1.5 } else { 0.8 });
+            if self.is_local() {
+                body["repeat_penalty"] = json!(if strong { 1.1 } else { 1.05 });
+                if strong {
+                    body["frequency_penalty"] = json!(0.5);
+                    body["dry_multiplier"] = json!(0.8);
+                    body["dry_base"] = json!(1.75);
+                    body["dry_allowed_length"] = json!(2);
+                }
+            }
+        }
         if self.is_local() {
             body["cache_prompt"] = json!(true);
             body["chat_template_kwargs"] = json!({"enable_thinking": opts.thinking});
@@ -249,6 +268,8 @@ impl LlmClient {
         let mut predicted_ms: Option<f64> = None;
         let mut got_chunk = false;
         let mut last_progress: Option<Instant> = None;
+        // Tekrar denetimi: metin her ~256 bayt büyüdüğünde sonu incelenir.
+        let (mut checked_c, mut checked_r) = (0usize, 0usize);
 
         'outer: loop {
             // İlk parça gelene kadar sunucu istemi işliyor: yerel modelde uzun bir geçmişin yeniden işlenmesi (ör. bağlam
@@ -359,6 +380,31 @@ impl LlmClient {
                     }
                 }
             }
+            // Model takıldı mı (ör. "//////…" ya da aynı cümle tekrar tekrar)? Akışı kes: bağlantı kapanınca sunucu da
+            // üretimi bırakır. Tekrarlanan kısım atılır; ajan döngüsü tekrarı önleyen ayarlarla yeniden dener.
+            let mut degenerate = false;
+            if content.len() >= checked_c + 256 {
+                checked_c = content.len();
+                if let Some(cut) = degenerate_tail(&content) {
+                    content.truncate(cut);
+                    degenerate = true;
+                }
+            }
+            if reasoning.len() >= checked_r + 256 {
+                checked_r = reasoning.len();
+                if let Some(cut) = degenerate_tail(&reasoning) {
+                    reasoning.truncate(cut);
+                    degenerate = true;
+                }
+            }
+            if degenerate {
+                tracing::warn!("model aynı şeyi tekrar ediyor; akış kesildi");
+                pending_c.clear();
+                pending_r.clear();
+                calls.clear();
+                turn.finish_reason = Some("repetition".into());
+                break 'outer;
+            }
             // Arayüzü en fazla ~30 fps güncelle.
             if last_flush.elapsed() >= Duration::from_millis(33) {
                 flush(&mut pending_c, &mut pending_r, on_delta);
@@ -402,7 +448,7 @@ impl LlmClient {
 
     /// Araçsız, akışsız kısa tamamlama (özetleme, başlık üretme).
     pub async fn simple(&self, messages: &[Value], max_tokens: u32, cancel: &CancellationToken) -> Result<String, LlmError> {
-        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking: false };
+        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking: false, anti_repeat: 0 };
         let mut sink = |_d: Delta| {};
         let t = self.complete(messages, &opts, cancel, &mut sink).await?;
         Ok(if t.content.trim().is_empty() { t.reasoning } else { t.content })
@@ -438,6 +484,36 @@ fn flush(c: &mut String, r: &mut String, on_delta: &mut (dyn FnMut(Delta) + Send
         on_delta(Delta::Content(c));
         c.clear();
     }
+}
+
+/// Model "takılıp" aynı şeyi tekrar tekrar yazıyor mu (ör. "//////…", "hahaha…" ya da aynı cümle/satır)? Metnin
+/// sonundaki tekrar yeterince uzunsa, bir kopyası kalacak şekilde kesilecek bayt konumunu döndürür.
+/// Eşikler gerçek içerikte (tablo çizgisi, ayraç satırı, kısa tekrarlı kod) tetiklenmeyecek kadar yüksektir:
+/// 1–8 baytlık birim en az 512 bayt; daha uzun birim (cümle, satır, paragraf) en az 8 kez ve 1024 bayt.
+pub fn degenerate_tail(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let n = b.len();
+    if n < 512 {
+        return None;
+    }
+    let start = n - n.min(8192);
+    for p in 1..=400usize {
+        let need = if p <= 8 { 512 } else { (p * 8).max(1024) };
+        if n - start < need {
+            break;
+        }
+        // Sonu p periyotlu olan en uzun parça: b[i-p..n].
+        let mut i = n;
+        while i > start + p && b[i - 1] == b[i - 1 - p] {
+            i -= 1;
+        }
+        let span = n - i + p;
+        if span >= need {
+            let cut = n - span + p;
+            return Some((cut..=n).find(|&k| s.is_char_boundary(k)).unwrap_or(n));
+        }
+    }
+    None
 }
 
 pub fn new_call_id() -> String {
@@ -555,6 +631,43 @@ pub fn describe_http_error(status: u16, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stuck_output_is_found_and_cut() {
+        // Kullanıcının gördüğü durum: model "/" yazıp duramıyor.
+        let s = format!("Anladım, modeli arka planda başlatıyorum: {}", "/".repeat(2000));
+        let cut = degenerate_tail(&s).expect("tekrar bulunmalı");
+        assert_eq!(&s[..cut], "Anladım, modeli arka planda başlatıyorum: /");
+        // Aynı cümle tekrar tekrar.
+        let line = "Şimdi arka planda başlatıp API'yi test edeyim.\n";
+        let s = format!("Tamam.\n{}", line.repeat(40));
+        let cut = degenerate_tail(&s).expect("cümle tekrarı bulunmalı");
+        // Bir kopyası (kaydırılmış olabilir) kalır, gerisi atılır.
+        assert!(s[..cut].starts_with("Tamam.\nŞimdi arka planda") && cut < "Tamam.\n".len() + 2 * line.len(), "{}", &s[..cut]);
+        // Türkçe çok baytlı harf tekrarı.
+        assert!(degenerate_tail(&"ğ".repeat(400)).is_some());
+        assert!(degenerate_tail(&"ha".repeat(400)).is_some());
+    }
+
+    #[test]
+    fn normal_output_is_not_stuck() {
+        let table = format!("| Ad | Değer |\n|{}|{}|\n| a | 1 |\n", "-".repeat(60), "-".repeat(60));
+        let banner = format!("{}\nBaşlık\n{}\n", "=".repeat(300), "=".repeat(300));
+        let code = "    x += 1;\n".repeat(30);
+        let prose = "FerIDE yerel bir yapay zekâ geliştirme ortamıdır. Kodu okur, düzenler ve komut çalıştırır. ".repeat(3);
+        for s in [table, banner, code, prose, "kısa".to_string(), String::new()] {
+            assert_eq!(degenerate_tail(&s), None, "{s}");
+        }
+        // Uzun ama tekrarsız metin.
+        let mut x: u32 = 12345;
+        let long: String = (0..6000)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                char::from(b'a' + ((x >> 16) % 26) as u8)
+            })
+            .collect();
+        assert_eq!(degenerate_tail(&long), None);
+    }
 
     #[test]
     fn inline_json_call() {

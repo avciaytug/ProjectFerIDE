@@ -125,8 +125,13 @@ pub fn builtin_specs(explore: bool, can_spawn: bool, docs: bool) -> Vec<Value> {
         ),
         spec(
             "process",
-            "Arka planda başlatılan komutları yönetir: list, output (çıktıyı oku), kill.",
-            obj(json!({"action": {"type": "string", "enum": ["list", "output", "kill"]}, "id": {"type": "string"}}), &["action"]),
+            "Arka planda çalışan komutları yönetir: list, output (çıktıyı oku; wait_secs verilirse süreç bitene ya da süre \
+             dolana kadar bekler, en fazla 600), kill.",
+            obj(
+                json!({"action": {"type": "string", "enum": ["list", "output", "kill"]}, "id": {"type": "string"},
+                       "wait_secs": {"type": "integer"}}),
+                &["action"],
+            ),
         ),
     ];
     if docs {
@@ -163,7 +168,10 @@ pub fn builtin_specs(explore: bool, can_spawn: bool, docs: bool) -> Vec<Value> {
         ),
         spec(
             "run_command",
-            "Kabukta komut çalıştırır ve çıktısını döndürür. Uzun süren işler (sunucu, izleme) için background=true.",
+            "Kabukta komut çalıştırır ve çıktısını döndürür. Sunucu ve izleyici başlatan komutlar (llama-server, npm run dev, \
+             python -m http.server…) 20 sn içinde bitmezse arka plana alınır; başka uzun işler için background=true. Süresi \
+             (timeout_secs) dolan komut durdurulmaz, arka plana alınır: çıktısını process(action=output, wait_secs=…) ile \
+             izle, aynı komutu yeniden çalıştırma.",
             obj(json!({
                 "command": {"type": "string"},
                 "cwd": {"type": "string", "description": "Çalışma klasörü (varsayılan: çalışma alanı)"},
@@ -442,6 +450,23 @@ impl Background {
             .collect()
     }
 
+    /// Yeni arka plan işlemini kaydeder; kısa kimliğini döndürür.
+    pub fn add(&self, p: BgProc) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        self.procs.lock().unwrap().insert(id.clone(), p);
+        id
+    }
+
+    /// Bu sohbette aynı komutla hâlâ çalışan arka plan işlemi.
+    pub fn running_same(&self, session: &str, command: &str) -> Option<String> {
+        self.procs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, p)| p.session == session && p.command.trim() == command.trim() && p.exited.lock().unwrap().is_none())
+            .map(|(id, _)| id.clone())
+    }
+
     pub fn kill(&self, id: &str) -> bool {
         if let Some(p) = self.procs.lock().unwrap().remove(id) {
             p.kill.kill_tree();
@@ -508,7 +533,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, a: &Value) -> ToolResult {
             };
         }
         "run_command" => return run_command(ctx, a).await,
-        "process" => process_tool(ctx, a),
+        "process" => process_tool(ctx, a).await,
         "web_search" => return web_search(ctx, a).await,
         "fetch_url" => return fetch_url(a).await,
         "browser" => return super::browse::execute(ctx, a).await,
@@ -816,95 +841,223 @@ async fn run_command(ctx: &ToolCtx, a: &Value) -> ToolResult {
     if cfg!(windows) {
         cmd.env("CHERE_INVOKING", "1");
     }
-    if a["background"].as_bool().unwrap_or(false) {
+    let background = a["background"].as_bool();
+    // Aynı komut bu sohbette hâlâ çalışıyorsa (arka planda ya da süresi dolup arka plana alınmış) ikincisini başlatma:
+    // port çakışır, bellek dolar. Ajan aynı sunucu komutunu saatlerce yeniden çalıştırıp duruyordu.
+    if let Some(id) = ctx.core.background.running_same(&ctx.session_id, &command) {
+        return ToolResult::err(format!(
+            "Bu komut zaten arka planda çalışıyor (id: {id}); yeniden başlatılmadı. Çıktısını \
+             process(action=output, id={id}, wait_secs=30) ile izle; yeniden başlatman gerekiyorsa önce \
+             process(action=kill, id={id}) ile durdur."
+        ));
+    }
+    // Sunucu ya da izleyici başlatan komut (llama-server, npm run dev, python -m http.server…) kendiliğinden bitmez.
+    // Ön planda çalıştırılınca ajan zaman aşımına dek bekleyip "donuyor", sonra aynı komutu daha uzun sürelerle yeniden
+    // deniyordu. Böyle görünen komut kısa bir süre beklenir; bitmezse durdurulmadan arka plana alınır (kısa süren
+    // sorgular, ör. "Get-Process llama-server", her zamanki gibi sonuçlanır).
+    let server_like = background != Some(true) && looks_like_server(&command);
+    if background == Some(true) {
         cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         let (mut child, kill) = match crate::proc::spawn(&mut cmd) {
             Ok(x) => x,
-            Err(e) => return ToolResult::err(e.to_string()),
+            Err(e) => return ToolResult::err(format!("komut başlatılamadı ({}): {e}", ctx.shell.display_name())),
         };
-        let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         let output = Arc::new(Mutex::new(String::new()));
-        let exited = Arc::new(Mutex::new(None));
-        for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>), child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>)]
-            .into_iter()
-            .flatten()
-        {
-            let out = output.clone();
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut lines = tokio::io::BufReader::new(stream).lines();
-                while let Ok(Some(l)) = lines.next_line().await {
+        pump(child.stdout.take(), output.clone());
+        pump(child.stderr.take(), output.clone());
+        let (exited, _waiter) = watch_exit(child);
+        let id = ctx.core.background.add(BgProc {
+            command: command.to_string(),
+            output: output.clone(),
+            kill,
+            exited: exited.clone(),
+            session: ctx.session_id.clone(),
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let first = output.lock().unwrap().clone();
+        let state = match *exited.lock().unwrap() {
+            None => "çalışıyor".to_string(),
+            Some(c) => format!("bitti, çıkış kodu {}", c.map(|c| c.to_string()).unwrap_or("?".into())),
+        };
+        return ToolResult::ok(format!(
+            "Arka planda başlatıldı (id: {id}, durum: {state}). Hazır olup olmadığını \
+             process(action=output, id={id}, wait_secs=30) ile ya da sunucuya istek atarak denetle; aynı komutu yeniden \
+             çalıştırma.\nİlk çıktı:\n{}",
+            truncate_middle(&first, 3000)
+        ));
+    }
+    // Ön planda bekleme süresi: ayar (varsayılan) ya da ajanın istediği, ama en fazla 15 dk (ayar daha uzunsa o).
+    // Süre dolunca komut öldürülmez, arka plana alınır: uzun derleme/indirme boşa gitmez, ajan da saatlerce beklemez.
+    let cap = ctx.settings.agent.command_timeout_secs.max(900);
+    let mut timeout = a["timeout_secs"].as_u64().unwrap_or(ctx.settings.agent.command_timeout_secs).clamp(5, cap);
+    if server_like {
+        timeout = timeout.min(SERVER_GRACE_SECS);
+    }
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let (mut child, kill) = match crate::proc::spawn(&mut cmd) {
+        Ok(x) => x,
+        Err(e) => return ToolResult::err(format!("komut başlatılamadı ({}): {e}", ctx.shell.display_name())),
+    };
+    let output = Arc::new(Mutex::new(String::new()));
+    let pumps: Vec<_> = [pump(child.stdout.take(), output.clone()), pump(child.stderr.take(), output.clone())]
+        .into_iter()
+        .flatten()
+        .collect();
+    let (exited, mut waiter) = watch_exit(child);
+    let code = tokio::select! {
+        r = &mut waiter => r.ok().flatten(),
+        _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
+            let so_far = output.lock().unwrap().clone();
+            let id = ctx.core.background.add(BgProc {
+                command: command.to_string(),
+                output,
+                kill,
+                exited,
+                session: ctx.session_id.clone(),
+            });
+            let text = truncate_middle(so_far.trim_end(), ctx.settings.agent.max_tool_output_chars);
+            let why = if server_like {
+                format!("Sürekli çalışan bir sunucu ya da izleyici gibi göründüğü için {timeout} sn sonra")
+            } else {
+                format!("{timeout} sn içinde bitmedi.")
+            };
+            return ToolResult {
+                content: format!(
+                    "çıkış kodu: yok (hâlâ çalışıyor)\n{}\n\n[{why} Durdurulmadı, arka plana alındı (id: {id}). Aynı \
+                     komutu yeniden çalıştırma: çıktısını process(action=output, id={id}, wait_secs=60) ile izle (sunucuysa \
+                     hazır olup olmadığını ona istek atarak da denetleyebilirsin); gerekmiyorsa process(action=kill, \
+                     id={id}) ile durdur.]",
+                    if text.trim().is_empty() { "(henüz çıktı yok)".to_string() } else { text }
+                ),
+                ok: true,
+                untrusted: false,
+                ui: Some(json!({"exit_code": null, "cwd": cwd, "background": id})),
+                images: vec![],
+            };
+        }
+        _ = ctx.cancel.cancelled() => {
+            kill.kill_tree();
+            return ToolResult::err("İptal edildi.");
+        }
+    };
+    // Süreç bitti; çıktının kalanını topla. Arka planda kalan bir torun süreç boruyu açık tutabilir: en fazla 2 sn bekle.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        for p in pumps {
+            let _ = p.await;
+        }
+    })
+    .await;
+    drop(kill);
+    let raw = output.lock().unwrap().clone();
+    let mut text = truncate_middle(raw.trim_end(), ctx.settings.agent.max_tool_output_chars);
+    if code != Some(0) {
+        if let Some(hint) = super::oscmd::not_found_hint(&text, os) {
+            text.push('\n');
+            text.push_str(&hint);
+        }
+    }
+    let code_txt = code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
+    let body = format!("çıkış kodu: {code_txt}\n{}", if text.trim().is_empty() { "(çıktı yok)".into() } else { text });
+    ToolResult { content: body, ok: code == Some(0), untrusted: false, ui: Some(json!({"exit_code": code, "cwd": cwd})), images: vec![] }
+}
+
+/// Bir çıktı akışını satır satır ortak metne ekler (UTF-8 değilse Windows kod sayfasıyla çözülür); metin çok büyürse
+/// baştan kırpılır.
+fn pump<R: tokio::io::AsyncRead + Send + Unpin + 'static>(
+    stream: Option<R>,
+    out: Arc<Mutex<String>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let stream = stream?;
+    Some(tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = crate::proc::decode_output(&line);
                     let mut o = out.lock().unwrap();
-                    o.push_str(&l);
-                    o.push('\n');
+                    o.push_str(&text);
                     if o.len() > 200_000 {
                         let cut = o.len() - 150_000;
                         let cut = (cut..o.len()).find(|i| o.is_char_boundary(*i)).unwrap_or(o.len());
                         o.drain(..cut);
                     }
                 }
-            });
+            }
         }
-        let ex = exited.clone();
-        tokio::spawn(async move {
-            let st = child.wait().await.ok().and_then(|s| s.code());
-            *ex.lock().unwrap() = Some(st);
-        });
-        ctx.core.background.procs.lock().unwrap().insert(
-            id.clone(),
-            BgProc { command: command.to_string(), output, kill, exited, session: ctx.session_id.clone() },
-        );
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let first = ctx.core.background.procs.lock().unwrap().get(&id).map(|p| p.output.lock().unwrap().clone()).unwrap_or_default();
-        return ToolResult::ok(format!(
-            "Arka planda başlatıldı (id: {id}). Çıktıyı process(action=output, id={id}) ile okuyabilirsin.\nİlk çıktı:\n{}",
-            truncate_middle(&first, 3000)
-        ));
-    }
-    let timeout = a["timeout_secs"].as_u64().unwrap_or(ctx.settings.agent.command_timeout_secs).clamp(5, 3600);
-    let fut = crate::proc::run_capture(&mut cmd, Duration::from_secs(timeout));
-    let res = tokio::select! {
-        r = fut => r,
-        _ = ctx.cancel.cancelled() => return ToolResult::err("İptal edildi."),
-    };
-    match res {
-        Err(e) => ToolResult::err(format!("komut başlatılamadı ({}): {e}", ctx.shell.display_name())),
-        Ok((code, out, err, timed_out)) => {
-            let mut text = String::new();
-            if !out.trim().is_empty() {
-                text.push_str(out.trim_end());
-            }
-            if !err.trim().is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str("[stderr]\n");
-                text.push_str(err.trim_end());
-            }
-            let max = ctx.settings.agent.max_tool_output_chars;
-            let mut text = truncate_middle(&text, max);
-            if code != Some(0) {
-                if let Some(hint) = super::oscmd::not_found_hint(&text, os) {
-                    text.push('\n');
-                    text.push_str(&hint);
-                }
-            }
-            if timed_out {
-                text.push_str(&format!("\n[ZAMAN AŞIMI: {timeout} sn içinde bitmedi ve durduruldu. Uzun işler için background=true kullan.]"));
-            }
-            let code_txt = code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
-            let ok = code == Some(0) && !timed_out;
-            let body = format!("çıkış kodu: {code_txt}\n{}", if text.trim().is_empty() { "(çıktı yok)".into() } else { text });
-            ToolResult { content: body, ok, untrusted: false, ui: Some(json!({"exit_code": code, "cwd": cwd})), images: vec![] }
-        }
-    }
+    }))
 }
 
-fn process_tool(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
+/// Sürecin bitişini izler: çıkış kodu paylaşılan alana yazılır (arka plan listesi için) ve görevden de döner.
+#[allow(clippy::type_complexity)]
+fn watch_exit(mut child: tokio::process::Child) -> (Arc<Mutex<Option<Option<i32>>>>, tokio::task::JoinHandle<Option<i32>>) {
+    let exited = Arc::new(Mutex::new(None));
+    let ex = exited.clone();
+    let handle = tokio::spawn(async move {
+        let st = child.wait().await.ok().and_then(|s| s.code());
+        *ex.lock().unwrap() = Some(st);
+        st
+    });
+    (exited, handle)
+}
+
+/// Sunucu ya da izleyici gibi görünen komutun ön planda beklendiği en uzun süre (sn); sonra arka plana alınır.
+const SERVER_GRACE_SECS: u64 = 20;
+
+/// Kendiliğinden bitmeyen (sunucu, izleyici) bir süreç başlatan komut mu? Yardım/sürüm sorguları ve kurulumlar hariç.
+pub fn looks_like_server(command: &str) -> bool {
+    static SERVER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(\bllama-server\b|\bollama\s+serve\b|\bvllm\s+serve\b|\bkoboldcpp\b|\bwhisper-server\b",
+            r"|\bhttp\.server\b|\buvicorn\b|\bgunicorn\b|\bhypercorn\b|\bflask\s+run\b|\brunserver\b|\bstreamlit\s+run\b",
+            r"|\bjupyter(-lab|\s+lab|\s+notebook)\b|\btensorboard\b|\bmain\.py\b.*\s--listen\b",
+            r"|\b(npm|pnpm|bun|yarn)\s+(run\s+)?(dev|start|serve|watch)\b|\bnext\s+(dev|start)\b|\bng\s+serve\b",
+            r"|\bvite\s*($|[;&|]|\s+(dev|serve|preview)\b|\s+--)|\bwebpack(-dev-server|\s+serve)\b|\bnodemon\b",
+            r"|\bhttp-server\b|\blive-server\b|\bserve\s+-s\b|\bphp\s+-S\b|\bhugo\s+server\b|\bmkdocs\s+serve\b",
+            r"|\bjekyll\s+serve\b|\btail\b[^|;&]*\s(-[a-z]*f[a-z]*|--follow)\b|\bGet-Content\b.*\s-Wait\b",
+            r"|\bcargo\s+watch\b|\s--watch(=true)?(\s|$)|\bping\b.*\s-t\b|\bdocker(-compose|\s+compose)\s+up\b)"
+        ))
+        .unwrap()
+    });
+    static QUICK: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| {
+            Regex::new(concat!(
+                r"(?i)\s(--help|--version|--list-devices|-h)(\s|$)",
+                r"|\b(pip3?|uv\s+pip|uv|npm|pnpm|yarn|bun|cargo|winget|choco|scoop|apt(-get)?|brew|conda)\s+(install|i|add)\b"
+            ))
+            .unwrap()
+        });
+    if QUICK.is_match(command) || !SERVER.is_match(command) {
+        return false;
+    }
+    // "docker compose up -d" zaten arka planda çalışır.
+    let lc = command.to_lowercase();
+    !(lc.contains("compose") && (lc.contains(" -d") || lc.contains("--detach")))
+}
+
+async fn process_tool(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
     let bg = &ctx.core.background;
     match s(a, "action") {
         "list" => Ok(ToolResult::ok(serde_json::to_string_pretty(&bg.list()).unwrap_or_default())),
         "output" => {
+            // İstenirse süreç bitene ya da süre dolana kadar bekle: sık sık sorup durmak yerine (ör. model yüklenirken).
+            let wait = a["wait_secs"].as_u64().unwrap_or(0).min(600);
+            if wait > 0 {
+                let until = std::time::Instant::now() + Duration::from_secs(wait);
+                loop {
+                    let done = bg.procs.lock().unwrap().get(s(a, "id")).is_none_or(|p| p.exited.lock().unwrap().is_some());
+                    if done || std::time::Instant::now() >= until {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        _ = ctx.cancel.cancelled() => return Err("İptal edildi.".into()),
+                    }
+                }
+            }
             let g = bg.procs.lock().unwrap();
             let p = g.get(s(a, "id")).ok_or("böyle bir arka plan işlemi yok")?;
             let out = p.output.lock().unwrap().clone();
