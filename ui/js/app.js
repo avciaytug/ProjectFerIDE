@@ -253,6 +253,8 @@ function setupShortcuts() {
     else if (mod && e.key.toLowerCase() === 'l') { e.preventDefault(); Chat.focusComposer(); }
     else if (mod && e.key.toLowerCase() === 'n' && e.shiftKey) { e.preventDefault(); Chat.newChat(); }
     else if (mod && e.key.toLowerCase() === 'v' && e.shiftKey) { e.preventDefault(); import('./views/live.js').then((l) => (l.isActive() ? l.close() : l.open())); }
+    // Masaüstünde WebView2'nin tarayıcı kısayolları kapalı (bkz. desktop.rs); F5 ile yenileme arayüzden yapılır.
+    else if (e.key === 'F5' && !mod && !e.altKey) { e.preventDefault(); location.reload(); }
   });
 }
 

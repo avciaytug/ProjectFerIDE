@@ -5,6 +5,7 @@
 //!         todos | usage | turn_saved | done
 
 pub mod browse;
+pub mod computer;
 pub mod checks;
 pub mod context;
 pub mod edit;
@@ -50,6 +51,8 @@ pub struct Run {
     /// MCP raporuyla istemciye bildirilmiş onay kartlarının kimlikleri: istemcinin beklemesi aynı onay için tekrar
     /// kesilmez, henüz bildirilmemiş bir onay ise beklemeyi hemen bitirir.
     pub reported: Mutex<HashSet<String>>,
+    /// Görev sürerken kullanıcının yazdıkları (yönlendirme): bir sonraki adımda modele öncelikli olarak verilir.
+    pub steer: Mutex<Vec<String>>,
 }
 
 /// Bitmiş bir turun sonucu. Yalnızca bellekte tutulur (MCP raporu ajanın neden durduğunu buradan söyler).
@@ -200,6 +203,7 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
         usage: Mutex::new(UsageTotals::default()),
         pending: Mutex::new(vec![]),
         reported: Mutex::new(HashSet::new()),
+        steer: Mutex::new(vec![]),
     });
     {
         let mut runs = core.runs.lock().unwrap();
@@ -226,9 +230,11 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
             Outcome { turn, reason: reason.clone(), error: error.clone(), seconds, steps: usage.steps },
         );
         core2.runs.lock().unwrap().remove(&sid);
+        // Görev biterken yazılıp ajana ulaşamayan ek talimatlar arayüze geri verilir.
+        let unsent: Vec<String> = std::mem::take(&mut *run.steer.lock().unwrap());
         let usage = if usage.steps > 0 { serde_json::to_value(&usage).ok() } else { None };
         emit(&core2, &sid, "done", json!({
-            "reason": reason, "error": error, "seconds": seconds, "usage": usage, "voice": run.voice
+            "reason": reason, "error": error, "seconds": seconds, "usage": usage, "voice": run.voice, "unsent": unsent
         }));
     });
     Ok((session_id, turn))
@@ -395,6 +401,10 @@ fn tool_specs_for(core: &Core, explore_only: bool, main: bool) -> Vec<Value> {
     if !explore_only && main && core.browser.available(&core.settings().browser) {
         specs.push(browse::spec());
     }
+    // Bilgisayarı kullanma yalnızca ana ajanda (ekran, fare ve klavye tektir).
+    if !explore_only && main && computer::available(core) {
+        specs.push(computer::spec());
+    }
     if !explore_only {
         for t in core.mcp.tools() {
             specs.push(json!({"type": "function", "function": {
@@ -542,6 +552,22 @@ async fn make_room(
 
 /// Asıl döngü. `messages[0]` sistem mesajı. Ana ajan ve alt ajan aynı döngüyü kullanır.
 /// Ana ajanda üretilen her mesaj oturuma eklenir.
+/// Görev sürerken kullanıcının yazdıkları: oturuma kaydedilir ve modele öncelikli bir kullanıcı mesajı olarak verilir.
+fn take_steer(ctx: &ToolCtx, messages: &mut Vec<Value>) -> anyhow::Result<()> {
+    let texts: Vec<String> = std::mem::take(&mut *ctx.run.steer.lock().unwrap());
+    for t in &texts {
+        ctx.core.sessions.append(&ctx.session_id, &json!({"role": "user", "content": t}))?;
+        messages.push(json!({"role": "user", "content": format!(
+            "{t}\n\n(Bunu görev sürerken yazdım; önceliklidir. Yaptığın işi buna göre değiştir, gerekirse durdur.)"
+        )}));
+        emit(&ctx.core, &ctx.session_id, "steer", json!({"text": t}));
+    }
+    if !texts.is_empty() {
+        let _ = ctx.core.sessions.touch(&ctx.session_id, |m| m.message_count += texts.len());
+    }
+    Ok(())
+}
+
 async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool) -> anyhow::Result<String> {
     let core = &ctx.core;
     let sid = &ctx.session_id;
@@ -570,6 +596,9 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
     for step in 1..=max_steps {
         if ctx.cancel.is_cancelled() {
             return Ok("cancelled".into());
+        }
+        if is_main {
+            take_steer(ctx, messages)?;
         }
         context::elide_browser(messages);
         match make_room(ctx, messages, &tool_specs, &meter, false, &status).await {
@@ -705,6 +734,10 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
                 core.sessions.append(sid, &msg)?;
                 let _ = core.sessions.touch(sid, |m| m.message_count += 1);
                 emit(core, sid, "turn_saved", json!({}));
+                // Yanıt yazılırken kullanıcı yeni bir şey yazdıysa görev onunla sürer.
+                if !ctx.run.steer.lock().unwrap().is_empty() {
+                    continue;
+                }
             }
             return Ok(if turn.finish_reason.as_deref() == Some("length") { "length".into() } else { "completed".into() });
         }
@@ -758,7 +791,11 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
                         if repeats >= 4 {
                             return Ok("loop".into());
                         }
-                        let asm = if call.name == "browser" { browse::assess(ctx, &args).await } else { tools::assess(ctx, &call.name, &args) };
+                        let asm = match call.name.as_str() {
+                            "browser" => browse::assess(ctx, &args).await,
+                            "computer" => computer::assess(ctx, &args),
+                            _ => tools::assess(ctx, &call.name, &args),
+                        };
                         if is_main || ctx.depth > 0 {
                             emit(core, sid, "tool_start", json!({
                                 "id": call.id, "name": call.name, "args": args, "summary": asm.summary, "sub": ctx.depth > 0

@@ -46,6 +46,7 @@ pub struct Settings {
     pub disabled_skills: Vec<String>,
     pub updates: UpdateSettings,
     pub browser: BrowserSettings,
+    pub computer: ComputerSettings,
 }
 
 /// FerIDE'nin kontrol ettiği tarayıcı (bkz. `browser`).
@@ -60,6 +61,21 @@ pub struct BrowserSettings {
     pub path: Option<PathBuf>,
     /// auto | embedded | chrome — "auto": FerIDE penceresinin içinde (Windows masaüstü), yoksa ayrı pencerede.
     pub engine: String,
+}
+
+/// Ajanın bilgisayarı kullanması (`computer` aracı: ekranı görme, fare ve klavye). Şimdilik Windows'ta.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComputerSettings {
+    pub enabled: bool,
+    /// fast | balanced | deliberate — fare imlecinin hedefe gidiş hızı ve işlemler arası bekleme.
+    pub speed: String,
+}
+
+impl Default for ComputerSettings {
+    fn default() -> Self {
+        Self { enabled: true, speed: "balanced".into() }
+    }
 }
 
 impl Default for BrowserSettings {
@@ -96,6 +112,7 @@ impl Default for Settings {
             disabled_skills: vec![],
             updates: UpdateSettings::default(),
             browser: BrowserSettings::default(),
+            computer: ComputerSettings::default(),
         }
     }
 }

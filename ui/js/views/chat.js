@@ -273,6 +273,10 @@ export function answerApproval(id, answer) {
 
 function setRunning(r) {
   running = r;
+  if (input) {
+    input.dataset.ph ??= input.placeholder;
+    input.placeholder = r ? 'Görev sürerken ek talimat yazabilirsiniz; ajan bir sonraki adımda dikkate alır (Enter)…' : input.dataset.ph;
+  }
   sendBtn.classList.toggle('stop', r);
   sendBtn.title = r ? 'Durdur' : 'Gönder';
   sendBtn.innerHTML = '';
@@ -683,6 +687,11 @@ function diffPre(text) {
 
 async function finishLive(ev) {
   setRunning(false);
+  if (ev.unsent?.length && input) {
+    input.value = [ev.unsent.join('\n'), input.value].filter(Boolean).join('\n');
+    autosize();
+    toast('Görev, ek talimatınız ajana ulaşmadan bitti; mesajınız kutuya geri kondu. Göndermek için Enter\'a basın.');
+  }
   const reasons = { cancelled: 'Durduruldu.', max_steps: 'En fazla adım sayısına ulaşıldı. "Devam et" yazarak sürdürebilirsiniz.', loop: 'Aynı işlem art arda tekrarlandığı için durduruldu.', length: 'Yanıt uzunluk sınırına ulaştı; "devam et" yazın.' };
   if (live) {
     clearTimeout(live.renderTimer);
@@ -721,7 +730,8 @@ async function finishLive(ev) {
 
 async function send() {
   const text = input.value.trim();
-  if (!text || running) return;
+  if (!text) return;
+  if (running) return steer(text);
   const images = attachments.slice();
   input.value = '';
   attachments = [];
@@ -733,6 +743,24 @@ async function send() {
     attachments = images;
     renderAttachments();
     autosize();
+  }
+}
+
+/** Görev sürerken yazılan ek talimat: ajan bir sonraki adımda görür (Skydive gibi araya girip yönlendirme). */
+async function steer(text) {
+  input.value = '';
+  autosize();
+  const note = h('div', { class: 'steer-note' }, h('b', {}, 'Siz (görev sürerken): '), text);
+  if (live) live.block.body.insertBefore(note, live.status);
+  else msgsEl.append(note);
+  scrollBottom(true);
+  try {
+    await S.rpc.call('chat.steer', { session, text });
+  } catch (e) {
+    note.remove();
+    input.value = text;
+    autosize();
+    toast(e.message, 'err');
   }
 }
 

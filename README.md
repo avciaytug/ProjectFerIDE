@@ -19,8 +19,16 @@ Windows, Linux ve macOS'ta aynı davranış.
   sayfayı orada doğrudan kullanır, hesaplarınıza orada girersiniz; kontrolü istediğiniz an alabilirsiniz. Google gibi
   uygulama içi tarayıcıya girişi kapatan hesaplar için (ve macOS/Linux'ta) bilgisayardaki Chrome / Edge / Brave
   FerIDE'ye ayrılmış bir profille ayrı pencerede açılır; panel onun canlı görüntüsünü gösterir.
+- **Bilgisayarı kullanma (Windows):** ajan masaüstü uygulamalarını sizin gibi kullanır: ekrana bakar, gerçek fare
+  imleciyle tıklar, yazar, kısayol tuşlarına basar, uygulama açar ve pencereler arasında geçer. Öğeleri Windows'un
+  erişilebilirlik altyapısından (UI Automation) okur, ekran görüntüsüne de bakar. Bir şeyin nerede olduğunu tıklamadan
+  ekranda daire içine alıp açıklayabilir (öğretme). Ekranın üstündeki panelde ne yaptığı yazar; Esc'e iki kez basarak
+  ya da paneldeki "Durdur" ile durdurursunuz; fareyi kullanırsanız ajan bekler. Ajan çalışırken yazmaya devam
+  edebilirsiniz: mesajınız görevi durdurmadan bir sonraki adımda ajana öncelikli olarak iletilir. Her sohbette ilk kullanımda izin
+  istenir; gönder, sil, satın al gibi işlemler her seferinde onayınıza gelir; parola alanlarına yazmaz.
 - **Güvenlik:** dört izin modu (Plan · Sor · Düzenlemelere izin ver · Tam otonom), yıkıcı komut engeli,
   korumalı yollar, istem enjeksiyonuna karşı güvenilmeyen içerik ayrımı, her değişiklik için geri alma noktası.
+  SSH anahtarları, bulut kimlik bilgileri, `.env` ve parola dosyaları ajana her modda sorulmadan okutulmaz.
   Tarayıcıda ajan şifre, kart ve doğrulama kodu yazamaz; ödeme, satın alma, gönderme gibi geri dönüşü olmayabilecek
   işlemler her modda onayınıza gelir.
 - **Model Merkezi:** bellek-farkında başlatma planı (GPU / GPU+RAM / MoE uzmanları RAM'de / CPU), Hugging Face'ten

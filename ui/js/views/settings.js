@@ -160,6 +160,19 @@ function agent(body) {
     field('Araç çıktısı sınırı', 'Modele verilen en fazla karakter', select(a.max_tool_output_chars, [[8000, '8 bin'], [16000, '16 bin'], [32000, '32 bin'], [64000, '64 bin']], (v) => saveSettings({ agent: { max_tool_output_chars: Number(v) } }))),
     field('Düzenleme sonrası denetim', 'Ajan bir dosyayı yazınca ya da düzenleyince dosyanın diline göre hızlı bir hata denetimi çalışır ve bulunan hatalar hemen ajana bildirilir: JSON, TOML, Python, JavaScript, kabuk betikleri, Go ve Rust (rustfmt). "Tam otonom" modunda ayrıca cargo check ve TypeScript için tsc çalışır.',
       check(a.check_after_edit !== false, (v) => saveSettings({ agent: { check_after_edit: v } })))));
+  const c = S.settings.computer || {};
+  const li = (t) => h('li', {}, t);
+  body.append(h('div', { class: 'section' },
+    h('div', { class: 'sh' }, h('h3', {}, 'Bilgisayarı kullanma')),
+    h('div', { class: 'small muted', style: { marginBottom: '8px' } }, 'Ajan masaüstü uygulamalarını sizin gibi kullanır: ekrana bakar, gerçek fare imleciyle tıklar, yazar, kısayollara basar, uygulama açar ve pencere değiştirir. Ekranın üstündeki panelde ne yaptığı yazar; size bir şeyi göstermek için ekranda turuncu bir daire çizip açıklar. Durdurmak için Esc\'e iki kez basın ya da paneldeki "Durdur"a tıklayın. Fareyi ya da klavyeyi kullanırsanız ajan bekler, bıraktığınızda devam eder. Şimdilik Windows\'ta.'),
+    field('Ajanın bilgisayarı kullanması', 'Her sohbette ilk kullanımda izniniz istenir.', check(c.enabled !== false, (v) => saveSettings({ computer: { enabled: v } }), 'Açık')),
+    field('Fare hızı', 'Dikkatli: imleç hedefe yavaşça gider, izlemesi kolaydır. Hızlı: imleç doğrudan hedefe atlar.',
+      select(c.speed || 'balanced', [['deliberate', 'Dikkatli'], ['balanced', 'Dengeli'], ['fast', 'Hızlı']], (v) => saveSettings({ computer: { speed: v } }))),
+    h('ul', { class: 'small', style: { margin: '8px 0 0', paddingLeft: '18px', lineHeight: '1.7' } },
+      li('Gönderme, silme, satın alma gibi düğmeler ve Ctrl+Enter / Shift+Delete tuşları "Tam otonom" modunda bile her seferinde onayınıza gelir.'),
+      li('Ajan parola alanlarına, kart ve kimlik numarası yazmaz; FerIDE\'nin kendi penceresine (onay kartlarına) dokunamaz.'),
+      li('Plan modunda ajan yalnızca ekrana bakabilir.'),
+      li('Ekran görüntüleri diske kaydedilmez; yalnızca modele gösterilir.'))));
   body.append(h('div', { class: 'section' }, h('div', { class: 'sh' }, h('h3', {}, 'Proje talimatları')),
     h('div', { class: 'small muted' }, 'Çalışma alanının kökündeki FERIDE.md (ya da AGENTS.md / CLAUDE.md) dosyası her görevde ajana proje talimatı olarak verilir. Kod stili, test komutu, yasaklar gibi kalıcı kuralları buraya yazın.')));
 }

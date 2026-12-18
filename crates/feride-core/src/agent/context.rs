@@ -129,7 +129,7 @@ pub fn elide_browser(messages: &mut [Value]) {
     let full: Vec<usize> = messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| m["role"] == "tool" && m["name"] == "browser" && (!m["content"].is_string() || content_text(&m["content"]).chars().count() > 700))
+        .filter(|(_, m)| m["role"] == "tool" && (m["name"] == "browser" || m["name"] == "computer") && (!m["content"].is_string() || content_text(&m["content"]).chars().count() > 700))
         .map(|(i, _)| i)
         .collect();
     if full.len() <= BROWSER_FULL_MAX {

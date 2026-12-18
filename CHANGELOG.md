@@ -1,5 +1,52 @@
 # Sürüm notları
 
+## v5.4.30 beta — FerIDE bilgisayarı sizin gibi kullanıyor
+
+**Bilgisayarı kullanma (Windows)**
+
+- Yeni `computer` aracı: ajan masaüstü uygulamalarını (Not Defteri, Excel, Word, Paint, Dosya Gezgini, Ayarlar…) sizin
+  gibi kullanıyor. Ekrana bakıyor (ekran görüntüsü ve etkin pencerenin düğme, alan, menü gibi öğeleri), gerçek fare
+  imleciyle tıklıyor, yazıyor, kısayol tuşlarına basıyor, kaydırıyor, sürüklüyor, uygulama açıyor ve pencere değiştiriyor.
+  Öğeleri Windows'un erişilebilirlik altyapısından (UI Automation) okuduğu için yalnızca görüntüye bakmaktan daha isabetli
+  tıklıyor; öğesi okunamayan pencerelerde ekran görüntüsündeki konumu kullanıyor.
+- Öğretme: ajan bir şeyin nerede olduğunu tıklamadan gösterebiliyor; ekranda turuncu bir daire çizip yanına açıklama yazıyor.
+- Ajan çalışırken ekranın üstünde ortada ne yaptığını söyleyen küçük bir panel ve hedefi gösteren işaretler çıkıyor.
+  İmleç hedefe izlenebilir bir hızla gidiyor (Ayarlar > Ajan: Dikkatli / Dengeli / Hızlı).
+- Durdurmak için Esc'e iki kez basın ya da paneldeki "Durdur"a tıklayın. Fareyi ya da klavyeyi kullanırsanız ajan
+  yarıda bırakıp bekliyor; bıraktığınızda ekrana yeniden bakıp devam ediyor.
+- Güvenlik: her sohbette ilk kullanımda izniniz isteniyor ("Tam otonom" modunda da). Gönder, sil, satın al gibi düğmeler
+  ve Ctrl+Enter / Shift+Delete her seferinde onayınıza geliyor. Ajan parola alanlarına, kart ve kimlik numarası yazmıyor;
+  FerIDE'nin kendi penceresine (onay kartlarına) dokunamıyor. Plan modunda yalnızca ekrana bakabiliyor. Ekrandaki yazılar
+  ajana "dış veri" olarak veriliyor. Ekran görüntüleri diske kaydedilmiyor.
+
+**Görev sürerken yönlendirme (tüm araçlar için)**
+
+- Ajan çalışırken yazmaya devam edebilirsiniz: yazdığınız mesaj görevi durdurmadan bir sonraki adımda ajana öncelikli
+  olarak iletiliyor ("şunu değil bunu yap", "dur, önce kaydet"). Mesajınız sohbette ajanın işinin arasında görünüyor.
+  Görev siz yazarken biterse mesajınız kaybolmuyor, yazı kutusuna geri konuyor.
+
+**Güvenlik düzeltmeleri**
+
+- Ajan gizli dosyaları onaysız okuyabiliyordu: `read_file`, `read_document`, `grep` ve tarayıcıda `file:` adresleri
+  SSH anahtarlarına, bulut kimlik bilgilerine, `.env` dosyalarına ve FerIDE'nin oturum anahtarına (FerIDE'yi ve onay
+  kartlarını yönetmeye yeten WebSocket jetonu) ulaşabiliyordu. Artık FerIDE'nin sır dosyası ve oturum anahtarı hiçbir
+  modda okunmuyor; kimlik bilgisi klasörleri, anahtar, parola ve çerez dosyaları her modda (tam otomatikte de) soruluyor.
+  Klasör aramalarında bu dosyalar atlanıyor.
+- "Yalnızca okuyan komut" denetimi atlatılabiliyordu; bu komutlar onaysız ve plan modunda da çalışıyordu: satır sonu ya
+  da tek `&` ile ikinci komut, PowerShell'de parantez ve `{ }` içinde komut (`ls (Remove-Item x)`, `gci | where { … }`),
+  `rg --pre`, `find -fprint/-ok`, `sort -o`, `tree -o`, `uniq girdi çıktı`, `git branch -D`, `git tag -d`,
+  `git remote add`. Hepsi kapatıldı.
+- Kimlik bilgisi dosyalarına değen komutlar (`cat ~/.ssh/id_rsa`, `.env`, tarayıcı parola dosyaları, kayıtlı parola
+  çıkarma araçları) her modda soruluyor.
+- Depo ayarı ve kancaları (`.git/config`, `.git/hooks`) ve skill klasörü her modda onaya tabi: buralara yazılanlar
+  sonradan sıradan bir `git status` ile ya da sonraki sohbetlerde kendiliğinden çalışabiliyordu.
+
+**Düzeltmeler**
+
+- Ctrl+J (sohbeti tam ekran yapma) basınca yazılar gelmiyordu: Windows masaüstü uygulamasında WebView2, Ctrl+J'yi
+  kendi "İndirilenler" kısayolu olarak da işleyip klavye odağını alıyordu. Gömülü tarayıcının kendi kısayolları
+  (Ctrl+J, Ctrl+P, Ctrl+F, F5, Alt+←…) FerIDE arayüzünde kapatıldı; F5 ile yenileme arayüzden yapılıyor.
+
 ## v5.4.29 beta — Claude Code ağır işi FerIDE'ye veriyor (MCP sunucusu)
 
 **Claude Code ile birlikte çalışma**

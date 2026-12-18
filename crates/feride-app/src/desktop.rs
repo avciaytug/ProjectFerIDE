@@ -89,6 +89,14 @@ pub fn run(
             }
             wry::NewWindowResponse::Deny
         });
+    // WebView2'nin tarayıcı kısayolları kapalı: Ctrl+J (indirilenler), Ctrl+P (yazdır), F5 (yenile), Alt+← (geri)…
+    // FerIDE'nin kendi kısayollarıyla çakışıyordu. Ctrl+J sohbet odak modunu açarken WebView2 arkada indirilenler
+    // penceresini de açıp klavye odağını alıyordu; yazılanlar sohbete gitmiyordu. Tuşlar arayüze yine ulaşır.
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_browser_accelerator_keys(false)
+    };
 
     #[cfg(not(target_os = "linux"))]
     let webview = builder.build(&window)?;

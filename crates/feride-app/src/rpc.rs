@@ -422,6 +422,19 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             };
             json!(agent::answer_approval(core, p_str(&p, "session")?, p_str(&p, "id")?, answer))
         }
+        // Görev sürerken ek talimat: ajan bir sonraki adımda görür.
+        "chat.steer" => {
+            let sid = p_str(&p, "session")?;
+            let text = p_str(&p, "text")?.trim().to_string();
+            if text.is_empty() {
+                anyhow::bail!("Mesaj boş.");
+            }
+            // Görev listesi kilitliyken eklenir: biten görev listeden çıktıktan sonra kalanları toplar, mesaj kaybolmaz.
+            let runs = core.runs.lock().unwrap();
+            let run = runs.get(sid).ok_or_else(|| anyhow::anyhow!("Bu sohbette çalışan bir görev yok."))?;
+            run.steer.lock().unwrap().push(text);
+            json!(true)
+        }
         "chat.delete" => {
             let id = p_str(&p, "id")?;
             agent::stop(core, id);

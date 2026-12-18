@@ -55,6 +55,14 @@ screenshot: ekran görüntüsü · wait_for_user: kullanıcının bir işi yapma
     }})
 }
 
+/// `file:` adresinin yerel yolu (başka adreslerde `None`).
+fn file_url_path(u: &str) -> Option<std::path::PathBuf> {
+    if !u.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return None;
+    }
+    url::Url::parse(u).ok()?.to_file_path().ok()
+}
+
 /// Ajanın verdiği adres. Arama metni adres sayılmaz (web_search ya da arama adresi kullanılmalı).
 fn agent_url(raw: &str) -> Result<String, String> {
     let t = raw.trim();
@@ -123,6 +131,16 @@ pub async fn assess(ctx: &ToolCtx, a: &Value) -> Assessment {
                     let local = u.starts_with("file:") || u.starts_with("about:");
                     asm.risk = if local { Risk::Read } else { Risk::Network };
                     asm.private_network = !local && is_private_url(&u);
+                    // Kimlik bilgisi ve FerIDE'nin sırları tarayıcıda hiç açılmaz (okuma aracı kullanıcıya sorar).
+                    if let Some(p) = file_url_path(&u) {
+                        if super::permissions::read_decision(&ctx.core.paths, &p).is_some() {
+                            asm.block = Some(format!(
+                                "{} hassas bir dosya/klasör (kimlik bilgisi, anahtar ya da FerIDE'nin sırrı); tarayıcıda açılmaz. \
+                                 Gerekiyorsa read_file kullan: kullanıcıya sorulur.",
+                                p.display()
+                            ));
+                        }
+                    }
                 }
                 Err(e) => {
                     asm.summary = format!("Tarayıcıda aç: {raw}");
@@ -221,6 +239,25 @@ pub async fn execute(ctx: &ToolCtx, a: &Value) -> ToolResult {
     let r = tokio::select! {
         r = run(ctx, &mgr, &settings, action, a) => r,
         _ = ctx.cancel.cancelled() => Err("İptal edildi.".into()),
+    };
+    // Yerel dosya sayfasına (file:) bağlantıyla da gelinebilir (ör. klasör listesinden .ssh'e tıklayarak). Etkin sekme
+    // bir kimlik bilgisi ya da FerIDE sırrı gösteriyorsa içerik modele verilmez ve sekme boşaltılır.
+    let secret = mgr.tabs().into_iter().find(|t| t.active).and_then(|t| {
+        let p = file_url_path(&t.url)?;
+        super::permissions::read_decision(&ctx.core.paths, &p).map(|_| p)
+    });
+    let r = match secret {
+        Some(p) => {
+            if let Ok((cdp, tab)) = mgr.tab(&settings).await {
+                let _ = mgr.navigate(&cdp, &tab, "about:blank").await;
+            }
+            Err(format!(
+                "{} hassas bir dosya (kimlik bilgisi, anahtar ya da FerIDE'nin sırrı); içeriği tarayıcıyla okunmaz. Gerekiyorsa \
+                 read_file kullan: kullanıcıya sorulur.",
+                p.display()
+            ))
+        }
+        None => r,
     };
     mgr.set_agent(None);
     r.unwrap_or_else(ToolResult::err)

@@ -143,6 +143,13 @@ pub fn typing(f: &ElementInfo, text: &str) -> Verdict {
     Verdict::Ok
 }
 
+/// Kısa bir düğme/menü adı geri dönüşü olmayabilecek bir işlem mi (öde, satın al, gönder, sil…)? Masaüstü uygulamaları
+/// için de kullanılır (agent::computer).
+pub fn dangerous_label(name: &str) -> bool {
+    let n = fold(name.trim());
+    !n.is_empty() && n.split_whitespace().count() <= 6 && DANGER.is_match(&n)
+}
+
 /// Bu öğeye tıklamak kullanıcının o anki onayını gerektiriyor mu?
 pub fn click(f: &ElementInfo) -> Verdict {
     // Dosya seçme alanı işletim sisteminin dosya penceresini açar; hangi dosyanın yükleneceğine kullanıcı karar verir.

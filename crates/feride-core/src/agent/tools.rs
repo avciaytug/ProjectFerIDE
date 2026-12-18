@@ -255,10 +255,17 @@ fn ext_of(p: &Path) -> String {
 pub fn assess(ctx: &ToolCtx, name: &str, a: &Value) -> Assessment {
     let mut asm = Assessment::default();
     match name {
-        "read_file" | "read_document" => asm.summary = format!("Oku: {}", s(a, "path")),
+        "read_file" | "read_document" => {
+            asm.summary = format!("Oku: {}", s(a, "path"));
+            asm.targets.push(resolve_path(ctx, s(a, "path")));
+        }
         "list_directory" => asm.summary = format!("Listele: {}", if s(a, "path").is_empty() { "." } else { s(a, "path") }),
         "glob" => asm.summary = format!("Dosya ara: {}", s(a, "pattern")),
-        "grep" => asm.summary = format!("İçerik ara: {}", s(a, "pattern")),
+        "grep" => {
+            asm.summary = format!("İçerik ara: {}", s(a, "pattern"));
+            // Kök bir kimlik bilgisi dosyası/klasörüyse sorulur; klasör taramasında bu dosyalar atlanır (grep_tool).
+            asm.targets.push(if s(a, "path").is_empty() { ctx.workspace.clone() } else { resolve_path(ctx, s(a, "path")) });
+        }
         "write_file" => {
             let p = resolve_path(ctx, s(a, "path"));
             let old = std::fs::read_to_string(&p).unwrap_or_default();
@@ -505,6 +512,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, a: &Value) -> ToolResult {
         "web_search" => return web_search(ctx, a).await,
         "fetch_url" => return fetch_url(a).await,
         "browser" => return super::browse::execute(ctx, a).await,
+        "computer" => return super::computer::execute(ctx, a).await,
         "todo_write" => todo_write(ctx, a),
         "use_skill" => use_skill(ctx, a),
         "save_skill" => crate::skills::save(&ctx.core.paths.skills(), s(a, "name"), s(a, "description"), s(a, "content"))
@@ -677,12 +685,17 @@ fn grep_tool(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
             .collect();
         return Ok(ToolResult::ok(if out.is_empty() { "Eşleşme yok.".into() } else { out.join("\n") }));
     }
-    let hits = crate::fsops::search(&root, s(a, "pattern"), true, !a["case_insensitive"].as_bool().unwrap_or(false), include, max)
+    let mut hits = crate::fsops::search(&root, s(a, "pattern"), true, !a["case_insensitive"].as_bool().unwrap_or(false), include, max)
         .map_err(|e| format!("geçersiz düzenli ifade: {e}"))?;
+    // Klasör taramasında kimlik bilgisi/anahtar dosyaları ve FerIDE'nin sırları atlanır (okumaları ayrıca onay ister).
+    let before = hits.len();
+    hits.retain(|h| super::permissions::read_decision(&ctx.core.paths, &h.path).is_none());
+    let skipped = before - hits.len();
+    let note = if skipped > 0 { format!("\n({skipped} eşleşme gizli/kimlik bilgisi dosyasında olduğu için gösterilmedi.)") } else { String::new() };
     if hits.is_empty() {
-        return Ok(ToolResult::ok("Eşleşme yok."));
+        return Ok(ToolResult::ok(format!("Eşleşme yok.{note}")));
     }
-    Ok(ToolResult::ok(hits.iter().map(|h| format!("{}:{}: {}", h.path.display(), h.line, h.text)).collect::<Vec<_>>().join("\n")))
+    Ok(ToolResult::ok(hits.iter().map(|h| format!("{}:{}: {}", h.path.display(), h.line, h.text)).collect::<Vec<_>>().join("\n") + &note))
 }
 
 fn write_file(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {

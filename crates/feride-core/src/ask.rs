@@ -134,25 +134,8 @@ pub fn blocked_for_reading(paths: &Paths, p: &Path) -> Option<&'static str> {
     if own.iter().any(|x| is_within(x, p)) {
         return Some("FerIDE'nin ayar, sır ve oturum dosyaları okunmaz.");
     }
-    let h = &paths.home;
-    let dirs = [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config/gcloud", ".password-store"];
-    if dirs.iter().any(|d| is_within(&h.join(d), p)) {
-        return Some("kimlik bilgisi klasöründeki dosyalar okunmaz.");
-    }
-    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let secret_names = [
-        ".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials", "credentials.json", ".env", "id_rsa", "id_dsa",
-        "id_ecdsa", "id_ed25519",
-    ];
-    let env_like = name.starts_with(".env.") && ![".example", ".sample", ".template", ".dist"].iter().any(|s| name.ends_with(s));
-    if secret_names.contains(&name.as_str()) || env_like {
-        return Some("parola / gizli anahtar içerebilecek dosyalar okunmaz.");
-    }
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if ["pem", "key", "p12", "pfx", "jks", "keystore", "kdbx", "ppk"].contains(&ext.as_str()) {
-        return Some("anahtar ve sertifika dosyaları okunmaz.");
-    }
-    None
+    // Ajanın okuma denetimiyle aynı liste (kimlik bilgisi klasörleri, anahtar, parola ve çerez dosyaları).
+    crate::agent::permissions::credential_kind(paths, p).map(|_| "kimlik bilgisi, anahtar, parola ve çerez dosyaları okunmaz.")
 }
 
 #[cfg(test)]
