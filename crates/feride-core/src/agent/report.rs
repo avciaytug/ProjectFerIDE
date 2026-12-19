@@ -137,8 +137,10 @@ pub fn assemble(i: Inputs) -> Report {
     } else {
         match final_reply(turn_msgs).or_else(|| last_assistant_text(turn_msgs)) {
             Some(t) => {
-                let (t, cut) = limit_words(&collapse_code(&t), i.max_words);
-                (Some(t), cut)
+                // Uzun kod blokları kısaltıldıysa da yanıtın tamamı yalnızca FerIDE'dedir.
+                let (collapsed, shortened) = collapse_code_flag(&t);
+                let (t, cut) = limit_words(&collapsed, i.max_words);
+                (Some(t), cut || shortened)
             }
             None => (None, false),
         }
@@ -481,8 +483,14 @@ pub fn limit_words(text: &str, max: usize) -> (String, bool) {
 
 /// Uzun kod bloklarını (``` … ```) ilk birkaç satırına indirir: yanıtla birlikte dosya içeriği dönmesin.
 pub fn collapse_code(text: &str) -> String {
+    collapse_code_flag(text).0
+}
+
+/// `collapse_code` ve bir kod bloğundan satır atılıp atılmadığı.
+fn collapse_code_flag(text: &str) -> (String, bool) {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut shortened = false;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -499,6 +507,7 @@ pub fn collapse_code(text: &str) -> String {
         if body.len() > CODE_MAX_LINES {
             out.extend(body[..CODE_KEEP_LINES].iter().map(|l| l.to_string()));
             out.push(format!("… ({} satır daha kısaltıldı)", body.len() - CODE_KEEP_LINES));
+            shortened = true;
         } else {
             out.extend(body.iter().map(|l| l.to_string()));
         }
@@ -513,7 +522,7 @@ pub fn collapse_code(text: &str) -> String {
             }
         }
     }
-    out.join("\n")
+    (out.join("\n"), shortened)
 }
 
 #[cfg(test)]
@@ -551,6 +560,10 @@ mod tests {
         let open = format!("```\n{}", long.join("\n"));
         let c = collapse_code(&open);
         assert!(c.ends_with("… (36 satır daha kısaltıldı)\n```"), "{c}");
+        // Kısaltma bayrağı: yalnızca satır atıldıysa (satır sonları ya da kısa bloğun kapatılması sayılmaz).
+        assert!(collapse_code_flag(&text).1);
+        assert!(!collapse_code_flag("Merhaba\r\n```\na\n```\n").1);
+        assert!(!collapse_code_flag("```\nkısa ama kapanmamış").1);
     }
 
     #[test]

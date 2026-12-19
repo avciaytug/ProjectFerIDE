@@ -65,6 +65,14 @@ impl GgufInfo {
             + self.recurrent_state_bytes
             + KV_EXTRA
     }
+    /// llama-server'ın bir bağlam kontrol noktasının (RAM'de) boyutu: kayan pencereli katmanların pencere + 2 hücrelik
+    /// KV'si ve yinelemeli katmanların durumu (ölçülen, b13269). Hangi katmanların pencereli olduğu bilinmiyorsa bütün
+    /// katmanlar pencereli sayılır (üst sınır). Tam dikkatli modellerde 0: sunucu onlarda kontrol noktası tutmaz.
+    pub fn checkpoint_bytes(&self) -> u64 {
+        let per_token = if self.swa_kv_per_token > 0 { self.swa_kv_per_token } else { self.full_kv_per_token };
+        let swa = if self.sliding_window > 0 { per_token * (self.sliding_window + 2) } else { 0 };
+        swa + self.recurrent_state_bytes
+    }
     /// llama-server'ın GPU'da ayırdığı hesap tamponu: toplu işlemdeki her token için ara sonuçlar (FFN + gizli
     /// katman), dikkat maskesi (bağlam × toplu işlem, f16) ve birkaç çıktı tokeninin logitleri. Gerçek sunucu
     /// ölçümlerinin (Gemma 4 12B, Vulkan: ub 256–2048, bağlam 16K–128K) %10–60 üstünde, güvenli tarafta kalır.

@@ -19,6 +19,13 @@ export async function render(panel) {
   fill(list);
 }
 
+/** Sohbeti FerIDE dışından başlatan kaynak: [etiket, açıklama]. */
+const ORIGIN_LABEL = {
+  'claude-code': ['Claude Code', 'Bu görevi Claude Code verdi (FerIDE MCP sunucusu üzerinden)'],
+  telegram: ['Telegram', 'Bu sohbet Telegram\'dan başladı'],
+  schedule: ['Zamanlanmış', 'Bu sohbeti zamanlanmış bir görev açtı'],
+};
+
 async function fill(list) {
   let data;
   try { data = await S.rpc.call('chat.sessions'); } catch (e) { list.innerHTML = ''; list.append(h('div', { class: 'empty' }, e.message)); return; }
@@ -30,7 +37,7 @@ async function fill(list) {
     const row = h('div', { class: `list-item ${Chat.currentId() === s.id ? 'active' : ''}`, onclick: () => Chat.load(s.id) },
       running ? h('span', { class: 'dot warn', title: 'Çalışıyor' }) : s.pinned ? icon('pin') : icon('chat'),
       h('div', { class: 'grow' }, h('div', { class: 't' }, s.title), h('div', { class: 'muted tiny' }, relTime(s.updated_at), s.workspace ? ` • ${String(s.workspace).split(/[\\/]/).pop()}` : '',
-        s.origin === 'claude-code' ? h('span', { title: 'Bu görevi Claude Code verdi (FerIDE MCP sunucusu üzerinden)' }, ' • Claude Code') : null)),
+        ORIGIN_LABEL[s.origin] ? h('span', { title: ORIGIN_LABEL[s.origin][1] }, ` • ${ORIGIN_LABEL[s.origin][0]}`) : null)),
       h('div', { class: 'acts' }, h('button', { class: 'icon-btn', title: 'Diğer', onclick: (e) => { e.stopPropagation(); menu(e, s); } }, icon('more'))));
     row.addEventListener('contextmenu', (e) => { e.preventDefault(); menu(e, s); });
     list.append(row);

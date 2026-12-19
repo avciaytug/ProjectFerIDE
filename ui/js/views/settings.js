@@ -1,4 +1,4 @@
-// Ayarlar: genel, ajan ve güvenlik, düzenleyici, ses, MCP, skill'ler, hafıza.
+// Ayarlar: genel, ajan ve güvenlik, düzenleyici, ses, MCP, skill'ler, hafıza, Telegram, zamanlanmış görevler.
 import { S, saveSettings, loadSettings, restartForUpdate } from '../app.js';
 import { h, icon, toast, relTime, confirmBox, modal, renderMarkdown, fmtBytes, fmtVersion } from '../util.js';
 import * as Editor from './editor.js';
@@ -19,6 +19,8 @@ const TABS = [
   ['skills', 'Skill\'ler', 'sparkles'],
   ['memory', 'Hafıza', 'brain'],
   ['voice', 'Ses', 'volume'],
+  ['telegram', 'Telegram', 'send'],
+  ['schedules', 'Zamanlanmış görevler', 'clock'],
 ];
 
 function render() {
@@ -27,7 +29,7 @@ function render() {
     TABS.map(([id, label, ic]) => h('button', { class: `btn ${tab === id ? 'primary' : 'ghost'}`, onclick: () => { tab = id; render(); } }, icon(ic), label)));
   const body = h('div');
   el.append(h('div', { class: 'page-inner' }, h('h2', {}, 'Ayarlar'), nav, body));
-  ({ general, agent, browser, mcp, skills, memory, voice })[tab](body);
+  ({ general, agent, browser, mcp, skills, memory, voice, telegram, schedules })[tab](body);
 }
 
 // ---------------------------------------------------------------- güncellemeler
@@ -320,5 +322,282 @@ async function voice(body) {
     field('Konuşma tanıma', 'Canlı sohbette', select(v.stt_quality === 'fast' ? 'fast' : 'auto', [['auto', 'En doğru — Whisper large-v3-turbo (önerilen)'], ['fast', 'Hızlı — Whisper small (~1 sn, Türkçede daha çok hata)']], (x) => saveSettings({ voice: { stt_quality: x } }))),
     field('Konuşma hızı', null, select(v.speed, [[0.8, 'Yavaş'], [1.0, 'Normal'], [1.15, 'Hızlı'], [1.3, 'Çok hızlı']], (x) => saveSettings({ voice: { speed: Number(x) } }))),
     field('Yanıtları sesli oku', 'Ajan her görev sonunda yanıtını okur', check(v.auto_speak, (x) => saveSettings({ voice: { auto_speak: x } }), 'Etkin')),
+    field('"Hey Feride" ile uyandırma', 'FerIDE açıkken (küçültülmüş olsa da) mikrofon dinlemede kalır. "Hey Feride" deyince Feride hemen "Evet, dinliyorum" der ve sizi dinler; '
+      + 'bir süre konuşmazsanız yeniden beklemeye geçer. Ses bilgisayarınızdan çıkmaz, kaydedilmez. Konuşma tanıma motoru açık kalır (~1 GB ekran belleği).',
+      check(!!v.wake_word, (x) => saveSettings({ voice: { wake_word: x } }), 'Etkin')),
+    field('Her yerden çağırma', hotkeyNote(v), check(v.summon_hotkey !== false, (x) => saveSettings({ voice: { summon_hotkey: x } }), 'Etkin')),
+    h('div', { class: 'small muted', style: { margin: '2px 0 10px' } },
+      'Canlı sohbette görev sürerken konuşursanız söyledikleriniz görevi durdurmadan ajana ek talimat olarak gider. Hemen uygulanan sesli komutlar: '
+      + '"dur", "sus", "yeni sohbet", "hangi modeli kullanıyorsun", "modeller neler", "Gemma modeline geç", "düşünmeyi aç / kapat", "görüşürüz".'),
     field('Dene', null, h('button', { class: 'btn sm', disabled: !st.installed, onclick: () => import('./chat.js').then((c) => c.speak('Merhaba, ben Feride. Sesim düzgün geliyor mu?')) }, icon('volume'), 'Örnek cümle'))));
+}
+
+/** Her yerden çağırma kısayolunun açıklaması; kayıtlı kısayol masaüstü uygulamasından sonradan okunur. */
+function hotkeyNote(v) {
+  const el = h('span', {}, 'Kısayola basınca, hangi uygulamada olursanız olun Feride sizi dinlemeye başlar; konuşurken basarsanız susar (masaüstü uygulamasında).');
+  if (v.summon_hotkey === false) return el;
+  S.rpc.call('app.hotkey').then((r) => {
+    if (r?.key) el.textContent = `${r.key}: hangi uygulamada olursanız olun Feride sizi dinlemeye başlar; konuşurken basarsanız susar.`
+      + (r.key !== 'Ctrl+Alt+Boşluk' ? ' (Ctrl+Alt+Boşluk bu bilgisayarda başka bir uygulamada kayıtlı.)' : '');
+    else if (r?.taken) el.textContent = 'Kısayol alınamadı: Ctrl+Alt+Boşluk, Windows+Alt+Boşluk ve Ctrl+Shift+Alt+F başka uygulamalarda kayıtlı. "Hey Feride" demeniz yeterli.';
+  }).catch(() => {});
+  return el;
+}
+
+// ---------------------------------------------------------------- Telegram
+let tgBox = null;
+let tgTimer = null;
+
+/** Telegram durumu değişince (bağlandı, eşleşti…) yalnızca durum kutusu yenilenir; anahtar kutusuna yazılanlar korunur. */
+export function onTelegram(st) {
+  if (tgBox?.isConnected) renderTelegramBox(st);
+}
+
+async function telegram(body) {
+  const configured = S.secretsSet.includes('telegram_bot_token');
+  const tokenIn = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: configured ? '•••••• (kayıtlı)' : '123456789:AA…', style: { width: '360px', maxWidth: '100%' } });
+  const saveToken = async () => {
+    const v = tokenIn.value.trim();
+    if (!v) { tokenIn.focus(); return; }
+    try {
+      await S.rpc.call('secrets.set', { key: 'telegram_bot_token', value: v });
+      tokenIn.value = '';
+      await saveSettings({ telegram: { enabled: true } });
+      await loadSettings();
+      toast('Bot anahtarı kaydedildi. Telegram\'a bağlanılıyor…', 'ok');
+      render();
+    } catch (e) { toast(e.message, 'err', 9000); }
+  };
+  tokenIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveToken(); });
+  const removeToken = async () => {
+    if (!await confirmBox('Bot anahtarını sil', 'Telegram bağlantısı kapanır. Eşleştirilmiş hesaplar korunur; yeni bir anahtar girince yeniden kullanılır.', 'Sil', true)) return;
+    await S.rpc.call('secrets.set', { key: 'telegram_bot_token', value: '' });
+    await saveSettings({ telegram: { enabled: false } });
+    await loadSettings();
+    render();
+  };
+  tgBox = h('div', {}, h('div', { class: 'status-line' }, icon('loader', 'spin'), 'Okunuyor…'));
+  body.append(h('div', { class: 'section' },
+    h('div', { class: 'sh' }, h('h3', {}, 'Telegram\'dan Feride\'ye görev verin')),
+    h('div', { class: 'small muted', style: { marginBottom: '10px' } },
+      'Telefonunuzdaki Telegram\'dan Feride\'ye yazarak, sesli mesajla ya da fotoğrafla görev verin. Görevin durumu ve sonucu size Telegram\'da gelir; '
+      + 'onay isteyen işlemleri oradan onaylarsınız. Görevler bu bilgisayarda, FerIDE açıkken çalışır.'),
+    tgBox));
+  const li = (...c) => h('li', { style: { marginBottom: '6px' } }, ...c);
+  body.append(h('div', { class: 'section' },
+    h('div', { class: 'sh' }, h('h3', {}, configured ? 'Bot anahtarı' : 'Kurulum (bir kez, yaklaşık 2 dakika)')),
+    configured ? null : h('ol', { class: 'small', style: { margin: '0 0 12px', paddingLeft: '20px', lineHeight: '1.6' } },
+      li('Telefonunuzda Telegram\'ı açın. Arama kutusuna ', h('b', {}, 'BotFather'), ' yazın ve adının yanında mavi onay işareti olan resmi hesabı açın.'),
+      li(h('b', {}, 'Başlat'), '\'a (Start) basın, sonra ', h('b', { class: 'mono' }, '/newbot'), ' yazıp gönderin.'),
+      li('BotFather sizden bir ad ister: örneğin ', h('b', {}, 'Feride'), ' yazın. Sonra bir kullanıcı adı ister: sonu ', h('b', {}, 'bot'), ' ile bitmeli, örneğin ', h('b', { class: 'mono' }, 'adiniz_feride_bot'), ' (alınmışsa başka bir ad deneyin).'),
+      li('BotFather size uzun bir ', h('b', {}, 'anahtar'), ' verir (', h('span', { class: 'mono' }, '123456789:AAH…'), '). Bu anahtar botunuzun şifresidir; kimseyle paylaşmayın. '
+        + 'Bilgisayara almanın en kolay yolu: bilgisayarda Telegram\'ı (masaüstü uygulaması ya da web.telegram.org) açıp BotFather sohbetinden kopyalamak.'),
+      li('Anahtarı aşağıdaki kutuya yapıştırıp ', h('b', {}, 'Kaydet'), '\'e basın. Sonra yukarıdaki ', h('b', {}, 'Eşleştir'), ' düğmesine basın ve FerIDE\'nin gösterdiği 6 haneli kodu Telegram\'da kendi botunuza gönderin.')),
+    h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } }, tokenIn,
+      h('button', { class: 'btn primary sm', onclick: saveToken }, icon('save'), 'Kaydet'),
+      configured ? h('button', { class: 'btn sm danger', onclick: removeToken }, 'Sil') : null),
+    configured ? h('div', { class: 'tiny muted', style: { marginTop: '6px' } }, 'Anahtarı değiştirmek için yenisini yapıştırıp Kaydet\'e basın. Anahtar ele geçtiyse BotFather\'da /revoke ile iptal edip yenisini buraya girin.') : null));
+  const sl = (t) => h('li', {}, t);
+  body.append(h('div', { class: 'section' }, h('div', { class: 'sh' }, h('h3', {}, 'Güvenlik')),
+    h('ul', { class: 'small', style: { margin: '0', paddingLeft: '18px', lineHeight: '1.7' } },
+      sl('Bot yalnızca eşleştirdiğiniz Telegram hesaplarını dinler; başkalarının mesajları yok sayılır. Grup sohbetlerinde çalışmaz.'),
+      sl('Telegram\'dan gelen görevlerde de FerIDE\'nin izin modu geçerlidir. Onay gereken işlemler size Telegram\'da düğmeyle sorulur.'),
+      sl('FerIDE kapalıyken gönderdiğiniz mesajlar sonradan çalıştırılmaz (10 dakikadan eski mesajlar).'),
+      sl('Bilgisayarınızda dışarıya açık bir bağlantı noktası açılmaz; FerIDE Telegram\'a kendisi bağlanır.'),
+      sl('Bot anahtarı bu bilgisayarda şifreli saklanır ve hiçbir yere yazılmaz.'),
+      sl('Telegram mesajları Telegram\'ın sunucularından geçer ve uçtan uca şifreli değildir: şifre, kart numarası gibi bilgileri yazmayın. FerIDE ekran görüntülerini Telegram\'a göndermez.'))));
+  await renderTelegramBox();
+}
+
+async function renderTelegramBox(st) {
+  if (!tgBox?.isConnected) return;
+  if (!st) st = await S.rpc.call('telegram.status').catch((e) => ({ state: 'error', error: e.message, users: [] }));
+  clearInterval(tgTimer);
+  const users = st.users || [];
+  const badge = !st.configured ? h('span', { class: 'badge' }, 'Kurulmadı')
+    : !st.enabled ? h('span', { class: 'badge' }, 'Kapalı')
+      : st.state === 'connected' ? h('span', { class: 'badge ok' }, 'Bağlı')
+        : st.state === 'connecting' ? h('span', { class: 'badge warn' }, 'Bağlanıyor…')
+          : st.state === 'error' ? h('span', { class: 'badge err' }, 'Sorun var') : h('span', { class: 'badge' }, 'Kapalı');
+  const botLink = () => (st.bot ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); window.ferideOpenUrl(`https://t.me/${st.bot}`); } }, `@${st.bot}`) : null);
+  const connected = st.configured && st.enabled && st.state === 'connected';
+  let pairing;
+  if (!st.configured) {
+    pairing = h('div', { class: 'small muted' }, 'Önce aşağıdaki adımlarla bot anahtarını kaydedin.');
+  } else if (st.pairing) {
+    let left = st.pairing.expires_secs;
+    const leftEl = h('span', {});
+    const tickLeft = () => { leftEl.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`; };
+    tickLeft();
+    tgTimer = setInterval(() => { left -= 1; if (left <= 0 || !leftEl.isConnected) { clearInterval(tgTimer); if (leftEl.isConnected) renderTelegramBox(); return; } tickLeft(); }, 1000);
+    pairing = h('div', { class: 'pair-box' },
+      h('div', { class: 'pair-code mono' }, `${st.pairing.code.slice(0, 3)} ${st.pairing.code.slice(3)}`),
+      h('div', { class: 'small' }, 'Telegram\'da botunuzu ', st.bot ? [botLink(), ' '] : null, 'açın, ', h('b', {}, 'Başlat'), '\'a basın ve bu kodu gönderin. Kalan süre: ', leftEl),
+      h('button', { class: 'btn sm', onclick: () => S.rpc.call('telegram.pair_cancel').catch(() => {}) }, 'Vazgeç'));
+  } else {
+    pairing = h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
+      h('button', { class: `btn sm ${users.length ? '' : 'primary'}`, disabled: !connected, onclick: () => S.rpc.call('telegram.pair').catch((e) => toast(e.message, 'err')) }, icon('login'), users.length ? 'Başka bir hesap eşleştir' : 'Eşleştir'),
+      h('span', { class: 'small muted' }, connected ? 'Telefonunuzdaki Telegram hesabını FerIDE\'ye bağlar.' : 'Eşleştirmek için önce bağlantının kurulması gerekiyor.'));
+  }
+  const userList = users.length
+    ? h('div', { class: 'col', style: { gap: '4px' } }, users.map((u) => h('div', { class: 'row', style: { gap: '8px' } },
+      icon('check'), h('span', { class: 'grow' }, u.name || String(u.id)),
+      h('button', { class: 'btn sm ghost', onclick: async () => {
+        if (!await confirmBox('Hesabı kaldır', `${u.name || u.id} artık Feride'ye Telegram'dan görev veremez.`, 'Kaldır', true)) return;
+        S.rpc.call('telegram.remove_user', { id: u.id }).then(() => loadSettings()).catch((e) => toast(e.message, 'err'));
+      } }, 'Kaldır'))))
+    : h('div', { class: 'small muted' }, 'Henüz eşleştirilmiş hesap yok.');
+  tgBox.innerHTML = '';
+  // Not: DOM'un append'i null'ı "null" yazısına çevirir; boş öğeler h() ile sarılarak atlanır.
+  tgBox.append(h('div', {},
+    h('div', { class: 'row', style: { gap: '8px', marginBottom: '8px', flexWrap: 'wrap' } }, badge, botLink(),
+      st.configured ? check(!!st.enabled, async (v) => { await saveSettings({ telegram: { enabled: v } }); renderTelegramBox(); }, 'Bağlantı açık') : null,
+      st.configured && st.enabled && st.state === 'error' ? h('button', { class: 'btn sm', onclick: () => S.rpc.call('telegram.reconnect') }, icon('refresh'), 'Yeniden bağlan') : null),
+    st.error && st.enabled ? h('div', { class: 'error-box' }, st.error) : null,
+    field('Eşleştirme', null, pairing),
+    field('Bağlı hesaplar', null, userList),
+    users.length && connected ? field('Deneme', null, h('button', { class: 'btn sm', onclick: () => S.rpc.call('telegram.test').then((r) => toast(`Deneme mesajı gönderildi (${r.sent} hesap).`, 'ok')).catch((e) => toast(e.message, 'err')) }, icon('send'), 'Deneme mesajı gönder')) : null,
+    users.length ? h('div', { class: 'small muted', style: { marginTop: '6px' } },
+      'Telegram\'da komutlar: /yeni (yeni sohbet), /dur (görevi durdur), /durum, /gorevler (zamanlanmış görevler), /yardim. Görev sürerken yazdıklarınız ek talimat olarak iletilir.') : null));
+}
+
+// ---------------------------------------------------------------- zamanlanmış görevler
+const DAY_SHORT = ['Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt', 'Paz'];
+const RESULT = { running: 'Çalışıyor', completed: 'Bitti', error: 'Hata ile bitti', cancelled: 'Durduruldu', loop: 'Döngüde durdu', repetition: 'Tekrarda durdu',
+  max_steps: 'Adım sınırına ulaştı', length: 'Uzunluk sınırına takıldı', missed: 'Kaçırıldı (FerIDE kapalıydı)' };
+const fmtLocal = (s) => (s ? new Date(s).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
+
+export function onSchedules() {
+  if (tab === 'schedules' && el?.isConnected && !document.querySelector('.modal-back')) render();
+}
+
+async function schedules(body) {
+  let data;
+  try { data = await S.rpc.call('schedule.list'); } catch (e) { body.append(h('div', { class: 'error-box' }, e.message)); return; }
+  const tg = await S.rpc.call('telegram.status').catch(() => null);
+  const sec = h('div', { class: 'section' },
+    h('div', { class: 'sh' }, h('h3', { class: 'grow' }, 'Zamanlanmış görevler'),
+      h('button', { class: 'btn primary sm', onclick: () => editSchedule(null, tg) }, icon('plus'), 'Yeni görev')),
+    h('div', { class: 'small muted', style: { marginBottom: '10px' } },
+      'Belirlediğiniz zamanda Feride\'nin kendiliğinden yapacağı işler: her sabah haber özeti, her pazartesi rapor, yarın 14:00\'te hatırlatma gibi. '
+      + 'Her çalıştırma yeni bir sohbet açar; bitince bildirim gelir (isterseniz Telegram\'a da). Görevler FerIDE açıkken çalışır; o saatte kapalıysa bir sonraki açılışta çalıştırılabilir. '
+      + 'Sohbette "her pazartesi 9\'da …" diyerek de ekleyebilirsiniz; her seferinde onayınız sorulur.'));
+  const list = data.schedules || [];
+  if (!list.length) {
+    sec.append(h('div', { class: 'empty' }, 'Henüz zamanlanmış görev yok.', h('br'),
+      h('button', { class: 'btn sm', onclick: () => editSchedule(null, tg) }, icon('plus'), 'İlk görevi ekle')));
+  } else {
+    const listEl = h('div', {});
+    for (const s of list) {
+      const running = !!data.running?.[s.id];
+      const result = running ? 'Çalışıyor…' : (RESULT[s.last_result] || s.last_result || '');
+      const last = s.last_run
+        ? h('div', { class: 'tiny muted' }, `Son çalışma: ${fmtLocal(s.last_run)}${result ? ` · ${result}` : ''}`,
+          s.last_session ? [' · ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); import('./chat.js').then((c) => c.load(s.last_session)); } }, 'Sohbeti aç')] : null)
+        : h('div', { class: 'tiny muted' }, s.last_result === 'missed' ? RESULT.missed : 'Henüz çalışmadı');
+      listEl.append(h('div', { class: `sched${s.enabled ? '' : ' off'}` },
+        h('div', { class: 'grow' },
+          h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '6px' } }, h('b', {}, s.title),
+            s.telegram ? h('span', { class: 'badge' }, 'Telegram\'a bildirir') : null,
+            running ? h('span', { class: 'badge warn' }, 'Çalışıyor') : null),
+          h('div', { class: 'small' }, s.describe, h('span', { class: 'muted' }, s.enabled ? (s.next_run ? ` · Sonraki: ${fmtLocal(s.next_run)}` : '') : ' · Kapalı')),
+          h('div', { class: 'tiny muted sched-prompt' }, s.prompt),
+          last),
+        h('div', { class: 'sched-acts' },
+          check(!!s.enabled, async (v) => { await S.rpc.call('schedule.save', { schedule: { id: s.id, enabled: v } }).catch((e) => toast(e.message, 'err', 8000)); render(); }, 'Açık'),
+          h('button', { class: 'icon-btn', title: 'Şimdi çalıştır', disabled: running, onclick: async () => {
+            try { const r = await S.rpc.call('schedule.run', { id: s.id }); toast('Görev başladı. Görmek için tıklayın.', 'ok', 6000, () => import('./chat.js').then((c) => c.load(r.session))); render(); } catch (e) { toast(e.message, 'err'); }
+          } }, icon('play')),
+          h('button', { class: 'icon-btn', title: 'Düzenle', onclick: () => editSchedule(s, tg) }, icon('edit')),
+          h('button', { class: 'icon-btn', title: 'Sil', onclick: async () => {
+            if (!await confirmBox('Görevi sil', `"${s.title}" zamanlanmış görevi silinsin mi? Daha önce açılan sohbetler kalır.`, 'Sil', true)) return;
+            await S.rpc.call('schedule.delete', { id: s.id }).catch((e) => toast(e.message, 'err'));
+            render();
+          } }, icon('trash')))));
+    }
+    sec.append(listEl);
+  }
+  body.append(sec);
+}
+
+/** Zamanlanmış görev ekleme/düzenleme penceresi. */
+function editSchedule(s, tg) {
+  const w = s?.when || { kind: 'daily', time: '09:00' };
+  const title = h('input', { type: 'text', value: s?.title || '', placeholder: 'Örn: Sabah haber özeti', style: { width: '100%' } });
+  const prompt = h('textarea', { rows: 5, placeholder: 'Örn: Türkiye ve dünya gündeminden en önemli 5 haberi kaynaklarıyla birlikte kısa maddeler halinde özetle.', style: { width: '100%' } }, s?.prompt || '');
+  const kind = h('select', {}, [['daily', 'Her gün'], ['weekly', 'Haftanın belirli günleri'], ['monthly', 'Her ay'], ['interval', 'Belirli aralıklarla'], ['once', 'Bir kez']]
+    .map(([v, l]) => h('option', { value: v, selected: v === w.kind }, l)));
+  const time = h('input', { type: 'time', value: w.time || '09:00' });
+  const days = DAY_SHORT.map((d, i) => h('label', { class: 'check', style: { marginRight: '6px' } },
+    h('input', { type: 'checkbox', value: String(i + 1), checked: (w.days || [1, 2, 3, 4, 5]).includes(i + 1) }), d));
+  const dom = h('input', { type: 'number', min: 1, max: 31, value: w.day || 1, style: { width: '70px' } });
+  const iv = w.minutes || 60;
+  const ivUnit = h('select', {}, h('option', { value: '1', selected: iv % 60 !== 0 }, 'dakikada'), h('option', { value: '60', selected: iv % 60 === 0 }, 'saatte'));
+  const ivNum = h('input', { type: 'number', min: 1, value: iv % 60 === 0 ? iv / 60 : iv, style: { width: '80px' } });
+  const pad = (n) => String(n).padStart(2, '0');
+  const tomorrow = new Date(Date.now() + 86400000);
+  const defAt = `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth() + 1)}-${pad(tomorrow.getDate())}T09:00`;
+  const at = h('input', { type: 'datetime-local', value: (w.at || defAt).slice(0, 16) });
+  const catchUp = h('input', { type: 'checkbox', checked: s ? s.catch_up !== false : true });
+  const tgPaired = !!(tg?.configured && tg?.users?.length);
+  const toTg = h('input', { type: 'checkbox', checked: s ? !!s.telegram : tgPaired, disabled: !tgPaired && !s?.telegram });
+  const preview = h('div', { class: 'small muted', style: { minHeight: '18px' } });
+  const whenRow = h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap', alignItems: 'center' } });
+  const currentWhen = () => {
+    switch (kind.value) {
+      case 'weekly': return { kind: 'weekly', days: days.map((l) => l.firstChild).filter((c) => c.checked).map((c) => Number(c.value)), time: time.value };
+      case 'monthly': return { kind: 'monthly', day: Number(dom.value) || 1, time: time.value };
+      case 'interval': return { kind: 'interval', minutes: Math.round((Number(ivNum.value) || 0) * Number(ivUnit.value)) };
+      case 'once': return { kind: 'once', at: at.value };
+      default: return { kind: 'daily', time: time.value };
+    }
+  };
+  let pv = 0;
+  const updatePreview = async () => {
+    const my = ++pv;
+    const r = await S.rpc.call('schedule.preview', { when: currentWhen() }).catch((e) => ({ ok: false, error: e.message }));
+    if (my !== pv) return;
+    preview.style.color = r.ok ? '' : 'var(--err)';
+    preview.textContent = r.ok ? `${r.describe}${r.next?.length ? ` · Sonraki: ${r.next.join(', ')}` : ' · Bu zaman geçmişte kaldı'}` : r.error;
+  };
+  const layout = () => {
+    whenRow.innerHTML = '';
+    const k = kind.value;
+    whenRow.append(kind);
+    if (k === 'weekly') whenRow.append(h('span', {}, days), h('span', { class: 'small muted' }, 'saat'), time);
+    else if (k === 'monthly') whenRow.append(h('span', { class: 'small muted' }, 'ayın'), dom, h('span', { class: 'small muted' }, '. günü, saat'), time);
+    else if (k === 'interval') whenRow.append(h('span', { class: 'small muted' }, 'her'), ivNum, ivUnit, h('span', { class: 'small muted' }, 'bir'));
+    else if (k === 'once') whenRow.append(at);
+    else whenRow.append(h('span', { class: 'small muted' }, 'saat'), time);
+    updatePreview();
+  };
+  kind.addEventListener('change', layout);
+  for (const x of [time, dom, ivNum, ivUnit, at]) x.addEventListener('change', updatePreview);
+  for (const d of days) d.firstChild.addEventListener('change', updatePreview);
+  layout();
+  const body = h('div', { class: 'col', style: { gap: '10px' } },
+    h('div', { class: 'col', style: { gap: '4px' } }, h('b', { class: 'small' }, 'Ad'), title),
+    h('div', { class: 'col', style: { gap: '4px' } }, h('b', { class: 'small' }, 'Ne yapılsın?'),
+      h('div', { class: 'tiny muted' }, 'Feride bu metni o saatte, yeni bir sohbette görev olarak alır; bu pencereyi görmez. Ne istediğinizi açık ve eksiksiz yazın.'), prompt),
+    h('div', { class: 'col', style: { gap: '4px' } }, h('b', { class: 'small' }, 'Ne zaman?'), whenRow, preview),
+    h('label', { class: 'check' }, catchUp, 'FerIDE o saatte kapalıysa bir sonraki açılışta çalıştır'),
+    h('label', { class: 'check', title: tgPaired ? '' : 'Önce Ayarlar → Telegram\'dan hesabınızı eşleştirin.' }, toTg,
+      tgPaired ? 'Sonucu ve onay isteklerini Telegram\'a da gönder' : 'Sonucu Telegram\'a da gönder (önce Ayarlar → Telegram\'dan eşleştirin)'));
+  let saving = false;
+  const m = modal({
+    title: s ? 'Zamanlanmış görevi düzenle' : 'Yeni zamanlanmış görev',
+    wide: true,
+    body,
+    actions: [{ label: 'Vazgeç' }, { label: 'Kaydet', cls: 'primary', run: () => {
+      if (saving) return false;
+      if (!prompt.value.trim()) { toast('Ne yapılacağını yazın.', 'warn'); prompt.focus(); return false; }
+      saving = true;
+      const schedule = { id: s?.id || null, title: title.value.trim(), prompt: prompt.value, when: currentWhen(), catch_up: catchUp.checked, telegram: toTg.checked };
+      if (!s) schedule.enabled = true;
+      S.rpc.call('schedule.save', { schedule })
+        .then(() => { m.close(); toast('Kaydedildi', 'ok'); render(); })
+        .catch((e) => { saving = false; toast(e.message, 'err', 8000); });
+      return false;
+    } }],
+  });
 }

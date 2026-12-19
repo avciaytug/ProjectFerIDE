@@ -206,6 +206,7 @@ pub fn builtin_specs(explore: bool, can_spawn: bool, docs: bool) -> Vec<Value> {
             "Dosya, klasör veya web adresini kullanıcının varsayılan uygulamasıyla açar.",
             obj(json!({"path": {"type": "string"}}), &["path"]),
         ),
+        crate::schedule::spec(),
     ]);
     if docs {
         v.push(spec(
@@ -342,6 +343,18 @@ pub fn assess(ctx: &ToolCtx, name: &str, a: &Value) -> Assessment {
         "remember" => asm.summary = format!("Hatırla: {}", truncate_end(s(a, "content"), 120)),
         "recall" => asm.summary = format!("Hafızada ara: {}", s(a, "query")),
         "use_skill" => asm.summary = format!("Skill: {}", s(a, "name")),
+        "schedule" => {
+            let action = if s(a, "action").is_empty() { "list" } else { s(a, "action") };
+            asm.summary = match action {
+                "list" => "Zamanlanmış görevler".into(),
+                _ => format!("Zamanlanmış görev ({action}): {}", truncate_end(if s(a, "title").is_empty() { s(a, "id") } else { s(a, "title") }, 120)),
+            };
+            if action != "list" {
+                // Plan modunda engellenir; diğer modlarda araç her seferinde kendisi sorar (bkz. schedule::confirm).
+                asm.risk = Risk::Write;
+                asm.self_confirm = true;
+            }
+        }
         n if n.starts_with("mcp__") => {
             let ro = ctx.core.mcp.tools().iter().find(|t| t.full_name == n).map(|t| t.read_only).unwrap_or(false);
             asm.risk = if ro { Risk::Read } else { Risk::Execute };
@@ -537,6 +550,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, a: &Value) -> ToolResult {
         "web_search" => return web_search(ctx, a).await,
         "fetch_url" => return fetch_url(a).await,
         "browser" => return super::browse::execute(ctx, a).await,
+        "schedule" => return crate::schedule::execute(ctx, a).await,
         "computer" => return super::computer::execute(ctx, a).await,
         "todo_write" => todo_write(ctx, a),
         "use_skill" => use_skill(ctx, a),

@@ -342,9 +342,16 @@ pub struct Policy<'a> {
 impl Policy<'_> {
     /// Ajanın asla yazamayacağı yollar (FerIDE ayarları ve sırları).
     fn is_protected(&self, p: &Path) -> bool {
-        [self.paths.config_file(), self.paths.secrets_file(), self.paths.state_file()]
-            .iter()
-            .any(|x| is_within(x, p))
+        // Zamanlanmış görevler ve Telegram durumu yalnızca onaylı yoldan (schedule aracı, ayarlar) değişir.
+        [
+            self.paths.config_file(),
+            self.paths.secrets_file(),
+            self.paths.state_file(),
+            self.paths.schedules_file(),
+            self.paths.telegram_file(),
+        ]
+        .iter()
+        .any(|x| is_within(x, p))
     }
 
     /// Her modda onaya tabi yollar (kimlik bilgileri, açılışta çalışan betikler, FerIDE yapılandırması).

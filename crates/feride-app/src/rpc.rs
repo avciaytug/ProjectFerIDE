@@ -22,7 +22,7 @@ fn p_path(p: &Value, k: &str) -> Result<PathBuf> {
     fsops::sanitize_ui_path(p_str(p, k)?)
 }
 
-const SECRET_KEYS: &[&str] = &["provider_api_key", "hf_token"];
+const SECRET_KEYS: &[&str] = &["provider_api_key", "hf_token", feride_core::telegram::TOKEN_KEY];
 
 /// `conn`: isteğin geldiği bağlantı kapanınca iptal edilir (uzun bekleyen istekler o zaman biter).
 pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationToken) -> Result<Value> {
@@ -49,6 +49,10 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
                 "smart_app_control": feride_core::winsec::smart_app_control(),
                 "sac_blocked": feride_core::winsec::engine_blocked(),
             })
+        }
+        "app.hotkey" => {
+            let (key, taken) = crate::SUMMON_KEY.lock().map(|k| k.clone()).unwrap_or_default();
+            json!({ "key": if key.is_empty() { None } else { Some(key) }, "taken": taken })
         }
         "app.quit" => {
             st.quit.notify_waiters();
@@ -163,15 +167,75 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             let secrets: Vec<&str> = SECRET_KEYS.iter().copied().filter(|k| core.secrets.is_set(k)).collect();
             json!({"settings": s, "secrets_set": secrets})
         }
-        "settings.set" => serde_json::to_value(core.update_settings(&p["patch"])?)?,
+        "settings.set" => {
+            let s = core.update_settings(&p["patch"])?;
+            // Telegram açılıp kapandıysa bağlantı yeniden kurulur.
+            if p["patch"].get("telegram").is_some() {
+                feride_core::telegram::restart(core);
+            }
+            serde_json::to_value(s)?
+        }
         "secrets.set" => {
             let key = p_str(&p, "key")?;
             if !SECRET_KEYS.contains(&key) {
                 bail!("bilinmeyen sır anahtarı");
             }
-            core.secrets.set(key, p["value"].as_str())?;
+            let value = p["value"].as_str().map(str::trim);
+            if key == feride_core::telegram::TOKEN_KEY {
+                // BotFather anahtarı: "123456789:AA…" biçiminde olmalı.
+                if let Some(v) = value.filter(|v| !v.is_empty()) {
+                    let ok = v.split_once(':').is_some_and(|(id, rest)| {
+                        !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) && rest.len() >= 20 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    });
+                    if !ok {
+                        bail!("Bu bir Telegram bot anahtarına benzemiyor. BotFather'ın verdiği, \"123456789:AA…\" biçimindeki anahtarın tamamını yapıştırın.");
+                    }
+                }
+            }
+            core.secrets.set(key, value)?;
+            if key == feride_core::telegram::TOKEN_KEY {
+                feride_core::telegram::restart(core);
+            }
             json!(true)
         }
+
+        // ------------------------------------------------------------ Telegram
+        "telegram.status" => core.telegram.status_json(core),
+        "telegram.pair" => {
+            let (code, secs) = core.telegram.start_pairing(core)?;
+            json!({"code": code, "expires_secs": secs})
+        }
+        "telegram.pair_cancel" => {
+            core.telegram.cancel_pairing(core);
+            json!(true)
+        }
+        "telegram.remove_user" => {
+            let id = p["id"].as_i64().ok_or_else(|| anyhow!("'id' parametresi eksik"))?;
+            core.telegram.remove_user(core, id)?;
+            json!(true)
+        }
+        "telegram.test" => json!({"sent": feride_core::telegram::send_test(core).await?}),
+        "telegram.reconnect" => {
+            feride_core::telegram::restart(core);
+            json!(true)
+        }
+
+        // ------------------------------------------------------------ zamanlanmış görevler
+        "schedule.list" => feride_core::schedule::list_json(core),
+        "schedule.save" => {
+            let input: feride_core::schedule::ScheduleInput = serde_json::from_value(p["schedule"].clone())?;
+            let s = core.schedules.upsert(input, feride_core::schedule::local_now()).map_err(|e| anyhow!(e))?;
+            core.events.emit("schedule.changed", json!({}));
+            serde_json::to_value(s)?
+        }
+        "schedule.delete" => {
+            let ok = core.schedules.remove(p_str(&p, "id")?);
+            core.events.emit("schedule.changed", json!({}));
+            json!(ok)
+        }
+        "schedule.run" => json!({"session": feride_core::schedule::run_now(core, p_str(&p, "id")?)?}),
+        // Düzenleme penceresindeki önizleme: zaman tanımının açıklaması ve sonraki üç çalışma.
+        "schedule.preview" => feride_core::schedule::preview_json(serde_json::from_value(p["when"].clone())?),
 
         // ------------------------------------------------------------ kurulum
         "setup.status" => {

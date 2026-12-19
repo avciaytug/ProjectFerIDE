@@ -1,5 +1,80 @@
 # Sürüm notları
 
+## v5.4.32 beta — "Hey Feride", Telegram'dan görev verme ve zamanlanmış görevler
+
+**"Hey Feride"**
+
+- Canlı sohbet kapalıyken de Feride sizi duyabiliyor: Ayarlar > Ses > "Hey Feride" ile uyandırma açıkken "Hey Feride"
+  deyince hemen kısa bir sesle ve "Evet, dinliyorum", "Efendim?", "Hıhı, dinliyorum" gibi bir yanıtla dinlemeye geçiyor.
+  FerIDE küçültülmüşken de çalışıyor. Bir süre konuşmazsanız kendiliğinden yeniden beklemeye dönüyor.
+- Tek nefeste de söylenebiliyor: "Hey Feride, yarın sabahki toplantılarımı özetle" deyince ayrıca beklemeden işe
+  koyuluyor. "Hey … Feride" diye araya duraksama girse de anlıyor.
+- Müzik ya da TV açıkken de çalışıyor: uzun ve kesintisiz seste "Hey Feride" birkaç saniyede bir aranıyor.
+- Sürekli uğultu (fan, klima) ve gürültü konuşma sanılmıyor: sesin insan sesine benzeyip benzemediği (perdeli
+  titreşim) ölçülüyor ve gürültü konuşma tanımaya hiç gönderilmiyor. Böylece ekran kartı boşuna çalışmıyor ve
+  Whisper'ın gürültüde uydurduğu sözler ("Altyazı…" gibi) modele gitmiyor.
+- Gizlilik: ses bilgisayardan çıkmıyor, kaydedilmiyor; söylenenler günlük dosyalarına da yazılmıyor.
+
+**Sesle yönetme**
+
+- Görev sürerken konuşursanız söyledikleriniz görevi durdurmadan ajana ek talimat olarak gidiyor ("sadece büyük
+  dosyalara bak" gibi). "Dur" demek görevi durduruyor.
+- Ajana gitmeden hemen uygulanan sesli komutlar: "dur", "sus", "yeni sohbet", "hangi modeli kullanıyorsun", "modeller
+  neler", "Gemma modeline geç", "düşünmeyi aç / kapat", "görüşürüz".
+- Her yerden çağırma kısayolu: hangi uygulamada olursanız olun Ctrl+Alt+Boşluk Feride'yi dinlemeye geçiriyor;
+  konuşurken basarsanız susuyor. Bu kısayol başka bir uygulamada kayıtlıysa Windows+Alt+Boşluk, o da doluysa
+  Ctrl+Shift+Alt+F kullanılıyor; hangisinin çalıştığı Ayarlar > Ses'te yazıyor.
+- Daha hızlı yanıt: konuşmanız biter bitmez (kısa duraksamada) yazıya çevrilmeye başlıyor.
+- Gürültülü ortamda konuşmanın bittiği artık sessizliği beklemeden anlaşılıyor (eskiden müzik açıkken 30 saniye
+  bekleniyordu). 30 saniye süren kesintisiz ses (müzik, TV) komut sayılmıyor.
+- Feride konuşurken yalnızca insan sesi sözünü kesebiliyor; kapı, klavye gibi gürültüler kesmiyor.
+
+**Telegram'dan görev verme**
+
+- Telefonunuzdaki Telegram'dan Feride'ye yazarak, sesli mesajla ya da fotoğrafla görev verebiliyorsunuz. Görev
+  başlayınca "⏳ Başladım…" iletisi geliyor, iş sürdükçe bu ileti güncelleniyor; bitince sonuç ve değişen dosyalar
+  Telegram'a geliyor. Sohbet FerIDE'de de "Telegram" etiketiyle görünüyor.
+- Onay isteyen işlemler Telegram'da "✅ İzin ver / ❌ Reddet" düğmeleriyle soruluyor.
+- Görev sürerken yazdıklarınız görevi durdurmadan ek talimat olarak iletiliyor; "dur" yazmak görevi durduruyor.
+  Komutlar: /yeni (yeni sohbet), /dur, /durum (ne yapıyor, kaç adım), /gorevler (zamanlanmış görevler), /yardim.
+- Kurulum bir kez yapılıyor: Ayarlar > Telegram'daki adımlarla Telegram'da kendi botunuzu (BotFather) oluşturup
+  anahtarını yapıştırıyor, "Eşleştir"e basıp gösterilen 6 haneli kodu botunuza gönderiyorsunuz.
+- Güvenlik: bot yalnızca eşleştirdiğiniz hesapları dinliyor; başka hesaplar ve grup sohbetleri yok sayılıyor
+  (eşleştirme kodu 10 dakika geçerli, en fazla 5 yanlış deneme). Telegram'dan gelen görevlerde de FerIDE'nin izin modu
+  geçerli. FerIDE kapalıyken gönderilmiş (10 dakikadan eski) mesajlar sonradan çalıştırılmıyor. Bilgisayarda dışarıya
+  açık bir bağlantı noktası açılmıyor; FerIDE Telegram'a kendisi bağlanıyor. Bot anahtarı şifreli saklanıyor, günlük
+  dosyalarına yazılmıyor. Ajan Telegram ve zamanlanmış görev ayarlarını kendi başına değiştiremiyor. Telegram
+  mesajları uçtan uca şifreli değildir; şifre gibi bilgileri yazmayın.
+- Sesli mesajlar için ses paketi gerekiyor; ffmpeg kurulu olmayan bilgisayarlarda da çözülüyor.
+
+**Zamanlanmış görevler**
+
+- Feride'ye belirli zamanlarda kendiliğinden yapacağı işler verebiliyorsunuz: "her sabah 9'da haberleri özetle",
+  "her pazartesi haftalık rapor hazırla", "yarın 14:00'te hatırlat" gibi. Her gün, haftanın seçilen günleri, her ay,
+  belirli aralıklarla (en sık 5 dakikada bir) ya da bir kez.
+- Ayarlar > Zamanlanmış görevler'den ekleyip düzenleyebiliyor, kapatıp açabiliyor, "Şimdi çalıştır" ile hemen
+  deneyebiliyorsunuz; eklerken sonraki üç çalışma zamanı gösteriliyor. Sohbette "bunu her pazartesi yap" demek de
+  yetiyor: Feride görevi eklemeden ya da değiştirmeden önce onayınızı soruyor.
+- Her çalıştırma yeni bir sohbet açıyor ("Zamanlanmış" etiketiyle); bitince bildirim geliyor, isterseniz sonuç ve onay
+  istekleri Telegram'a da gönderiliyor.
+- Görevler FerIDE açıkken çalışıyor. O saatte FerIDE kapalıysa görev bir sonraki açılışta çalıştırılıyor; bu
+  kapatılırsa görev "kaçırıldı" olarak işaretlenip bir sonraki zamanını bekliyor.
+
+**Düzeltmeler**
+
+- Masaüstü uygulaması her açılışta mikrofon izni soruyordu; FerIDE'nin kendi sayfası için artık sorulmuyor.
+- FerIDE açıldıktan sonra pencereye hiç tıklanmamışken de sesli yanıt çalınabiliyor (pencerenin otomatik ses
+  kısıtlaması FerIDE'nin kendi sayfası için kaldırıldı); "Hey Feride" yanıtı bu sayede hemen duyuluyor.
+- Model sunucusu (llama.cpp) çalıştıkça bilgisayarın belleğini dolduruyordu. Sunucu, sohbetlerden geri dönüşü
+  hızlandırmak için iki önbellek tutar ve ikisi de model GPU'da çalışsa bile sistem belleğinden yer:
+  - sohbet geçişleri için 8 GB'a kadar istem önbelleği;
+  - her adımda modelin kısa süreli belleğinin bir kopyası (kontrol noktası). Gemma 4 31B'de bir kopya ~0,45 GB;
+    30 bin tokenlik bir sohbette 9 kopya (~4 GB) birikiyordu.
+
+  FerIDE artık ikisini birlikte, model yüklendikten sonra kalan boş belleğin dörtte biriyle sınırlıyor (en çok
+  4 GB, toplam belleğin en çok sekizde biri). Ajan adımları yine yalnızca yeni kısmı işliyor. Bir başka sohbetten
+  sonra eski sohbete dönüş, sığdığı sürece yine anında oluyor.
+
 ## v5.4.31 beta — Döngüye girme ve takılma düzeltmeleri, Ctrl+J
 
 **Ajan artık döngüye girip saatlerce takılmıyor**

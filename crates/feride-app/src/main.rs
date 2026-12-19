@@ -26,6 +26,13 @@ use std::sync::Arc;
 use feride_core::paths::Paths;
 use feride_core::Core;
 
+/// Her yerden çağırma kısayolu açık mı (ayardan okunur; bkz. `desktop::run`).
+pub(crate) type SummonEnabled = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Her yerden çağırma kısayolunun durumu (arayüz `app.hotkey` ile okur): kayıtlı kısayolun adı ("" = kayıtlı
+/// değil) ve ayar açık olduğu halde hiçbir seçeneğin alınamadığı (hepsi başka uygulamalarda) bilgisi.
+pub(crate) static SUMMON_KEY: std::sync::Mutex<(String, bool)> = std::sync::Mutex::new((String::new(), false));
+
 #[derive(Parser)]
 #[command(name = "feride", version = feride_core::VERSION, about = "FerIDE — yerel yapay zeka geliştirme ortamı")]
 struct Cli {
@@ -316,7 +323,7 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths) {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
                 if let (Some(port), Some(token)) = (v["port"].as_u64(), v["token"].as_str()) {
                     let url = format!("http://127.0.0.1:{port}/#token={token}");
-                    open_window_or_browser(&paths, url, format!("http://127.0.0.1:{port}"), None, Arc::new(tokio::sync::Notify::new()), || {});
+                    open_window_or_browser(&paths, url, format!("http://127.0.0.1:{port}"), None, None, Arc::new(tokio::sync::Notify::new()), || {});
                 }
             }
         }
@@ -339,7 +346,9 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths) {
     let quit = started.quit.clone();
     let inst = instance_file(&paths);
     // Pencere döngüsü süreci doğrudan sonlandırır; temizlik burada yapılır.
-    let used_browser = open_window_or_browser(&paths, url, origin, Some(core.browser.clone()), quit.clone(), move || {
+    let core_hotkey = core.clone();
+    let summon: SummonEnabled = Arc::new(move || core_hotkey.settings().voice.summon_hotkey);
+    let used_browser = open_window_or_browser(&paths, url, origin, Some(core.browser.clone()), Some(summon), quit.clone(), move || {
         core_exit.shutdown();
         let _ = std::fs::remove_file(&inst);
     });
@@ -366,12 +375,13 @@ fn open_window_or_browser(
     url: String,
     origin: String,
     browser: Option<Arc<feride_core::browser::BrowserManager>>,
+    summon: Option<SummonEnabled>,
     quit: Arc<tokio::sync::Notify>,
     on_exit: impl FnOnce() + 'static,
 ) -> bool {
     #[cfg(feature = "desktop")]
     {
-        match desktop::run(url.clone(), origin, paths.cache().join("webview"), desktop::WindowSpec::main(), browser, quit, on_exit) {
+        match desktop::run(url.clone(), origin, paths.cache().join("webview"), desktop::WindowSpec::main(), browser, summon, quit, on_exit) {
             Ok(()) => return false,
             Err(e) => tracing::error!("pencere açılamadı ({e}); arayüz tarayıcıda açılıyor"),
         }

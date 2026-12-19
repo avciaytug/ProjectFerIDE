@@ -5,12 +5,19 @@ use std::sync::Arc;
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{Icon, WindowBuilder};
-use wry::{WebContext, WebViewBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Icon, Window, WindowBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
+
+use crate::SummonEnabled;
 
 pub enum UserEvent {
     Quit,
+    /// Her yerden çağırma kısayolu (ör. Ctrl+Alt+Boşluk) basıldı: arayüz dinlemeye geçer.
+    #[cfg_attr(not(windows), allow(dead_code))] // kısayol yalnızca Windows'ta kaydedilir
+    Summon,
+    /// Arayüz pencerenin öne gelmesini istedi (`window.ipc.postMessage('show')`).
+    Show,
     /// Gömülü tarayıcı komutu (bkz. `webhost`).
     #[cfg(windows)]
     Browser(feride_core::browser::embedded::HostCmd),
@@ -34,13 +41,15 @@ impl WindowSpec {
 
 /// Pencereyi açar ve kapanana kadar bekler. WebView açılamazsa `Err` döner
 /// (çağıran taraf arayüzü varsayılan tarayıcıda açar). `browser` verilirse (ana pencere) tarayıcı sekmeleri bu
-/// pencerenin içinde açılır (Windows).
+/// pencerenin içinde açılır (Windows). `summon` verilirse her yerden çağırma kısayolu (Windows) etkin olur.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     url: String,
     origin: String,
     data_dir: std::path::PathBuf,
     spec: WindowSpec,
     browser: Option<Arc<feride_core::browser::BrowserManager>>,
+    summon: Option<SummonEnabled>,
     quit: Arc<tokio::sync::Notify>,
     on_exit: impl FnOnce() + 'static,
 ) -> anyhow::Result<()> {
@@ -68,10 +77,83 @@ pub fn run(
     let window = wb.build(&event_loop)?;
 
     let mut ctx = WebContext::new(Some(data_dir));
-    let origin_nav = origin.clone();
-    let builder = WebViewBuilder::new_with_web_context(&mut ctx)
-        .with_url(&url)
+    // Sesler (ör. "Hey Feride" duyulunca verilen yanıt) pencereye tıklanmadan da çalabilmeli. Aynı veri klasörünü
+    // farklı tarayıcı ayarlarıyla kullanan başka bir FerIDE penceresi açıksa (ör. güncelleme sırasında eski sürüm)
+    // WebView2 ortamı kurulamaz: o zaman bu ayar olmadan yeniden denenir.
+    let webview = match build_webview(&window, webview_builder(&mut ctx, &url, &origin, true, event_loop.create_proxy())) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!("WebView açılamadı ({e}); kendiliğinden ses çalma izni olmadan yeniden deneniyor");
+            build_webview(&window, webview_builder(&mut ctx, &url, &origin, false, event_loop.create_proxy()))?
+        }
+    };
+    // Mikrofon: FerIDE'nin kendi sayfası için izin sorulmadan verilir (yerel sunucunun bağlantı noktası her açılışta
+    // değiştiğinden WebView2 her seferinde yeniden soruyordu; "Hey Feride" pencere görünmezken de başlayabilmeli).
+    #[cfg(windows)]
+    allow_microphone(&webview, &origin);
+    #[cfg(windows)]
+    if let Some(enabled) = summon {
+        summon_hotkey(event_loop.create_proxy(), enabled);
+    }
+    #[cfg(not(windows))]
+    drop(summon);
+
+    // Tarayıcı sekmeleri bu pencerenin içinde (Windows: WebView2).
+    #[cfg(windows)]
+    let mut tabs = browser.map(|mgr| {
+        mgr.set_host(Arc::new(crate::webhost::BrowserHost::new(event_loop.create_proxy())));
+        crate::webhost::Tabs::new(mgr)
+    });
+    #[cfg(not(windows))]
+    drop(browser);
+
+    let mut on_exit = Some(on_exit);
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        let _keep = (&webview, &ctx, &window);
+        match event {
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::Browser(cmd)) => {
+                if let Some(t) = tabs.as_mut() {
+                    t.handle(&window, cmd);
+                }
+            }
+            Event::UserEvent(UserEvent::Summon) => {
+                // Pencere öne getirilmez: kullanıcı başka bir uygulamadayken Feride arka planda dinler ve konuşur.
+                let _ = webview.evaluate_script("window.FerideSummon && window.FerideSummon()");
+            }
+            Event::UserEvent(UserEvent::Show) => {
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.set_focus();
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(UserEvent::Quit) => {
+                if let Some(f) = on_exit.take() {
+                    f();
+                }
+                // Temizlik bitti (alt süreçler kapatıldı, kilit dosyası silindi). Pencere/WebView
+                // sökümü sırasında tao'nun "cannot move state from Destroyed" paniğine düşmemek için
+                // süreç doğrudan sonlandırılır.
+                *control_flow = ControlFlow::Exit;
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    });
+}
+
+fn webview_builder<'a>(ctx: &'a mut WebContext, url: &str, origin: &str, autoplay: bool, proxy: EventLoopProxy<UserEvent>) -> WebViewBuilder<'a> {
+    let origin_nav = origin.to_string();
+    let builder = WebViewBuilder::new_with_web_context(ctx)
+        .with_url(url)
         .with_devtools(cfg!(debug_assertions))
+        .with_autoplay(autoplay)
+        // Arayüzden pencereye kısa istekler (yalnızca FerIDE'nin kendi sayfası bu pencerede açılır).
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            if req.body() == "show" {
+                let _ = proxy.send_event(UserEvent::Show);
+            }
+        })
         .with_navigation_handler(move |target: String| {
             // Yalnızca FerIDE'nin kendi adresi pencerede açılır; dış bağlantılar sistem tarayıcısında.
             if target.starts_with(&origin_nav) || target.starts_with("about:") || target.starts_with("data:") || target.starts_with("blob:") {
@@ -97,9 +179,12 @@ pub fn run(
         use wry::WebViewBuilderExtWindows;
         builder.with_browser_accelerator_keys(false)
     };
+    builder
+}
 
+fn build_webview(window: &Window, builder: WebViewBuilder) -> anyhow::Result<WebView> {
     #[cfg(not(target_os = "linux"))]
-    let webview = builder.build(&window)?;
+    let webview = builder.build(window)?;
     #[cfg(target_os = "linux")]
     let webview = {
         use tao::platform::unix::WindowExtUnix;
@@ -107,38 +192,107 @@ pub fn run(
         let vbox = window.default_vbox().ok_or_else(|| anyhow::anyhow!("GTK kutusu yok"))?;
         builder.build_gtk(vbox)?
     };
+    Ok(webview)
+}
 
-    // Tarayıcı sekmeleri bu pencerenin içinde (Windows: WebView2).
-    #[cfg(windows)]
-    let mut tabs = browser.map(|mgr| {
-        mgr.set_host(Arc::new(crate::webhost::BrowserHost::new(event_loop.create_proxy())));
-        crate::webhost::Tabs::new(mgr)
-    });
-    #[cfg(not(windows))]
-    drop(browser);
+/// FerIDE'nin kendi sayfasının mikrofon isteğine izin verir (başka izinler ve başka adresler WebView2'nin olağan
+/// davranışıyla sorulur).
+#[cfg(windows)]
+fn allow_microphone(webview: &WebView, origin: &str) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    };
+    use webview2_com::{take_pwstr, PermissionRequestedEventHandler};
+    use windows::core::PWSTR;
+    use wry::WebViewExtWindows;
+    let origin = origin.to_string();
+    // SAFETY: WebView2 nesneleri yalnızca bu (arayüz) iş parçacığında kullanılır.
+    let r: windows::core::Result<()> = unsafe {
+        webview.controller().CoreWebView2().and_then(|core| {
+            let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                args.PermissionKind(&mut kind)?;
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE && (uri == origin || uri.starts_with(&format!("{origin}/"))) {
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            core.add_PermissionRequested(&handler, &mut token)
+        })
+    };
+    if let Err(e) = r {
+        tracing::warn!("mikrofon izni ayarlanamadı: {e}");
+    }
+}
 
-    let mut on_exit = Some(on_exit);
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        let _keep = (&webview, &ctx, &window);
-        match event {
-            #[cfg(windows)]
-            Event::UserEvent(UserEvent::Browser(cmd)) => {
-                if let Some(t) = tabs.as_mut() {
-                    t.handle(&window, cmd);
+/// Her yerden çağırma kısayolu. Seçenekler sırayla denenir ve ilk boştaki kullanılır (Ctrl+Alt+Boşluk başka bir
+/// uygulamada kayıtlıysa Windows+Alt+Boşluk, o da doluysa Ctrl+Shift+Alt+F). Kendi iş parçacığında Windows
+/// kısayolu olarak kaydedilir; ayar kapatılınca bırakılır (başka uygulamalar kullanabilsin). Hiçbiri alınamazsa
+/// ara ara yeniden denenir.
+#[cfg(windows)]
+fn summon_hotkey(proxy: EventLoopProxy<UserEvent>, enabled: SummonEnabled) {
+    let _ = std::thread::Builder::new().name("feride-hotkey".into()).spawn(move || {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_SPACE,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, PeekMessageW, MSG, PM_REMOVE, QS_ALLINPUT, WM_HOTKEY};
+        const ID: i32 = 0x4645;
+        const KEYS: [(u32, u32, &str); 3] = [
+            (MOD_CONTROL | MOD_ALT, VK_SPACE as u32, "Ctrl+Alt+Boşluk"),
+            (MOD_WIN | MOD_ALT, VK_SPACE as u32, "Windows+Alt+Boşluk"),
+            (MOD_CONTROL | MOD_SHIFT | MOD_ALT, 0x46, "Ctrl+Shift+Alt+F"),
+        ];
+        let set = |key: &str, taken: bool| {
+            if let Ok(mut k) = crate::SUMMON_KEY.lock() {
+                *k = (key.to_string(), taken);
+            }
+        };
+        let mut registered = false;
+        let mut warned = false;
+        let mut next_try = std::time::Instant::now();
+        loop {
+            let want = enabled();
+            // SAFETY: kısayol bu iş parçacığına kaydedilir ve iletileri yine bu iş parçacığında okunur.
+            unsafe {
+                if want && !registered && std::time::Instant::now() >= next_try {
+                    for (mods, vk, name) in KEYS {
+                        if RegisterHotKey(std::ptr::null_mut(), ID, mods | MOD_NOREPEAT, vk) != 0 {
+                            registered = true;
+                            set(name, false);
+                            tracing::info!("her yerden çağırma kısayolu: {name}");
+                            break;
+                        }
+                    }
+                    if !registered {
+                        set("", true);
+                        next_try = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        if !warned {
+                            warned = true;
+                            tracing::warn!("her yerden çağırma kısayolu alınamadı: seçeneklerin hepsi başka uygulamalarda kayıtlı");
+                        }
+                    }
+                } else if !want && (registered || warned) {
+                    if registered {
+                        UnregisterHotKey(std::ptr::null_mut(), ID);
+                    }
+                    registered = false;
+                    warned = false;
+                    next_try = std::time::Instant::now();
+                    set("", false);
+                }
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 1000, QS_ALLINPUT);
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_HOTKEY && msg.wParam == ID as usize && proxy.send_event(UserEvent::Summon).is_err() {
+                        return;
+                    }
                 }
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(UserEvent::Quit) => {
-                if let Some(f) = on_exit.take() {
-                    f();
-                }
-                // Temizlik bitti (alt süreçler kapatıldı, kilit dosyası silindi). Pencere/WebView
-                // sökümü sırasında tao'nun "cannot move state from Destroyed" paniğine düşmemek için
-                // süreç doğrudan sonlandırılır.
-                *control_flow = ControlFlow::Exit;
-                std::process::exit(0);
-            }
-            _ => {}
         }
     });
 }

@@ -168,6 +168,28 @@ def _init_model():
 _init_model()
 
 
+def _decode_with_pyav(audio_bytes: bytes) -> np.ndarray:
+    """Her biçimi (OGG/Opus, MP3, M4A…) PyAV ile 16 kHz tek kanal float32'ye çevirir."""
+    import av
+
+    chunks = []
+    with av.open(io.BytesIO(audio_bytes), mode="r") as container:
+        stream = next(s for s in container.streams if s.type == "audio")
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+
+        def take(frames):
+            for f in frames if isinstance(frames, list) else [frames]:
+                if f is not None:
+                    chunks.append(f.to_ndarray().reshape(-1))
+
+        for frame in container.decode(stream):
+            take(resampler.resample(frame))
+        take(resampler.resample(None))
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32) / 32768.0
+
+
 def decode_audio_bytes_to_16k_float32(audio_bytes: bytes) -> np.ndarray:
     """
     Gelen ses baytlarını PyAV kullanmadan 16000 Hz mono float32 NumPy dizisine dönüştürür.
@@ -216,6 +238,14 @@ def decode_audio_bytes_to_16k_float32(audio_bytes: bytes) -> np.ndarray:
             except Exception:
                 pass
 
+    # WAV değilse (ör. Telegram sesli mesajı: OGG/Opus) ve ffmpeg yoksa: faster-whisper ile gelen PyAV çözer.
+    # (faster_whisper.audio.decode_audio kullanılmıyor: yeni PyAV sürümleriyle uyumsuz.)
+    if audio_bytes[:4] != b"RIFF":
+        try:
+            return _decode_with_pyav(audio_bytes)
+        except Exception as e:
+            log.warning("PyAV ile ses çözülemedi: %s", e)
+
     # Saf Python WAV yedeği (ffmpeg kurulu olmayan Windows/macOS/Linux sistemler için)
     with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
         n_channels = wf.getnchannels()
@@ -246,7 +276,7 @@ def decode_audio_bytes_to_16k_float32(audio_bytes: bytes) -> np.ndarray:
 
 
 HALLUCINATION_RE = re.compile(
-    r"(?i)\b(altyazı m\.k\.?|altyazı|m\.k\.?|amara\.org|abone olmayı unutmayın|"
+    r"(?i)\b(altyazı m\.k\.?|altyazı|altya|m\.k\.?|amara\.org|abone olmayı unutmayın|"
     r"izlediğiniz için teşekkürler|çeviri[:\s]*|mbc|altyazı ekleyen[:\s]*)\b"
 )
 
@@ -348,7 +378,7 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
         used = "hızlı"
         # Belirsiz ya da boş sonuç: doğru modelle bir kez daha dene.
         if quality == "hybrid" and accurate is not None and accurate is not fast and (lp < AUTO_LOGPROB or not _clean(text)):
-            log.info("Hızlı model emin değil (logprob=%.3f): %r — turbo ile yeniden çevriliyor", lp, text)
+            log.info("Hızlı model emin değil (logprob=%.3f, %d karakter) — turbo ile yeniden çevriliyor", lp, len(text))
             text, lp = _faster(accurate, audio_f32, lang, vad)
             used = "hızlı→turbo"
     log.info("Çeviri: %s, %.2f sn, logprob=%.3f", used, _t.time() - t0, lp)
@@ -391,7 +421,8 @@ class STTRequestHandler(BaseHTTPRequestHandler):
                 vad = self.headers.get("X-Vad", "on").strip().lower() != "off"
                 quality = self.headers.get("X-Quality", "auto").strip().lower()
                 text = transcribe_audio_bytes(audio_data, lang=lang, vad=vad, quality=quality)
-                log.info("Deşifre tamamlandı (%d bayt) -> %r", len(audio_data), text)
+                # Gizlilik: söylenenler günlüğe yazılmaz ("Hey Feride" açıkken ortamdaki konuşmalar da çevrilir).
+                log.info("Deşifre tamamlandı (%d bayt) -> %d karakter", len(audio_data), len(text))
                 payload = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")

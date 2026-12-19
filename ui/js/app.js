@@ -10,6 +10,7 @@ import * as Models from './views/models.js';
 import * as Settings from './views/settings.js';
 import * as Setup from './views/setup.js';
 import * as Browser from './views/browser.js';
+import * as Live from './views/live.js';
 
 export const S = {
   rpc: null,
@@ -145,6 +146,17 @@ export function renderStatusbar() {
     const pct = up.total ? ` %${Math.floor((up.done * 100) / up.total)}` : '';
     sb.append(h('span', { class: 'item', title: `FerIDE ${fmtVersion(up.latest)} arka planda indiriliyor` }, icon('download'), up.state === 'installing' ? 'Güncelleme kuruluyor' : `Güncelleme${pct}`));
   }
+  // "Hey Feride" dinleyicisinin durumu (tıklayınca Ayarlar > Ses).
+  const ws = Live.wakeState();
+  if (ws !== 'off') {
+    const label = { standby: 'Hey Feride', active: 'Feride dinliyor', starting: 'Hey Feride…', error: 'Hey Feride' }[ws];
+    const title = ws === 'error' ? `"Hey Feride" çalışmıyor: ${Live.wakeErrorText()}`
+      : ws === 'starting' ? '"Hey Feride" hazırlanıyor (ses motorları yükleniyor)…'
+      : ws === 'active' ? 'Canlı sesli sohbet açık.'
+      : '"Hey Feride" deyince yanıt verip dinlemeye geçerim (FerIDE küçültülmüşken de). Ses bilgisayardan çıkmaz. Ayarlar için tıklayın.';
+    sb.append(h('span', { class: `item click wake-ind ${ws}`, title, onclick: () => Settings.open('voice') },
+      h('span', { class: `dot ${ws === 'error' ? 'err' : ws === 'starting' ? 'warn' : 'ok'}` }), icon('mic'), label));
+  }
   sb.append(h('span', { class: 'item' }, `FerIDE ${S.info?.display_version || ''}`));
 }
 
@@ -252,7 +264,7 @@ function setupShortcuts() {
     else if (mod && !e.shiftKey && !e.altKey && (e.key.toLowerCase() === 't' || e.key === '`')) { e.preventDefault(); Bottom.toggle(); }
     else if (mod && e.key.toLowerCase() === 'l') { e.preventDefault(); Chat.focusComposer(); }
     else if (mod && e.key.toLowerCase() === 'n' && e.shiftKey) { e.preventDefault(); Chat.newChat(); }
-    else if (mod && e.key.toLowerCase() === 'v' && e.shiftKey) { e.preventDefault(); import('./views/live.js').then((l) => (l.isActive() ? l.close() : l.open())); }
+    else if (mod && e.key.toLowerCase() === 'v' && e.shiftKey) { e.preventDefault(); if (Live.isActive()) Live.close(); else Live.open(); }
     // Masaüstünde WebView2'nin tarayıcı kısayolları kapalı (bkz. desktop.rs); F5 ile yenileme arayüzden yapılır.
     else if (e.key === 'F5' && !mod && !e.altKey) { e.preventDefault(); location.reload(); }
   });
@@ -278,7 +290,7 @@ async function boot() {
   renderTopbar();
 
   S.rpc.on('model.status', (st) => { S.model = st; renderTopbar(); renderStatusbar(); Models.onStatus?.(st); Chat.updateHint?.(); });
-  S.rpc.on('settings.changed', (s) => { S.settings = s; applyTheme(); renderTopbar(); Chat.updateHint?.(); });
+  S.rpc.on('settings.changed', (s) => { S.settings = s; applyTheme(); renderTopbar(); Chat.updateHint?.(); Live.syncStandby(); });
   S.rpc.on('update.status', (u) => {
     const was = S.update?.state;
     S.update = u;
@@ -288,6 +300,18 @@ async function boot() {
   });
   // Çekirdek tarayıcıyı göstermek isterse (ajan seni bekliyor, hesap girişi…) Tarayıcı panelini aç.
   S.rpc.on('browser.reveal', () => Browser.open());
+  // Telegram bağlantısı ve zamanlanmış görevler: açıksa Ayarlar sayfası yenilenir; biten görev bildirilir.
+  S.rpc.on('telegram.status', (st) => Settings.onTelegram?.(st));
+  S.rpc.on('schedule.changed', () => Settings.onSchedules?.());
+  S.rpc.on('schedule.done', (ev) => {
+    const open = () => { window.focus(); Chat.load(ev.session); };
+    const ok = ev.reason === 'completed';
+    toast(`⏰ Zamanlanmış görev ${ok ? 'bitti' : 'durdu'}: ${ev.title}. Sonucu görmek için tıklayın.`, ok ? 'ok' : 'warn', 15000, open);
+    if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+      const n = new Notification(`FerIDE: ${ev.title}`, { body: ok ? 'Zamanlanmış görev bitti.' : 'Zamanlanmış görev tamamlanamadı.' });
+      n.onclick = open;
+    }
+  });
   S.rpc.on('agent', (ev) => {
     if (ev.kind === 'usage') { S.usage = ev; renderStatusbar(); }
     if (ev.kind === 'done') refreshGit();
@@ -306,6 +330,10 @@ async function boot() {
   renderStatusbar();
   refreshGit();
   setInterval(refreshGit, 20000);
+  // "Hey Feride" açıksa mikrofon bekleme kipinde dinlemeye başlar; masaüstü uygulamasındaki her yerden çağırma
+  // kısayolu (Ctrl+Alt+Boşluk ya da yedeği) bu işlevi çağırır.
+  window.FerideSummon = () => Live.summon();
+  Live.syncStandby();
 
   if (S.info.needs_setup) Setup.open(true);
   else Editor.showWelcome();

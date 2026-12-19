@@ -334,7 +334,7 @@ async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<St
     // Bağlam ölçeri önceki turun ölçtüğü orandan başlar.
     let ratio = history.iter().rev().find_map(|m| m["usage"]["ratio"].as_f64());
     run.usage.lock().unwrap().ratio = ratio;
-    let mut messages = base_messages(core, &settings, &workspace, &shell, &llm.model, history, &text, run.voice);
+    let mut messages = base_messages(core, &settings, &workspace, &shell, &llm.model, history, &text, run.voice, meta.origin.as_deref());
     context::push_user(&mut messages, umsg);
 
     // Otomatik bağlam başka bir sohbet için büyütülmüştü ve bu sohbet küçükse: belleği geri ver.
@@ -363,6 +363,7 @@ fn base_messages(
     history: Vec<Value>,
     text: &str,
     voice: bool,
+    origin: Option<&str>,
 ) -> Vec<Value> {
     // Hafıza araması oturumun ilk mesajına göre yapılır; böylece sistem istemi her turda aynı kalır ve model
     // önceki turları yeniden işlemez. Sesli sohbette istem tamamen sabit olsun diye ilgili hafıza eklenmez
@@ -385,6 +386,7 @@ fn base_messages(
         subagent: false,
         plan_mode: settings.agent.permission_mode == PermissionMode::Plan,
         voice,
+        origin,
     });
     let mut messages = vec![json!({"role": "system", "content": system})];
     // Geçmiş: bağlam sıkıştırıldıysa son sıkıştırma kaydından itibaren; arayüze özel alanlar ve notlar modele gitmez.
@@ -427,16 +429,16 @@ pub async fn prewarm(core: &Arc<Core>, session_id: Option<String>, voice: bool) 
             }
         }
         let settings = core.settings();
-        let (workspace, history) = match &sid {
+        let (workspace, history, origin) = match &sid {
             Some(s) => {
                 let meta = core.sessions.meta(s)?;
-                (meta.workspace.clone().filter(|w| w.is_dir()).unwrap_or_else(|| core.workspace()), core.sessions.messages(s)?)
+                (meta.workspace.clone().filter(|w| w.is_dir()).unwrap_or_else(|| core.workspace()), core.sessions.messages(s)?, meta.origin)
             }
-            None => (core.workspace(), vec![]),
+            None => (core.workspace(), vec![], None),
         };
         let (llm, _n_ctx, _vision) = core.llm(&|_| {}).await?;
         let shell = Shell::detect(&core.paths, &settings.agent.shell);
-        let mut messages = base_messages(core, &settings, &workspace, &shell, &llm.model, history, "", voice);
+        let mut messages = base_messages(core, &settings, &workspace, &shell, &llm.model, history, "", voice, origin.as_deref());
         // Sohbet şablonları bir kullanıcı mesajı bekler; önek (sistem + geçmiş) gerçek istekle aynıdır.
         messages.push(json!({"role": "user", "content": "."}));
         let tool_specs = tool_specs_for(core, false, true);
@@ -1148,6 +1150,7 @@ pub fn run_subagent<'a>(
             subagent: true,
             plan_mode: explore,
             voice: false,
+            origin: None,
         });
         let mut messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": task})];
         match agent_loop(&ctx, &mut messages, explore).await {

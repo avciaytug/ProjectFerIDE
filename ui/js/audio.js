@@ -7,6 +7,8 @@ export class Mic {
     this.ctx = null;
     this.node = null;
     this.rate = 48000;
+    /** Mikrofon bağlantısı kesilince (ör. kulaklık çıkarıldı) çağrılır. */
+    this.onEnded = null;
   }
 
   /** Mikrofonu açar; her ~20 ms'de `onFrame(Float32Array)` çağrılır. */
@@ -14,6 +16,7 @@ export class Mic {
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     });
+    this.stream.getAudioTracks().forEach((t) => { t.onended = () => { if (this.stream) this.onEnded?.(); }; });
     this.ctx = new AudioContext();
     this.rate = this.ctx.sampleRate;
     const src = this.ctx.createMediaStreamSource(this.stream);
@@ -61,6 +64,45 @@ export function levelDb(frame) {
   for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
   const rms = Math.sqrt(sum / Math.max(1, frame.length));
   return rms > 0 ? 20 * Math.log10(rms) : -100;
+}
+
+/**
+ * Ses çerçevesinin insan sesine benzerliği (0..1): 70–400 Hz aralığındaki en güçlü özilinti. Konuşmanın ünlüleri gibi
+ * perdeli seslerde yüksek (çoğunlukla 0,6–0,95), uğultu, hışırtı ve tıkırtı gibi gürültüde düşüktür (~0,2).
+ * `prev`: önceki çağrının döndürdüğü `st` (iki çerçeve birlikte incelenir; kalın sesler için gerekir).
+ */
+export function voicing(frame, rate, prev) {
+  const step = Math.max(1, Math.round(rate / 8000));
+  const fs = rate / step;
+  const n = Math.floor(frame.length / step);
+  const cur = new Float32Array(n);
+  let last = prev ? prev.last : 0;
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let j = 0; j < step; j++) s += frame[i * step + j];
+    s /= step;
+    cur[i] = s - last; // fark: alçak frekanslı uğultu atılır
+    last = s;
+  }
+  let x = cur;
+  if (prev) {
+    x = new Float32Array(prev.buf.length + n);
+    x.set(prev.buf);
+    x.set(cur, prev.buf.length);
+  }
+  const N = x.length;
+  const minLag = Math.floor(fs / 400);
+  const maxLag = Math.min(Math.ceil(fs / 70), N - 40);
+  const P = new Float64Array(N + 1);
+  for (let i = 0; i < N; i++) P[i + 1] = P[i] + x[i] * x[i];
+  let best = 0;
+  for (let k = minLag; k <= maxLag; k++) {
+    let c = 0;
+    for (let i = 0; i + k < N; i++) c += x[i] * x[i + k];
+    const d = Math.sqrt((P[N - k] - P[0]) * (P[N] - P[k]));
+    if (d > 1e-12 && c / d > best) best = c / d;
+  }
+  return { v: best, st: { buf: cur, last } };
 }
 
 /** Float32 parçaları 16 kHz mono 16-bit WAV'a çevirir; kısık kayıtları duyulur düzeye getirir. */
@@ -123,6 +165,29 @@ function b64ToBuffer(b64) {
   return u8.buffer;
 }
 
+/**
+ * Kısa bildirim sesi: wake (yükselen iki nota, "duydum"), ok (tek nota), bye (alçalan iki nota). Süresini (ms) döndürür.
+ * Ses dosyası gerekmez; anında çalar.
+ */
+export function chime(ctx, kind = 'wake', dest = ctx.destination) {
+  const notes = { wake: [[660, 0], [990, 0.09]], ok: [[880, 0]], bye: [[784, 0], [523, 0.11]] }[kind] || [[880, 0]];
+  const t0 = ctx.currentTime + 0.01;
+  for (const [f, dt] of notes) {
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = 'sine';
+    o.frequency.value = f;
+    g.gain.setValueAtTime(0.0001, t0 + dt);
+    g.gain.exponentialRampToValueAtTime(0.16, t0 + dt + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + 0.17);
+    o.connect(g);
+    g.connect(dest);
+    o.start(t0 + dt);
+    o.stop(t0 + dt + 0.19);
+  }
+  return Math.round((notes[notes.length - 1][1] + 0.2) * 1000);
+}
+
 /** WAV parçalarını sırayla, boşluksuz çalar; düzey ölçer ve araya girildiğinde susar. */
 export class Player {
   constructor() {
@@ -167,6 +232,12 @@ export class Player {
     const p = this.playing;
     this.playing = null;
     try { p?.stop(); } catch { /* */ }
+  }
+
+  /** Bildirim sesi (bkz. `chime`); küre animasyonu da tepki verir. */
+  chime(kind) {
+    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    try { return chime(this.ctx, kind, this.analyser); } catch { return 0; }
   }
 
   level() {

@@ -54,6 +54,14 @@ impl Paths {
     pub fn secrets_file(&self) -> PathBuf {
         self.data.join("secrets.bin")
     }
+    /// Zamanlanmış görevler (bkz. `schedule`).
+    pub fn schedules_file(&self) -> PathBuf {
+        self.data.join("schedules.json")
+    }
+    /// Telegram kanalının durumu: güncelleme sırası ve sohbet eşleşmeleri (bkz. `telegram`).
+    pub fn telegram_file(&self) -> PathBuf {
+        self.data.join("telegram.json")
+    }
     pub fn mcp_config(&self) -> PathBuf {
         self.data.join("mcp_config.json")
     }

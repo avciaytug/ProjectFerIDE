@@ -267,6 +267,21 @@ export function mention(path) {
 
 export const isRunning = () => running;
 export function stopRun() { return stop(); }
+/** Görev sürerken söylenen (canlı sohbet) ek talimat: ajan bir sonraki adımda görür. Görev yoksa `false`. */
+export async function steerText(text) {
+  if (!running || !session) return false;
+  const note = h('div', { class: 'steer-note' }, h('b', {}, 'Siz (sesli, görev sürerken): '), text);
+  if (live) live.block.body.insertBefore(note, live.status);
+  else msgsEl.append(note);
+  scrollBottom(true);
+  try {
+    await S.rpc.call('chat.steer', { session, text });
+    return true;
+  } catch {
+    note.remove();
+    return false;
+  }
+}
 export function answerApproval(id, answer) {
   return S.rpc.call('chat.approve', { session, id, answer }).catch((e) => toast(e.message, 'err'));
 }
@@ -635,7 +650,12 @@ function handleEvent(ev) {
   scrollBottom();
 }
 
-const ORIGINS = { 'claude-code': 'Claude Code' };
+/** Dışarıdan başlatılan görevlerin bildirimi (sohbet açık değilse). */
+const ORIGINS = {
+  'claude-code': 'Claude Code FerIDE\'ye bir görev verdi.',
+  telegram: 'Telegram\'dan bir görev geldi.',
+  schedule: 'Zamanlanmış bir görev başladı.',
+};
 
 /** Açık olmayan bir sohbetteki olaylar: onay istekleri ve dışarıdan (ör. Claude Code) verilen görevler kullanıcıya
  *  bildirilir; bildirime tıklanınca o sohbet açılır. */
@@ -650,7 +670,7 @@ function otherSessionEvent(ev) {
       n.onclick = open;
     }
   } else if (ev.kind === 'start' && ORIGINS[ev.origin]) {
-    toast(`${ORIGINS[ev.origin]} FerIDE'ye bir görev verdi. Görmek için tıklayın.`, '', 8000, open);
+    toast(`${ORIGINS[ev.origin]} Görmek için tıklayın.`, '', 8000, open);
   }
 }
 
@@ -697,7 +717,8 @@ function diffPre(text) {
 
 async function finishLive(ev) {
   setRunning(false);
-  if (ev.unsent?.length && input) {
+  // Canlı sohbette geç kalan sesli talimat canlı sohbet tarafından yeni mesaj olarak gönderilir.
+  if (ev.unsent?.length && input && !Live.isActive()) {
     input.value = [ev.unsent.join('\n'), input.value].filter(Boolean).join('\n');
     autosize();
     toast('Görev, ek talimatınız ajana ulaşmadan bitti; mesajınız kutuya geri kondu. Göndermek için Enter\'a basın.');
@@ -851,6 +872,8 @@ async function toggleMic(btn) {
 }
 
 let audioEl = null;
+/** Yanıt sesli okunuyor mu ("Hey Feride" dinleyicisi Feride'nin kendi sesini uyandırma saymasın). */
+export const isSpeaking = () => !!audioEl && !audioEl.paused && !audioEl.ended;
 export async function speak(text) {
   try {
     const clean = text.replace(/```[\s\S]*?```/g, ' kod bloğu ').replace(/[#*_`>|]/g, '').slice(0, 3000);

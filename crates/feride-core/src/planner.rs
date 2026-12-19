@@ -38,6 +38,9 @@ pub struct LaunchPlan {
     /// Görsel adaptör (mmproj) GPU'ya yüklensin mi? `false`: işlemcide çalışır (`--no-mmproj-offload`), GPU belleği
     /// modele kalır.
     pub mmproj_offload: bool,
+    /// Modelin sistem RAM'inde kaplayacağı tahmini bellek (işlemcideki ağırlıklar ve bağlam, paylaşımlı bellekli GPU'nun
+    /// RAM'den aldığı kısım). Sunucunun RAM önbelleklerine bundan sonra kalan boş RAM'e göre pay ayrılır.
+    pub ram_bytes: i64,
     pub args: Vec<String>,
     pub summary: String,
     pub warnings: Vec<String>,
@@ -106,7 +109,61 @@ fn pick(ctxs: &[i64], ubs: &[i64], vision_opts: &[bool], max_ctx: bool, ok: impl
     best.map(|(f, _)| f)
 }
 
+/// llama-server'ın RAM'de tuttuğu iki önbelleğin sınırları. İkisinin de varsayılanı büyüktür ve model GPU'da olsa
+/// bile sistem RAM'inden yer:
+/// - Bağlam kontrol noktaları (`--ctx-checkpoints`, varsayılan 32): kayan pencereli (Gemma) ve yinelemeli (Qwen 3.5+)
+///   modellerde her isteğin sonunda pencere belleğinin bir kopyası. Ajan sonraki turda buradan devam eder; bunun için
+///   son isteğin ikisi (son toplu işlemden önceki ve sondaki) yeter. Gemma 4 31B'de biri ~0,42 GiB; 30K tokenlik bir
+///   sohbette 9 tanesi (~3,7 GiB) birikiyordu.
+/// - İstem önbelleği (`--cache-ram`, varsayılan 8 GiB): başka bir sohbete geçilince eskisinin durumu (kontrol
+///   noktalarıyla) burada saklanır, geri dönülünce baştan işlenmez. Sunucu bu sınırdan büyük bir durumu hiç saklamaz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostCaches {
+    /// `--ctx-checkpoints`; model kontrol noktası tutmuyorsa (tam dikkat) `None`.
+    pub checkpoints: Option<i64>,
+    /// `--cache-ram` (MiB); 0 = kapalı.
+    pub cache_ram_mib: i64,
+}
+
+const MIN_CHECKPOINTS: i64 = 2;
+const MAX_CHECKPOINTS: i64 = 8;
+/// İki RAM önbelleğinin toplam üst sınırı.
+const HOST_CACHE_MAX: i64 = 4 * GIB;
+
+/// İki önbelleğe birlikte, model yüklendikten sonra kalan boş RAM'in dörtte biri ayrılır (en çok toplam RAM'in sekizde
+/// biri ve 4 GiB). Payın en çok dörtte biri kontrol noktalarına (en az 2, en çok 8 tane), kalanı istem önbelleğine
+/// gider. `model_ram`: modelin RAM'de kaplayacağı bellek ([`LaunchPlan::ram_bytes`]).
+pub fn host_caches(info: Option<&GgufInfo>, hw: &HardwareInfo, model_ram: i64) -> HostCaches {
+    let free = hw.ram_available_bytes as i64 - RAM_SAFETY - model_ram;
+    let budget = (free / 4).clamp(0, (hw.ram_total_bytes as i64 / 8).min(HOST_CACHE_MAX));
+    let ckpt = info.map(|i| i.checkpoint_bytes() as i64);
+    let checkpoints = match ckpt {
+        Some(0) => None,
+        // Mimarisi okunamayan model: kontrol noktası boyutu bilinmiyor, en azıyla yetinilir.
+        None => Some(MIN_CHECKPOINTS),
+        Some(c) => Some((budget / 4 / c).clamp(MIN_CHECKPOINTS, MAX_CHECKPOINTS)),
+    };
+    let rest = budget - checkpoints.unwrap_or(0) * ckpt.unwrap_or(0);
+    HostCaches { checkpoints, cache_ram_mib: rest.max(0) / (64 * MIB) * 64 }
+}
+
 pub fn plan(inp: PlanInput) -> LaunchPlan {
+    let (info, hw, flags) = (inp.info, inp.hw, inp.flags);
+    let mut p = place(inp);
+    if p.can_start() {
+        let has = |f: &str| flags.is_empty() || flags.contains(f);
+        let c = host_caches(info, hw, p.ram_bytes);
+        if has("--cache-ram") {
+            p.args.extend(["--cache-ram".to_string(), c.cache_ram_mib.to_string()]);
+        }
+        if let Some(n) = c.checkpoints.filter(|_| has("--ctx-checkpoints")) {
+            p.args.extend(["--ctx-checkpoints".to_string(), n.to_string()]);
+        }
+    }
+    p
+}
+
+fn place(inp: PlanInput) -> LaunchPlan {
     let PlanInput { model_bytes, info, hw, mode, requested_ctx, mmproj_bytes, flags } = inp;
     let has = |f: &str| flags.is_empty() || flags.contains(f);
     let no_mmap: Vec<String> = if has("--load-mode") {
@@ -235,6 +292,7 @@ pub fn plan(inp: PlanInput) -> LaunchPlan {
             ctx,
             ubatch: UB_STEPS[0],
             mmproj_offload: true,
+            ram_bytes: 0,
             args,
             summary,
             warnings,
@@ -259,6 +317,7 @@ pub fn plan(inp: PlanInput) -> LaunchPlan {
                 return LaunchPlan {
                     ubatch: SMALL_UBATCH,
                     mmproj_offload: false,
+                    ram_bytes: need,
                     ..mk(
                         "cpu",
                         c,
@@ -391,6 +450,7 @@ pub fn plan(inp: PlanInput) -> LaunchPlan {
         return LaunchPlan {
             ubatch: f.ub,
             mmproj_offload: f.vision_gpu || vision == 0,
+            ram_bytes: ram_for_gpu(need_of(f)),
             ..mk(
                 "gpu",
                 f.ctx,
@@ -440,6 +500,7 @@ pub fn plan(inp: PlanInput) -> LaunchPlan {
                 return LaunchPlan {
                     ubatch: f.ub,
                     mmproj_offload: f.vision_gpu || vision == 0,
+                    ram_bytes: info.expert_bytes as i64 + ram_for_gpu(gpu_need),
                     ..mk(
                         "moe-cpu",
                         f.ctx,
@@ -522,6 +583,7 @@ pub fn plan(inp: PlanInput) -> LaunchPlan {
         LaunchPlan {
             ubatch: f.ub,
             mmproj_offload: f.vision_gpu || vision == 0,
+            ram_bytes: ram_for_gpu(need_of(f)),
             ..mk(
                 "gpu",
                 f.ctx,
@@ -574,9 +636,11 @@ pub fn plan(inp: PlanInput) -> LaunchPlan {
             }
             // GPU belleği katmanlara kalsın: görsel adaptör mümkünse işlemcide.
             let offload = vision == 0 || !vision_cpu_ok;
+            let gpu_part = total.min(gpu_budget.max(0));
             return LaunchPlan {
                 ubatch: ub,
                 mmproj_offload: offload,
+                ram_bytes: total - gpu_part + ram_for_gpu(gpu_part),
                 ..mk(
                     "mixed",
                     c,
@@ -1082,5 +1146,92 @@ mod tests {
         assert!(r.can_start(), "{r:?}");
         assert_eq!(r.placement, "gpu");
         assert!(r.warnings.join("").contains("RAM yetmiyor"));
+    }
+
+    /// Kullanıcının seçtiği model: Gemma 4 31B Q8_0 (60 katmanın 50'si pencereli; KV dosya başlığından hesaplandı).
+    fn gemma4_31b_q8() -> GgufInfo {
+        GgufInfo {
+            architecture: "gemma4".into(),
+            block_count: 60,
+            context_length: 262144,
+            embedding_length: 5376,
+            full_kv_per_token: 43520,
+            swa_kv_per_token: 435200,
+            sliding_window: 1024,
+            weight_bytes: 32_630_000_000,
+            vocab_size: 262144,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn checkpoint_size_matches_server() {
+        // llama-server b13269, Gemma 4 düzeninde küçük deneme modeli (10 pencereli katman × 2 KV başı × 128 boyut):
+        // "created context checkpoint … size = 5.324 MiB".
+        let small = GgufInfo { full_kv_per_token: 1088, swa_kv_per_token: 5440, sliding_window: 1024, ..Default::default() };
+        let mib = small.checkpoint_bytes() as f64 / MIB as f64;
+        assert!((mib - 5.324).abs() < 0.01, "{mib}");
+        // Tam dikkatli model kontrol noktası tutmaz; pencere deseni bilinmeyen modelde bütün katmanlar sayılır.
+        assert_eq!(glm_air().checkpoint_bytes(), 0);
+        let unknown = GgufInfo { full_kv_per_token: 1000, sliding_window: 4096, ..Default::default() };
+        assert_eq!(unknown.checkpoint_bytes(), 1000 * 4098);
+        let g = gemma4_31b_q8().checkpoint_bytes() as f64 / GIB as f64;
+        assert!((0.40..0.43).contains(&g), "{g}");
+    }
+
+    #[test]
+    fn host_caches_on_strix_carveout() {
+        // Kullanıcının bilgisayarı (31,6 GiB RAM + GPU'ya ayrılmış 96 GiB), oyun açıkken ~19,6 GiB boş. Eskiden 30K
+        // tokenlik bir sohbette 9 kontrol noktası (~3,7 GiB) ve 8 GiB'a kadar istem önbelleği birikebiliyordu.
+        let none = BTreeSet::new();
+        let hw = strix_carveout(96, 19.6);
+        let r = p(&gemma4_31b_q8(), &hw, ComputeMode::Auto, 0, &none);
+        assert!(r.can_start(), "{r:?}");
+        assert_eq!(r.placement, "gpu");
+        assert_eq!(r.ram_bytes, 0);
+        let c = host_caches(Some(&gemma4_31b_q8()), &hw, 0);
+        assert_eq!(c, HostCaches { checkpoints: Some(2), cache_ram_mib: 3136 });
+        assert!(contains_seq(&r.args, &["--cache-ram", "3136"]), "{:?}", r.args);
+        assert!(contains_seq(&r.args, &["--ctx-checkpoints", "2"]), "{:?}", r.args);
+        // İkisi birlikte toplam RAM'in sekizde birini geçmez.
+        let total = 2 * gemma4_31b_q8().checkpoint_bytes() as i64 + c.cache_ram_mib * super::MIB;
+        assert!(total <= hw.ram_total_bytes as i64 / 8, "{total}");
+        // Kontrol noktası küçük modelde (Gemma 4 12B, ~0,17 GiB) daha çoğu tutulur.
+        assert_eq!(host_caches(Some(&gemma4_iq2()), &hw, 0).checkpoints, Some(5));
+    }
+
+    #[test]
+    fn host_caches_follow_free_ram() {
+        let mut hw = strix_carveout(96, 19.6);
+        // Model boş RAM'in çoğunu kaplıyorsa istem önbelleği kapanır; ajanın her turda devam etmesi için 2 kontrol
+        // noktası yine tutulur.
+        let c = host_caches(Some(&gemma4_31b_q8()), &hw, 14 * GIB);
+        assert_eq!(c, HostCaches { checkpoints: Some(2), cache_ram_mib: 0 });
+        // Tam dikkatli modelde kontrol noktası bayrağı verilmez, pay tümüyle istem önbelleğine gider.
+        assert_eq!(host_caches(Some(&glm_air()), &hw, 0), HostCaches { checkpoints: None, cache_ram_mib: 3968 });
+        // Mimarisi okunamayan model.
+        assert_eq!(host_caches(None, &hw, 0).checkpoints, Some(2));
+        // Büyük RAM'li bilgisayarda da toplam 4 GiB'ı geçmez.
+        hw.ram_total_bytes = 128 * G;
+        hw.ram_available_bytes = 100 * G;
+        assert_eq!(host_caches(Some(&glm_air()), &hw, 0).cache_ram_mib, 4096);
+        // İşlemcide çalışan model RAM'de yer kaplar ve planda sayılır.
+        let r = p(&gemma4_iq2(), &rog_strix("CUDA0"), ComputeMode::Cpu, 0, &BTreeSet::new());
+        assert!(r.can_start() && r.ram_bytes > 4 * GIB, "{r:?}");
+    }
+
+    #[test]
+    fn host_cache_flags_need_support() {
+        // Bu seçenekleri tanımayan eski llama.cpp'ye verilmez (bilinmeyen seçenekle sunucu açılmaz).
+        let old: BTreeSet<String> = ["--ctx-size", "--n-gpu-layers", "--flash-attn"].iter().map(|s| s.to_string()).collect();
+        let r = p(&gemma4_31b_q8(), &strix_carveout(96, 19.6), ComputeMode::Auto, 0, &old);
+        assert!(r.can_start(), "{r:?}");
+        assert!(!r.args.iter().any(|a| a == "--cache-ram" || a == "--ctx-checkpoints"), "{:?}", r.args);
+        // Plan başlatılamıyorsa bayrak eklenmez.
+        let mut tiny = strix_carveout(96, 19.6);
+        tiny.gpus.clear();
+        tiny.ram_available_bytes = 6 * G;
+        let b = p(&gemma4_31b_q8(), &tiny, ComputeMode::Auto, 0, &BTreeSet::new());
+        assert!(!b.can_start() && b.args.is_empty(), "{b:?}");
     }
 }

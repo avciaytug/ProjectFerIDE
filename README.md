@@ -26,6 +26,14 @@ Windows, Linux ve macOS'ta aynı davranış.
   ya da paneldeki "Durdur" ile durdurursunuz; fareyi kullanırsanız ajan bekler. Ajan çalışırken yazmaya devam
   edebilirsiniz: mesajınız görevi durdurmadan bir sonraki adımda ajana öncelikli olarak iletilir. Her sohbette ilk kullanımda izin
   istenir; gönder, sil, satın al gibi işlemler her seferinde onayınıza gelir; parola alanlarına yazmaz.
+- **Telegram'dan görev verme:** telefondaki Telegram'dan yazarak, sesli mesajla ya da fotoğrafla görev verirsiniz;
+  ilerleme ve sonuç Telegram'a gelir, onay isteyen işlemleri oradaki düğmelerle onaylarsınız. Kendi botunuzu
+  BotFather'da oluşturup Ayarlar → Telegram'da eşleştirirsiniz; yalnızca eşleştirilen hesaplar dinlenir, bilgisayarda
+  dışarıya açık bağlantı noktası açılmaz.
+- **Zamanlanmış görevler:** "her sabah 9'da haberleri özetle", "her pazartesi rapor hazırla" gibi işleri Feride
+  zamanı gelince kendiliğinden yapar (her gün, haftanın günleri, her ay, aralıklarla ya da bir kez). Ayarlar →
+  Zamanlanmış görevler'den ya da sohbetten (onayınızla) eklenir; sonuç bildirim ve istenirse Telegram ile gelir.
+  FerIDE açıkken çalışır; kapalıyken kaçırılan görev bir sonraki açılışta çalıştırılabilir.
 - **Güvenlik:** dört izin modu (Plan · Sor · Düzenlemelere izin ver · Tam otonom), yıkıcı komut engeli,
   korumalı yollar, istem enjeksiyonuna karşı güvenilmeyen içerik ayrımı, her değişiklik için geri alma noktası.
   SSH anahtarları, bulut kimlik bilgileri, `.env` ve parola dosyaları ajana her modda sorulmadan okutulmaz.
@@ -270,6 +278,8 @@ ikisinin de önüne geçer. Kullanılan klasör Ayarlar → Genel'de ve `feride 
 | `sessions/` | Sohbetler (JSONL) ve geri alma noktaları |
 | `memory.db` | Kalıcı hafıza |
 | `mcp_config.json` | MCP sunucuları |
+| `schedules.json` | Zamanlanmış görevler |
+| `telegram.json` | Telegram bağlantı durumu (bot anahtarı burada değil, şifreli saklanır) |
 | `browser/webview/` | FerIDE'nin içindeki tarayıcının oturumları ve çerezleri (Windows) |
 | `browser/profile/` | Ayrı pencerede açılan tarayıcının (Chrome/Edge/Brave) FerIDE profili |
 | `bin/llama-cpp/`, `tools/` | llama.cpp, Git, Node.js, uv |

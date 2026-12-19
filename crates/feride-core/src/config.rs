@@ -47,6 +47,26 @@ pub struct Settings {
     pub updates: UpdateSettings,
     pub browser: BrowserSettings,
     pub computer: ComputerSettings,
+    pub telegram: TelegramSettings,
+}
+
+/// Telegram'dan Feride'ye görev verme (bkz. `telegram`). Bot anahtarı ayarlarda değil, şifreli sır deposunda
+/// (`telegram_bot_token`) tutulur.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramSettings {
+    pub enabled: bool,
+    /// Bota yazabilen Telegram hesapları (eşleştirme koduyla eklenir). Başka hesapların mesajları yok sayılır.
+    pub allowed_users: Vec<TelegramUser>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramUser {
+    /// Telegram'ın sayısal kullanıcı kimliği (özel sohbette sohbet kimliğiyle aynıdır).
+    pub id: i64,
+    /// Gösterim için ad (ör. "Aytuğ (@kullanici)").
+    pub name: String,
 }
 
 /// FerIDE'nin kontrol ettiği tarayıcı (bkz. `browser`).
@@ -113,6 +133,7 @@ impl Default for Settings {
             updates: UpdateSettings::default(),
             browser: BrowserSettings::default(),
             computer: ComputerSettings::default(),
+            telegram: TelegramSettings::default(),
         }
     }
 }
@@ -210,11 +231,25 @@ pub struct VoiceSettings {
     pub auto_speak: bool,
     /// Konuşma tanıma: auto (= en doğru model, large-v3-turbo) | fast (small) | hybrid (small, emin değilse turbo)
     pub stt_quality: String,
+    /// "Hey Feride" ile uyandırma: FerIDE açıkken (küçültülmüş olsa da) mikrofon dinlemede kalır; "Hey Feride" duyulunca
+    /// Feride yanıt verip canlı sohbete geçer. Ses bilgisayardan çıkmaz.
+    pub wake_word: bool,
+    /// Her yerden çağırma kısayolu (Ctrl+Alt+Boşluk; doluysa Windows+Alt+Boşluk ya da Ctrl+Shift+Alt+F): hangi
+    /// uygulamadaysanız Feride'yi dinlemeye geçirir.
+    pub summon_hotkey: bool,
 }
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        Self { enabled: false, voice: "female".into(), speed: 1.0, auto_speak: false, stt_quality: "auto".into() }
+        Self {
+            enabled: false,
+            voice: "female".into(),
+            speed: 1.0,
+            auto_speak: false,
+            stt_quality: "auto".into(),
+            wake_word: false,
+            summon_hotkey: true,
+        }
     }
 }
 

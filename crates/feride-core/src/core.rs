@@ -44,6 +44,10 @@ pub struct Core {
     pub seen_files: agent::tools::SeenFiles,
     /// FerIDE'nin kontrol ettiği gerçek tarayıcı.
     pub browser: Arc<crate::browser::BrowserManager>,
+    /// Zamanlanmış görevler.
+    pub schedules: crate::schedule::Scheduler,
+    /// Telegram kanalı.
+    pub telegram: crate::telegram::Telegram,
     /// Otomatik bağlamı en son büyüten sohbet (aynı sohbette küçültülmez; önbelleği korunur).
     ctx_grown_for: Mutex<Option<String>>,
 }
@@ -85,6 +89,8 @@ impl Core {
             background: agent::tools::Background::default(),
             seen_files: agent::tools::SeenFiles::default(),
             browser: Arc::new(crate::browser::BrowserManager::new(paths.clone(), events.clone())),
+            schedules: crate::schedule::Scheduler::new(paths.schedules_file()),
+            telegram: crate::telegram::Telegram::new(paths.telegram_file()),
             ctx_grown_for: Mutex::new(None),
             memory,
             deps,
@@ -115,6 +121,9 @@ impl Core {
                 });
             }
         }
+        // Zamanlanmış görevler ve Telegram kanalı.
+        crate::schedule::spawn(self);
+        crate::telegram::restart(self);
         // Güncelleme denetimi: açılıştan bir dakika sonra, sonra altı saatte bir. Otomatik güncelleme kapalıysa yalnızca
         // yeni sürüm olup olmadığına bakılır; hiçbir şey indirilmez.
         let me = Arc::clone(self);

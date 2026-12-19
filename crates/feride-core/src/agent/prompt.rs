@@ -14,6 +14,8 @@ pub struct PromptInput<'a> {
     pub plan_mode: bool,
     /// Canlı sesli sohbet: yanıt sesli okunacak.
     pub voice: bool,
+    /// Sohbeti FerIDE dışından başlatan kanal (ör. "telegram": kullanıcı telefondan yazıyor).
+    pub origin: Option<&'a str>,
 }
 
 /// Çalışma alanındaki proje talimatları (FERIDE.md / AGENTS.md / CLAUDE.md).
@@ -113,6 +115,13 @@ pub fn build(inp: &PromptInput) -> String {
 Kullanıcı seninle canlı sesli konuşuyor; mesajı konuşmadan yazıya çevrildi (küçük yazım              hataları olabilir) ve yanıtın sesli okunacak. Doğal konuşma diliyle, kısa yanıt ver (genelde 1-3 cümle).              Markdown başlığı, tablo, emoji ve uzun liste kullanma. Kod ya da uzun içerik gerekiyorsa dosyaya yaz veya              kısa bir kod bloğu göster; sesli olarak yalnızca ne yaptığını söyle. Bir işlem yapacaksan önce kısaca ne              yapacağını söyle. Sayıları ve kısaltmaları okunabilir yaz.
 
 ",
+        );
+    }
+    if inp.origin == Some("telegram") && !inp.subagent {
+        p.push_str(
+            "# TELEGRAM\nKullanıcı sana telefonundan, Telegram üzerinden yazıyor; yanıtın Telegram mesajı olarak gidecek. Yanıtı \
+             kısa ve telefonda okunaklı tut: uzun kod blokları ve geniş tablolar yerine özet ver, uzun içeriği dosyaya yazıp yolunu \
+             söyle. Kullanıcı bilgisayarın başında olmayabilir; onay gereken işlemler ona Telegram'da düğmeyle sorulur.\n\n",
         );
     }
     if !inp.subagent {

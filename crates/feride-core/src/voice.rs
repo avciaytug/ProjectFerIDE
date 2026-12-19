@@ -20,7 +20,7 @@ const STT_PROMPT: &str = "Bu Türkçe bir konuşmadır. Feride bir yapay zeka as
 
 static HALLUCINATION: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i)\[[^\]]*\]|\([^)]*müzik[^)]*\)|altyazı(\s+m\.?\s*k\.?)?|abone olmayı unutmayın|izlediğiniz için teşekkürler|amara\.org",
+        r"(?i)\[[^\]]*\]|\([^)]*müzik[^)]*\)|altyazı(\s+m\.?\s*k\.?)?|\baltya\b|abone olmayı unutmayın|izlediğiniz için teşekkürler|amara\.org",
     )
     .unwrap()
 });
@@ -271,7 +271,8 @@ impl Voice {
             anyhow::bail!("{e}");
         }
         let text = clean_transcript(j["text"].as_str().unwrap_or_default());
-        tracing::info!("GPU konuşma tanıma: {:.2} sn → {text:?}", started.elapsed().as_secs_f64());
+        // Gizlilik: söylenenler günlüğe yazılmaz ("Hey Feride" açıkken ortamdaki konuşmalar da çevrilir).
+        tracing::info!("GPU konuşma tanıma: {:.2} sn → {} karakter", started.elapsed().as_secs_f64(), text.chars().count());
         Ok(text)
     }
 
@@ -378,6 +379,8 @@ mod tests {
         assert_eq!(clean_transcript(" [BLANK_AUDIO]"), "");
         assert_eq!(clean_transcript(" Merhaba, beni duyabiliyor musun?"), "Merhaba, beni duyabiliyor musun?");
         assert_eq!(clean_transcript("Altyazı M.K."), "");
+        assert_eq!(clean_transcript("Altya."), "");
+        assert_eq!(clean_transcript("Altyapı hazır."), "Altyapı hazır.");
         assert_eq!(clean_transcript("Tamam. (müzik)"), "Tamam.");
     }
 }
