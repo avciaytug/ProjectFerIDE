@@ -35,6 +35,10 @@ pub struct GgufInfo {
     pub weight_bytes: u64,
     /// MoE uzman tensörlerinin toplamı (bayt).
     pub expert_bytes: u64,
+    /// llama.cpp'nin girdi katmanında, işlemcide tuttuğu büyük gömme tabloları (katman başına kelime gömmeleri:
+    /// Gemma 3n, Qwen4; Qwen4 35B-A3B'de 20 GiB). GPU'ya yüklenmez; her token birkaç satırına bakılır. Dosyadan
+    /// eşlenmiş kalırsa RAM'de yalnızca okunan satırlar yer tutar.
+    pub host_bytes: u64,
     pub parts: Vec<PathBuf>,
     pub has_chat_template: bool,
     pub nextn_layers: u64,
@@ -58,9 +62,9 @@ impl GgufInfo {
     pub fn is_moe(&self) -> bool {
         self.expert_count > 1 && self.expert_bytes > 0
     }
-    /// GPU'da kalacak (uzman dışı) ağırlıklar.
+    /// GPU'da kalacak (uzman ve girdi tablosu dışı) ağırlıklar.
     pub fn dense_bytes(&self) -> u64 {
-        self.weight_bytes.saturating_sub(self.expert_bytes)
+        self.weight_bytes.saturating_sub(self.expert_bytes).saturating_sub(self.host_bytes)
     }
     /// `ctx` token bağlam ve `ubatch` toplu işlem boyutu için q8_0 KV önbelleğinin toplam boyutu. Kayan pencereli
     /// katmanlar yalnızca pencere + bir toplu işlem kadar hücre tutar (llama.cpp, tek kanal).
@@ -258,6 +262,7 @@ struct Parsed {
     meta: HashMap<String, Val>,
     data_bytes: u64,
     expert_bytes: u64,
+    host_bytes: u64,
     /// `token_embd.weight` tensörünün ikinci boyutu (kelime sayısı); bu parçada yoksa 0.
     vocab: u64,
 }
@@ -336,13 +341,17 @@ fn parse_file(path: &Path, want_meta: bool) -> std::io::Result<Parsed> {
     let mut order: Vec<usize> = (0..offsets.len()).collect();
     order.sort_by_key(|&i| offsets[i]);
     let mut expert = 0u64;
+    let mut host = 0u64;
     for (j, &i) in order.iter().enumerate() {
         let end = if j + 1 < order.len() { offsets[order[j + 1]] } else { data_bytes };
         if names[i].contains("_exps") {
             expert += end.saturating_sub(offsets[i]);
         }
+        if names[i] == "per_layer_token_embd.weight" {
+            host += end.saturating_sub(offsets[i]);
+        }
     }
-    Ok(Parsed { meta, data_bytes, expert_bytes: expert, vocab })
+    Ok(Parsed { meta, data_bytes, expert_bytes: expert, host_bytes: host, vocab })
 }
 
 /// Şablonun `reasoning_effort` için tanıdığı değerler (tırnak içinde geçenler). Şablon değişkeni hiç kullanmıyorsa ya
@@ -387,6 +396,7 @@ fn read_inner(path: &Path) -> std::io::Result<GgufInfo> {
     let mut meta = HashMap::new();
     let mut weight = 0u64;
     let mut expert = 0u64;
+    let mut host = 0u64;
     let mut vocab = 0u64;
     for (i, p) in parts.iter().enumerate() {
         let r = parse_file(p, i == 0)?;
@@ -395,6 +405,7 @@ fn read_inner(path: &Path) -> std::io::Result<GgufInfo> {
         }
         weight += r.data_bytes;
         expert += r.expert_bytes;
+        host += r.host_bytes;
         vocab = vocab.max(r.vocab);
     }
     let arch = match meta.get("general.architecture") {
@@ -492,6 +503,7 @@ fn read_inner(path: &Path) -> std::io::Result<GgufInfo> {
         sliding_window: window,
         weight_bytes: weight,
         expert_bytes: expert,
+        host_bytes: host,
         parts,
         has_chat_template: meta.contains_key("tokenizer.chat_template"),
         nextn_layers: nextn,

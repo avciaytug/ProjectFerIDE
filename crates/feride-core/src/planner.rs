@@ -20,6 +20,9 @@ pub const MIN_AGENT_CTX: i64 = 16384;
 /// Mimarisi okunamayan modellerde GPU hesap tamponu tahmini.
 pub const COMPUTE_OVERHEAD: i64 = 3 * GIB / 2;
 pub const RAM_SAFETY: i64 = 4 * GIB;
+/// Windows: model yüklendikten sonra da sanal bellek taahhüdünde bu kadar yer kalsın (diğer uygulamalar, sunucunun
+/// RAM önbellekleri).
+pub const COMMIT_MARGIN: i64 = 6 * GIB;
 /// GPU'da denenecek toplu işlem (`-ub`) boyutları. Büyüğü uzun istemleri daha hızlı işler; hesap tamponu ve kayan
 /// pencereli KV önbelleği onunla büyüdüğü için küçük GPU'larda küçüğü seçilir (Gemma 4 12B, ölçülen: 2048'de
 /// 0,55 GiB, 512'de 0,14 GiB hesap tamponu).
@@ -46,6 +49,12 @@ pub struct LaunchPlan {
     pub warnings: Vec<String>,
     /// Doluysa model başlatılmaz; kullanıcıya bu açıklama gösterilir.
     pub blocker: Option<String>,
+    /// Windows'ta sanal bellek taahhüdünden düşecek tahmini bellek: GPU'ya yüklenen her şey ve dosyadan eşlenmeden
+    /// RAM'e okunan ağırlıklar (MTP taslağı hariç).
+    pub commit_bytes: i64,
+    /// Model, payı bırakarak sanal bellek taahhüdüne sığmıyor (sayfa dosyası büyüyebildiği kadar büyüse bile). Ana
+    /// modelin yanında açılacak uzman bu durumda ana model kapatılarak açılır.
+    pub commit_short: bool,
 }
 
 impl LaunchPlan {
@@ -157,8 +166,11 @@ pub fn host_caches(info: Option<&GgufInfo>, hw: &HardwareInfo, model_ram: i64) -
 }
 
 pub fn plan(inp: PlanInput) -> LaunchPlan {
-    let (info, hw, flags) = (inp.info, inp.hw, inp.flags);
+    let (info, hw, flags, mtp) = (inp.info, inp.hw, inp.flags, inp.mtp);
     let mut p = place(inp);
+    if p.can_start() {
+        fit_commit(&mut p, info, hw, flags, mtp);
+    }
     if p.can_start() {
         let has = |f: &str| flags.is_empty() || flags.contains(f);
         let c = host_caches(info, hw, p.ram_bytes);
@@ -172,6 +184,97 @@ pub fn plan(inp: PlanInput) -> LaunchPlan {
     p
 }
 
+/// Windows'ta paylaşımlı bellekli GPU'ya yüklenen her bayt sanal bellek taahhüdünden düşer; sınır dolarsa Windows
+/// sayfa dosyasını büyütür, büyütemezse yükleme başarısız olur ya da başka uygulamalar bellek hatası verip kapanır.
+/// Kullanılabilecek en fazla taahhüt: boş taahhüt + sayfa dosyasının büyüyebileceği pay.
+/// - Plan buna payı ([`COMMIT_MARGIN`]) bırakarak sığmıyorsa ve model MoE ise ilk katmanların uzmanları RAM'de,
+///   dosyadan eşlenmiş olarak tutulur (`--n-cpu-moe`): eşlenmiş dosya sayfaları taahhütten düşmez.
+/// - Sığdırılamıyor ve sınırı aşıyorsa model açılmaz; yalnızca payı aşıyorsa uyarılır.
+fn fit_commit(p: &mut LaunchPlan, info: Option<&GgufInfo>, hw: &HardwareInfo, flags: &BTreeSet<String>, mtp: bool) {
+    let (true, Some(avail)) = (hw.unified_memory, hw.commit_available_bytes) else { return };
+    let has = |f: &str| flags.is_empty() || flags.contains(f);
+    let hard = avail as i64 + hw.commit_growable_bytes.unwrap_or(0) as i64;
+    let soft = hard - COMMIT_MARGIN;
+    let mtp_extra = if mtp && p.placement != "cpu" { mtp_bytes(info) } else { 0 };
+    let need = p.commit_bytes + mtp_extra;
+    if need <= soft {
+        return;
+    }
+    // MoE: ilk n katmanın uzmanları RAM'e (katman başına uzman belleği yaklaşık; ilk katmanlar yoğun olabilir: +1).
+    let partial = info.filter(|i| i.is_moe() && i.expert_bytes > 0 && i.block_count > 1).and_then(|i| {
+        let layers = i.block_count as i64;
+        let per = i.expert_bytes as i64 / layers;
+        let n = (need - soft + per - 1) / per.max(1) + 1;
+        let cpu = n * per;
+        (p.placement == "gpu" && has("--n-cpu-moe") && n < layers && cpu <= hw.ram_available_bytes as i64 - GIB)
+            .then_some((n, cpu))
+    });
+    let is_commit_warning = |w: &String| w.starts_with("Windows, GPU'ya yüklenen belleği");
+    if let Some((n, cpu)) = partial {
+        // Uzmanlar dosyadan eşlenmiş kalsın: dosyayı belleğe okuyan seçenek çıkarılır, ağırlıklar yeniden
+        // düzenlenmez (düzenlenen kopya taahhütten düşerdi) ve GPU'nun ana bellek tamponu atlanır.
+        if let Some(i) = p.args.iter().position(|a| a == "--load-mode") {
+            p.args.drain(i..(i + 2).min(p.args.len()));
+        }
+        p.args.retain(|a| a != "--no-mmap");
+        // llama.cpp'nin varsayılanı ("auto") Vulkan'da dosyayı eşlemiyor, belleğe okuyor: eşleme açıkça istenir.
+        if has("--load-mode") {
+            p.args.extend(["--load-mode".to_string(), "mmap".to_string()]);
+        }
+        p.args.extend(["--n-cpu-moe".to_string(), n.to_string()]);
+        if has("--no-repack") {
+            p.args.push("--no-repack".into());
+        }
+        if has("--no-host") && p.args.iter().any(|a| a.starts_with("Vulkan")) && !p.args.iter().any(|a| a == "--no-host") {
+            p.args.push("--no-host".into());
+        }
+        p.commit_bytes -= cpu;
+        p.ram_bytes += cpu;
+        p.placement = "moe-partial".into();
+        p.summary = format!(
+            "MoE uzmanlarının {n} katmanı RAM'de (~{} GiB), kalanı GPU'da (~{} GiB): Windows'un sanal bellek sınırı \
+             tamamına yetmiyor • bağlam {}",
+            g(cpu),
+            g(p.commit_bytes),
+            k(p.ctx)
+        );
+        p.warnings.retain(|w| !is_commit_warning(w));
+        if p.commit_bytes + mtp_extra + GIB > avail as i64 {
+            p.warnings.push(commit_warning_text(p.commit_bytes + mtp_extra + GIB - avail as i64));
+        }
+        return;
+    }
+    if need > hard {
+        p.blocker = Some(format!(
+            "Model bu bilgisayarda şu an açılamaz: Windows, GPU'ya yüklenen belleği de sanal bellek (taahhüt) sınırından \
+             düşüyor. Model ~{} GiB istiyor; RAM, büyüyebilecek sayfa dosyası ve açık uygulamalar hesaba katılınca en \
+             fazla ~{} GiB kullanılabilir. Açık uygulamaları kapatın, daha küçük bir bağlam ya da daha düşük kuantize bir \
+             sürüm seçin.",
+            g(need),
+            g(hard.max(0))
+        ));
+    } else {
+        p.warnings.push(format!(
+            "Model Windows'un sanal bellek sınırına çok yakın (~{} GiB istiyor, en fazla ~{} GiB kullanılabilir): \
+             yüklenirken başka uygulamalar bellek hatası verebilir. Mümkünse açık uygulamaları kapatın ya da daha düşük \
+             kuantize bir sürüm seçin.",
+            g(need),
+            g(hard.max(0))
+        ));
+    }
+    p.commit_short = true;
+}
+
+fn commit_warning_text(excess: i64) -> String {
+    format!(
+        "Windows, GPU'ya yüklenen belleği de sanal bellek (taahhüt) sınırından düşüyor; bu model sınırı ~{} GiB \
+         aşacak. Sayfa dosyası otomatikse Windows onu büyütür (ilk yükleme biraz uzayabilir); kapalı ya da sabit \
+         boyutluysa model yüklenemez: Sistem → Gelişmiş sistem ayarları → Performans → Gelişmiş → Sanal bellek → \
+         \"Tüm sürücüler için disk belleği dosyası boyutunu otomatik yönet\".",
+        g(excess)
+    )
+}
+
 fn place(inp: PlanInput) -> LaunchPlan {
     let PlanInput { model_bytes, info, hw, mode, requested_ctx, mmproj_bytes, flags, mtp } = inp;
     let has = |f: &str| flags.is_empty() || flags.contains(f);
@@ -182,6 +285,7 @@ fn place(inp: PlanInput) -> LaunchPlan {
     } else {
         vec![]
     };
+    let force_mmap: Vec<String> = if has("--load-mode") { s(&["--load-mode", "mmap"]) } else { vec![] };
     let ngl_all = if has("ngl-all") { "all" } else { "999" };
     let no_host: Vec<String> = if has("--no-host") { s(&["--no-host"]) } else { vec![] };
     let cpu_moe: Vec<String> = if has("--cpu-moe") {
@@ -191,6 +295,12 @@ fn place(inp: PlanInput) -> LaunchPlan {
     };
     let can_fit = has("--fit");
     let weights = info.map(|i| i.weight_bytes as i64).unwrap_or(model_bytes);
+    // Girdi katmanının büyük gömme tablosu (Gemma 3n, Qwen4) işlemcide kalır: GPU belleğinden düşülmez. Dosyadan
+    // eşlenmiş kalmalı (belleğe okunursa RAM'i doldurur; Qwen4 35B-A3B'de 20 GiB) ve GPU'nun ana bellek tamponuna
+    // kopyalanmamalı (`--no-host`).
+    let host = info.map(|i| i.host_bytes as i64).unwrap_or(0);
+    let big_host = host > 2 * GIB;
+    let gpu_weights = weights - host;
     let train_ctx = info.map(|i| i.context_length as i64).unwrap_or(0);
     let kv = |c: i64, ub: i64| -> i64 { info.map(|i| i.kv_bytes(c as u64, ub as u64) as i64).unwrap_or(c * 128 * 1024) };
     let compute = |c: i64, ub: i64| -> i64 {
@@ -285,15 +395,7 @@ fn place(inp: PlanInput) -> LaunchPlan {
     // yüklenemez.
     let commit_warning = |gpu_bytes: i64| -> Option<String> {
         let avail = hw.commit_available_bytes? as i64;
-        (hw.unified_memory && gpu_bytes + GIB > avail).then(|| {
-            format!(
-                "Windows, GPU'ya yüklenen belleği de sanal bellek (taahhüt) sınırından düşüyor; bu model sınırı ~{} GiB \
-                 aşacak. Sayfa dosyası otomatikse Windows onu büyütür (ilk yükleme biraz uzayabilir); kapalı ya da sabit \
-                 boyutluysa model yüklenemez: Sistem → Gelişmiş sistem ayarları → Performans → Gelişmiş → Sanal bellek → \
-                 \"Tüm sürücüler için disk belleği dosyası boyutunu otomatik yönet\".",
-                g(gpu_bytes + GIB - avail)
-            )
-        })
+        (hw.unified_memory && gpu_bytes + GIB > avail).then(|| commit_warning_text(gpu_bytes + GIB - avail))
     };
 
     let mk = |placement: &str, ctx: i64, args: Vec<String>, summary: String, warnings: Vec<String>, blocker: Option<String>| {
@@ -308,6 +410,8 @@ fn place(inp: PlanInput) -> LaunchPlan {
             summary,
             warnings,
             blocker,
+            commit_bytes: 0,
+            commit_short: false,
         }
     };
 
@@ -374,14 +478,21 @@ fn place(inp: PlanInput) -> LaunchPlan {
 
     // ---------------------------------------------- tamamı GPU'ya sığıyor mu?
     // GPU'da duracak bellek: ağırlıklar + KV önbelleği + hesap tamponu (+ görsel adaptör GPU'daysa).
-    let need_of = |f: Fit| -> i64 { weights + kv(f.ctx, f.ub) + compute(f.ctx, f.ub) + if f.vision_gpu { vision } else { 0 } };
+    let need_of = |f: Fit| -> i64 { gpu_weights + kv(f.ctx, f.ub) + compute(f.ctx, f.ub) + if f.vision_gpu { vision } else { 0 } };
     let fits_gpu = |f: Fit| -> bool {
         need_of(f) <= gpu_budget && fits_total(weights + kv(f.ctx, f.ub) + compute(f.ctx, f.ub) + vision)
     };
     // Büyük bağlam KV önbelleği için GPU'nun en fazla dörtte biri ayrılır (ajan tabanı ve altı her zaman serbest).
     let kv_share_ok = |f: Fit| -> bool { fixed_ctx || f.ctx <= floor || kv(f.ctx, f.ub) as f64 <= gpu_budget as f64 * 0.25 };
     let full: Option<Fit> = pick(&cands, &UB_STEPS, vision_opts, false, |f| fits_gpu(f) && kv_share_ok(f));
-    let uma_no_mmap: Vec<String> = if hw.unified_memory { no_mmap.clone() } else { vec![] };
+    let uma_no_mmap: Vec<String> = if hw.unified_memory && !big_host { no_mmap.clone() } else { vec![] };
+    // llama.cpp'nin varsayılanı ("auto") Vulkan'da dosyayı eşlemiyor, belleğe okuyor (ölçülen, b13269): eşleme açıkça
+    // istenir.
+    let host_args: Vec<String> = if big_host {
+        [force_mmap.clone(), if is_vulkan { no_host.clone() } else { vec![] }].concat()
+    } else {
+        vec![]
+    };
     let vision_note = |f: Fit| -> &'static str {
         if vision > 0 && !f.vision_gpu {
             " • görsel kodlayıcı işlemcide"
@@ -449,6 +560,7 @@ fn place(inp: PlanInput) -> LaunchPlan {
         args.extend(["-c".to_string(), f.ctx.to_string()]);
         args.extend(threads.clone());
         args.extend(uma_no_mmap.clone());
+        args.extend(host_args.clone());
         w.extend(commit_warning(need_of(f)));
         if small_ctx_warning(f.ctx).is_some() {
             w.push(format!(
@@ -462,6 +574,7 @@ fn place(inp: PlanInput) -> LaunchPlan {
             ubatch: f.ub,
             mmproj_offload: f.vision_gpu || vision == 0,
             ram_bytes: ram_for_gpu(need_of(f)),
+            commit_bytes: need_of(f),
             ..mk(
                 "gpu",
                 f.ctx,
@@ -512,6 +625,7 @@ fn place(inp: PlanInput) -> LaunchPlan {
                     ubatch: f.ub,
                     mmproj_offload: f.vision_gpu || vision == 0,
                     ram_bytes: info.expert_bytes as i64 + ram_for_gpu(gpu_need),
+                    commit_bytes: gpu_need,
                     ..mk(
                         "moe-cpu",
                         f.ctx,
@@ -567,7 +681,7 @@ fn place(inp: PlanInput) -> LaunchPlan {
             return a;
         }
         let layers = info.map(|i| i.block_count as i64).unwrap_or(48).max(1);
-        let per_layer = weights as f64 / layers as f64;
+        let per_layer = gpu_weights as f64 / layers as f64;
         let n = (((gpu_budget - kv(ctx, ub) - compute(ctx, ub)) as f64 / per_layer).floor() as i64).clamp(0, layers);
         vec!["-ngl".into(), n.to_string()]
     };
@@ -586,6 +700,7 @@ fn place(inp: PlanInput) -> LaunchPlan {
         args.extend(["-c".to_string(), f.ctx.to_string()]);
         args.extend(threads.clone());
         args.extend(uma_no_mmap.clone());
+        args.extend(host_args.clone());
         let mut w = base_warnings.clone();
         w.extend(commit_warning(need_of(f)));
         if let Some(x) = small_ctx_warning(f.ctx) {
@@ -595,6 +710,7 @@ fn place(inp: PlanInput) -> LaunchPlan {
             ubatch: f.ub,
             mmproj_offload: f.vision_gpu || vision == 0,
             ram_bytes: ram_for_gpu(need_of(f)),
+            commit_bytes: need_of(f),
             ..mk(
                 "gpu",
                 f.ctx,
@@ -637,6 +753,9 @@ fn place(inp: PlanInput) -> LaunchPlan {
                 args.extend(no_host.clone());
             }
             args.extend(uma_no_mmap.clone());
+            if big_host {
+                args.extend(force_mmap.clone());
+            }
             let mut w = base_warnings.clone();
             w.extend(commit_warning(total.min(gpu_budget.max(0))));
             if let Some(h) = &raise_hint {
@@ -652,6 +771,7 @@ fn place(inp: PlanInput) -> LaunchPlan {
                 ubatch: ub,
                 mmproj_offload: offload,
                 ram_bytes: total - gpu_part + ram_for_gpu(gpu_part),
+                commit_bytes: if hw.unified_memory { total - if big_host { host } else { 0 } } else { gpu_part },
                 ..mk(
                     "mixed",
                     c,
@@ -739,6 +859,7 @@ mod tests {
             suggested_gpu_memory_limit_bytes: Some(112 * G),
             dedicated_gpu_bytes: None,
             commit_available_bytes: None,
+            commit_growable_bytes: None,
             os: String::new(),
             cpu_name: String::new(),
         }
@@ -860,6 +981,7 @@ mod tests {
             suggested_gpu_memory_limit_bytes: None,
             dedicated_gpu_bytes: None,
             commit_available_bytes: None,
+            commit_growable_bytes: None,
             os: String::new(),
             cpu_name: String::new(),
         };
@@ -881,6 +1003,7 @@ mod tests {
             suggested_gpu_memory_limit_bytes: None,
             dedicated_gpu_bytes: None,
             commit_available_bytes: None,
+            commit_growable_bytes: None,
             os: String::new(),
             cpu_name: String::new(),
         };
@@ -919,6 +1042,7 @@ mod tests {
             suggested_gpu_memory_limit_bytes: None,
             dedicated_gpu_bytes: None,
             commit_available_bytes: None,
+            commit_growable_bytes: None,
             os: String::new(),
             cpu_name: String::new(),
         };
@@ -954,6 +1078,8 @@ mod tests {
             suggested_gpu_memory_limit_bytes: None,
             dedicated_gpu_bytes: Some(dedicated_gib * G),
             commit_available_bytes: Some(50 * G),
+            // Sayfa dosyası bol büyüyebiliyor: taahhüt sınırı bu testlerde planı değiştirmesin.
+            commit_growable_bytes: Some(60 * G),
             os: String::new(),
             cpu_name: String::new(),
         }
@@ -1058,6 +1184,7 @@ mod tests {
             suggested_gpu_memory_limit_bytes: None,
             dedicated_gpu_bytes: None,
             commit_available_bytes: Some(20 * G),
+            commit_growable_bytes: None,
             os: String::new(),
             cpu_name: String::new(),
         }
@@ -1258,5 +1385,106 @@ mod tests {
         tiny.ram_available_bytes = 6 * G;
         let b = p(&gemma4_31b_q8(), &tiny, ComputeMode::Auto, 0, &BTreeSet::new());
         assert!(!b.can_start() && b.args.is_empty(), "{b:?}");
+    }
+
+    /// Kullanıcının bilgisayarı: Windows 31,6 GB RAM görüyor, sayfa dosyası en çok RAM'in 2 katına büyüyebiliyor, açık
+    /// uygulamalar ~29 GiB taahhüt tutuyor. 62 GB'lık bir MoE modeli (Qwen4 35B-A3B Q8) GPU'ya tamamen yüklenemez:
+    /// ilk katmanların uzmanları dosyadan eşlenmiş olarak RAM'de kalır, gerisi GPU'da.
+    #[test]
+    fn commit_limit_moves_first_expert_layers_to_ram() {
+        let none = BTreeSet::new();
+        let qwen = GgufInfo { weight_bytes: 62_300_000_000, expert_bytes: 58_000_000_000, ..qwen35b() };
+        let roomy = strix_carveout(96, 11.0);
+        let full = p(&qwen, &roomy, ComputeMode::Auto, 0, &none);
+        assert_eq!(full.placement, "gpu", "{full:?}");
+        assert!(!full.args.iter().any(|a| a == "--n-cpu-moe"));
+        let need = full.commit_bytes;
+        // Kullanılabilir en fazla taahhüt ihtiyacın 2 GiB üstünde: payla (6 GiB) birlikte 4 GiB eksik.
+        let hw = HardwareInfo {
+            commit_available_bytes: Some((34 * G) as u64),
+            commit_growable_bytes: Some((need + 2 * GIB) as u64 - 34 * G),
+            ..roomy.clone()
+        };
+        let r = p(&qwen, &hw, ComputeMode::Auto, 0, &none);
+        assert!(r.can_start(), "{r:?}");
+        assert_eq!(r.placement, "moe-partial");
+        assert!(contains_seq(&r.args, &["--n-cpu-moe", "5"]), "{:?}", r.args);
+        assert!(r.args.contains(&"--no-repack".to_string()) && r.args.contains(&"--no-host".to_string()));
+        assert!(contains_seq(&r.args, &["--load-mode", "mmap"]) && !r.args.iter().any(|a| a == "none" || a == "--no-mmap"), "{:?}", r.args);
+        assert!(r.commit_bytes <= need + 2 * GIB - COMMIT_MARGIN, "{r:?}");
+        assert!(!r.commit_short);
+        assert!(r.summary.contains("RAM'de"));
+        // RAM uzmanlara yetmiyorsa taşınmaz; sınırın altında kaldığı için yalnızca uyarılır.
+        let low_ram = HardwareInfo { ram_available_bytes: 3 * G, ..hw.clone() };
+        let w = p(&qwen, &low_ram, ComputeMode::Auto, 0, &none);
+        assert!(w.can_start());
+        assert_eq!(w.placement, "gpu");
+        assert!(w.commit_short);
+        assert!(w.warnings.join("").contains("sanal bellek sınırına çok yakın"), "{w:?}");
+    }
+
+    /// Yoğun model taahhüde sığmıyorsa: sınırı aşıyorsa açılmaz; yalnızca payı aşıyorsa uyarılır ve `commit_short`
+    /// işaretlenir (ana modelin yanında açılacak uzman o zaman ana model kapatılarak açılır).
+    #[test]
+    fn commit_limit_for_dense_models() {
+        let none = BTreeSet::new();
+        let q8 = qwen27b_q8();
+        let roomy = strix_carveout(96, 11.0);
+        let need = p(&q8, &roomy, ComputeMode::Auto, 0, &none).commit_bytes;
+        let with = |hard: i64| HardwareInfo {
+            commit_available_bytes: Some(3 * G),
+            commit_growable_bytes: Some((hard - 3 * GIB) as u64),
+            ..roomy.clone()
+        };
+        let b = p(&q8, &with(need - GIB), ComputeMode::Auto, 0, &none);
+        assert!(!b.can_start());
+        assert!(b.blocker.as_deref().unwrap_or("").contains("sanal bellek"), "{b:?}");
+        assert!(b.commit_short);
+        let t = p(&q8, &with(need + 2 * GIB), ComputeMode::Auto, 0, &none);
+        assert!(t.can_start());
+        assert!(t.commit_short);
+        let ok = p(&q8, &with(need + COMMIT_MARGIN + GIB), ComputeMode::Auto, 0, &none);
+        assert!(ok.can_start() && !ok.commit_short, "{ok:?}");
+        // MTP taslağı da taahhütten düşer.
+        let mtp = plan(PlanInput {
+            model_bytes: q8.weight_bytes as i64,
+            info: Some(&q8),
+            hw: &with(need + COMMIT_MARGIN + GIB),
+            mode: ComputeMode::Auto,
+            requested_ctx: 0,
+            mmproj_bytes: 0,
+            flags: &none,
+            mtp: true,
+        });
+        assert!(mtp.commit_short, "{mtp:?}");
+        // Linux/macOS (taahhüt bilgisi yok): değişiklik yok.
+        let other = HardwareInfo { commit_available_bytes: None, commit_growable_bytes: None, ..roomy.clone() };
+        assert!(!p(&q8, &other, ComputeMode::Auto, 0, &none).commit_short);
+    }
+
+    /// Qwen4 35B-A3B Q8_K_XL: 58 GiB'ın 20 GiB'ı katman başına kelime gömmeleri (girdi katmanı, işlemcide). GPU'ya
+    /// ~37 GiB gider; tablo dosyadan eşlenmiş kalır (belleğe okunmaz) ve GPU'nun ana bellek tamponuna kopyalanmaz.
+    #[test]
+    fn per_layer_embedding_table_stays_mapped_on_cpu() {
+        let none = BTreeSet::new();
+        let qwen4 = GgufInfo {
+            weight_bytes: 62_290_000_000,
+            expert_bytes: 35_840_000_000,
+            host_bytes: 21_765_000_000,
+            ..qwen35b()
+        };
+        let hw = strix_carveout(96, 11.0);
+        let r = p(&qwen4, &hw, ComputeMode::Auto, 0, &none);
+        assert!(r.can_start(), "{r:?}");
+        assert_eq!(r.placement, "gpu");
+        assert!(r.args.contains(&"--no-host".to_string()), "{:?}", r.args);
+        assert!(contains_seq(&r.args, &["--load-mode", "mmap"]) && !r.args.iter().any(|a| a == "none" || a == "--no-mmap"), "{:?}", r.args);
+        // GPU: tablo hariç ağırlıklar + bağlam önbelleği ve hesap tamponu (birkaç GiB).
+        let gpu_w = (qwen4.weight_bytes - qwen4.host_bytes) as i64;
+        assert!(r.commit_bytes > gpu_w && r.commit_bytes < gpu_w + 4 * GIB, "{r:?}");
+        // Tablosu olmayan model: paylaşımlı bellekte dosya belleğe okunur (eski davranış).
+        let plain = p(&qwen35b(), &hw, ComputeMode::Auto, 0, &none);
+        assert!(contains_seq(&plain.args, &["--load-mode", "none"]), "{:?}", plain.args);
+        assert!(!plain.args.contains(&"--no-host".to_string()));
     }
 }

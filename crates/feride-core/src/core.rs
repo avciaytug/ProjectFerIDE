@@ -206,15 +206,16 @@ impl Core {
             self.deps.update_state(|st| st.resume_model = None);
         }
         let to_start = resume.filter(|m| m.is_file()).or_else(|| s.model.selected.clone().filter(|_| s.model.auto_start));
-        if s.provider.kind == "local" {
+        let to_start = to_start.filter(|_| s.provider.kind == "local");
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            // Diskte daha yeni bir llama.cpp derlemesi varsa model başlatılmadan önce ona geçilir.
+            me.deps.adopt_newest_llama().await;
             if let Some(m) = to_start {
-                let me = Arc::clone(self);
-                tokio::spawn(async move {
-                    let st = me.settings();
-                    let _ = me.llama.start(&st, StartRequest { model: m, mode: st.model.compute_mode, ctx: st.model.context, auto_base: None }).await;
-                });
+                let st = me.settings();
+                let _ = me.llama.start(&st, StartRequest { model: m, mode: st.model.compute_mode, ctx: st.model.context, auto_base: None }).await;
             }
-        }
+        });
         // Zamanlanmış görevler ve Telegram kanalı.
         crate::schedule::spawn(self);
         crate::telegram::restart(self);
@@ -406,13 +407,29 @@ impl Core {
             let ctx = if s.model.context > 0 { s.model.context.min(EXPERT_CTX) } else { EXPERT_CTX };
             let req = StartRequest { model: path.clone(), mode: s.model.compute_mode, ctx, auto_base: None };
             if let Ok((plan, _, _)) = self.expert.preview_plan(&s, &req).await {
-                let tight = plan.blocker.is_some() || plan.placement != "gpu";
+                // Ana modelin yanına sığmıyorsa (GPU belleği ya da Windows'un sanal bellek taahhüdü) ana model
+                // kapatılır. Taahhüt sınırı aşılırsa yükleme başarısız olur ya da başka uygulamalar bellek hatası verip
+                // kapanır: ana model meşgulken (ya da yüklenirken) uzman o zaman hiç açılmaz.
+                let tight = plan.blocker.is_some() || plan.placement != "gpu" || plan.commit_short;
+                let main_state = self.llama.status().state;
                 let main_busy = self.flights.any() || self.runs.lock().unwrap().len() > 1;
-                if tight && self.llama.status().state == "ready" && !main_busy {
+                if tight && main_state == "ready" && !main_busy {
                     on_status("Uzman model için bellek açılıyor: ana model geçici olarak kapatılıyor…".into());
-                    tracing::info!("uzman {name} ana modelin yanına sığmıyor ({}): ana model kapatılıyor", plan.placement);
+                    tracing::info!(
+                        "uzman {name} ana modelin yanına sığmıyor ({}{}): ana model kapatılıyor",
+                        plan.placement,
+                        if plan.commit_short { ", sanal bellek" } else { "" }
+                    );
                     self.llama.stop().await;
                     self.expert_state.lock().unwrap().swapped = true;
+                } else if (plan.commit_short || plan.blocker.is_some())
+                    && (main_state == "ready" || main_state == "starting")
+                {
+                    tracing::info!("uzman {name} ana modelin yanına sığmıyor ve ana model meşgul: açılmadı");
+                    anyhow::bail!(
+                        "Uzman model ana modelin yanına belleğe sığmıyor ve ana model şu an başka bir işte (ya da \
+                         yükleniyor); uzman açılmadı. Bu işi kendin yap."
+                    );
                 }
             }
             on_status(format!("Uzman model yükleniyor: {name}"));

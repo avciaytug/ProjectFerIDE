@@ -609,6 +609,77 @@ impl Deps {
         tracing::info!("yarım kalan llama.cpp kurulumu tamamlandı: {name}");
     }
 
+    /// FerIDE'nin llama.cpp klasöründe kullanılandan daha yeni, tamamlanmış bir derleme duruyorsa (ör. elle açılmış)
+    /// ona geçer: yeni model mimarileri ve kelime bölücüleri (Qwen4: "qwen4") yalnızca yeni sürümlerde var. Aynı arka
+    /// uç (vulkan, cuda…) olmalı, `--version` derleme numarasını söylemeli ve GPU derlemesi GPU'yu görmeli. Çalışmayan
+    /// derleme bir daha denenmez (Akıllı Uygulama Denetimi her denemede bildirim gösterirdi). Açılışta, model
+    /// başlatılmadan önce çağrılır.
+    pub async fn adopt_newest_llama(&self) {
+        let root = self.paths.llama_root();
+        let Ok(cur) = std::fs::read_to_string(root.join("current.txt")) else { return };
+        let cur_dir = cur.trim().split(['/', '\\']).next().unwrap_or("").to_string();
+        let Some((cur_build, backend)) = parse_build_dir(&cur_dir) else { return };
+        let Ok(rd) = std::fs::read_dir(&root) else { return };
+        let mut best: Option<(u64, String)> = None;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !e.path().is_dir() || name.ends_with(STAGING_SUFFIX) {
+                continue;
+            }
+            match parse_build_dir(&name) {
+                Some((b, be)) if be == backend && b > cur_build && best.as_ref().is_none_or(|(bb, _)| b > *bb) => {
+                    best = Some((b, name));
+                }
+                _ => {}
+            }
+        }
+        let Some((build, name)) = best else { return };
+        let skip = self.paths.cache().join("llama-calismayan-derleme");
+        if std::fs::read_to_string(&skip).is_ok_and(|s| s.trim() == name) {
+            return;
+        }
+        let dir = root.join(&name);
+        let Some(server) = find_file(&dir, &exe("llama-server")) else { return };
+        let run = |args: &[&str]| {
+            let mut cmd = crate::proc::command(
+                &self.paths,
+                &server.to_string_lossy(),
+                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            );
+            async move {
+                match crate::proc::run_capture(&mut cmd, std::time::Duration::from_secs(30)).await {
+                    Ok((Some(0), out, err, false)) => Some(format!("{out}\n{err}")),
+                    _ => None,
+                }
+            }
+        };
+        if !run(&["--version"]).await.is_some_and(|v| v.contains(&build.to_string())) {
+            tracing::warn!("daha yeni llama.cpp derlemesi çalışmıyor, kullanılmadı: {name}");
+            let _ = std::fs::create_dir_all(self.paths.cache());
+            let _ = std::fs::write(&skip, name.as_bytes());
+            return;
+        }
+        if backend != "cpu" {
+            let out = run(&["--list-devices"]).await.unwrap_or_default();
+            let gpus = crate::hardware::parse_list_devices(&out);
+            if !gpus.iter().any(|g| !g.name.to_lowercase().contains("llvmpipe")) {
+                // (sürücü o an meşgul olabilir: bir sonraki açılışta yeniden denenir)
+                tracing::warn!("daha yeni llama.cpp derlemesi GPU'yu görmedi, kullanılmadı: {name}");
+                return;
+            }
+        }
+        let rel_dir = server.parent().and_then(|p| p.strip_prefix(&dir).ok()).unwrap_or(Path::new("")).to_path_buf();
+        let current = PathBuf::from(&name).join(rel_dir);
+        if crate::util::write_atomic(&root.join("current.txt"), current.to_string_lossy().as_bytes()).is_err() {
+            return;
+        }
+        self.update_state(|s| {
+            s.llama_tag = Some(format!("b{build} ({backend})"));
+            s.llama_backend = Some(backend.clone());
+        });
+        tracing::info!("daha yeni llama.cpp derlemesine geçildi: {cur_dir} → {name}");
+    }
+
     async fn install_llama(&self, backend_pref: &str) -> anyhow::Result<String> {
         let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
         let backend = match backend_pref {
@@ -1190,6 +1261,12 @@ fn linux_package_command(ids: &[String]) -> Option<String> {
     Some(format!("{cmd} {}", pkgs.join(" ")))
 }
 
+/// llama.cpp klasör adı: `b13269-vulkan` → (13269, "vulkan").
+fn parse_build_dir(name: &str) -> Option<(u64, String)> {
+    let (num, backend) = name.strip_prefix('b')?.split_once('-')?;
+    Some((num.parse().ok()?, backend.to_string()))
+}
+
 pub fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     ignore::WalkBuilder::new(dir)
         .standard_filters(false)
@@ -1336,6 +1413,16 @@ fn linux_has_vulkan() -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn build_dir_names() {
+        assert_eq!(super::parse_build_dir("b13269-vulkan"), Some((13269, "vulkan".to_string())));
+        assert_eq!(super::parse_build_dir("b12478-cuda-12.4"), Some((12478, "cuda-12.4".to_string())));
+        assert_eq!(super::parse_build_dir("b13269-vulkan.kuruluyor"), Some((13269, "vulkan.kuruluyor".to_string())));
+        assert_eq!(super::parse_build_dir("current.txt"), None);
+        assert_eq!(super::parse_build_dir("bin"), None);
+    }
+
     use super::*;
 
     fn a(n: &str) -> Asset {

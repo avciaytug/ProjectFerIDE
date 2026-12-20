@@ -1,5 +1,49 @@
 # Sürüm notları
 
+## v5.4.34 beta — Qwen4 desteği ve Windows bellek sınırına karşı koruma
+
+**Qwen4 35B-A3B artık açılıyor**
+
+- FerIDE, kendi llama.cpp klasöründe kullandığından daha yeni bir sürüm bulursa açılışta ona geçiyor (bu bilgisayarda
+  b12478 → b13269). Qwen4'ün kelime bölücüsü ("qwen4") yalnızca yeni sürümde var; eski sürümde model açılamıyordu.
+  Yeni sürüm yalnızca çalışıyorsa ve ekran kartını görüyorsa kullanılıyor.
+- Qwen4'ün 58 GiB'lık ağırlığının 20 GiB'ı, her kelimede yalnızca birkaç satırına bakılan büyük bir gömme tablosu
+  (katman başına kelime gömmeleri). FerIDE artık bu tabloyu ekran kartına yüklenecekler arasında saymıyor ve dosyadan
+  okunur bırakıyor (bellek eşleme). Önceki sürüm dosyayı belleğe okuyacaktı: 20 GiB RAM'e sığmaz, bilgisayar donardı.
+  Qwen4 ekran kartında ~41 GiB yer tutuyor.
+- Denendi (llama.cpp b13269, Vulkan): yanıtlar doğru, düşünme sınırı uygulanıyor. Qwen4'ün kendi MTP katmanı da
+  çalışıyor: taslakların ~%79'u kabul edildi.
+- Ana model Gemma 4 26B-A4B de yeni sürümde sorunsuz: Türkçe yanıt, resim tanıma ve düşünmeyi kapatma doğru. Gemma 4
+  12B ile Huihui-Qwen3.8-27B + MTP eski sürüm kadar hızlı.
+
+**Windows'un sanal bellek sınırına karşı koruma**
+
+- Windows, ekran kartına yüklenen modelleri de sanal bellekten (RAM + sayfa dosyası) düşüyor. Bu bilgisayarda
+  bunun pratik sınırı ~94 GB. FerIDE artık sayfa dosyasının daha ne kadar büyüyebileceğini de hesaba katıyor: en
+  çok RAM'in 2 katı, diskte en az 20 GiB boş yer bırakarak.
+- Uzman model ana modelin yanına sığmıyorsa ana model geçici olarak kapatılıyor, uzman öyle açılıyor. İş bitince ana
+  model geri yükleniyor. Önceden Gemma 26B açıkken Huihui Q8 uzman yanına yüklenince bu sınır aşılıyordu. O zaman
+  model ya da başka uygulamalar çökebiliyordu. Ana model başka bir işle meşgulken sığmayan uzman hiç açılmıyor;
+  orkestratör işi kendisi yapıyor.
+- Sınırı aşacak bir model açılmıyor; nedeni Türkçe açıklanıyor. Sınıra çok yakınsa uyarı çıkıyor.
+- Büyük MoE modellerde sınır yetmezse ilk katmanların uzmanları otomatik olarak RAM'de, dosyadan eşlenmiş olarak
+  tutuluyor; gerisi ekran kartında kalıyor. Model yine açılıyor, yalnızca biraz yavaş çalışıyor.
+
+**Geliştirme**
+
+- `hardware`: `commit_growable_bytes` (kayıt defterindeki `PagingFiles` + diskteki boş yer), `pagefile_growth`,
+  `parse_paging_files`.
+- `planner`: `LaunchPlan.commit_bytes` ve `commit_short`. `fit_commit`: yumuşak sınır = boş taahhüt + büyüme payı −
+  6 GiB; sert sınır aşılırsa plan engellenir. MoE'de `--n-cpu-moe N --load-mode mmap --no-repack --no-host` ile yeni
+  `moe-partial` yerleşimi.
+- `gguf`: `host_bytes` (`per_layer_token_embd.weight`). `dense_bytes` bunu düşüyor. Büyük tabloda `--load-mode mmap
+  --no-host` veriliyor; llama.cpp'nin varsayılanı Vulkan'da dosyayı eşlemiyor, belleğe okuyor.
+- `deps`: `adopt_newest_llama`. Açılışta, model başlatılmadan önce, aynı arka uçtaki daha yeni ve çalışan derlemeye
+  geçer. Yeni derlemenin `--version` ve `--list-devices` komutlarına 30 sn süre tanınır. Çalışmayan derleme bir daha
+  denenmez.
+- `core`: uzman planında `commit_short` varsa ana model kapatılıyor; ana model meşgulse uzman açılmıyor.
+- 207 çekirdek testi geçiyor.
+
 ## v5.4.33 beta — Orkestratör ve uzman model, düşünce seviyesi, MTP ile hızlanma, canlı sohbet düzeltmeleri
 
 **Orkestratör ve uzman model**

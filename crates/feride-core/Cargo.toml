@@ -51,6 +51,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_SystemInformation",
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Environment",
+  # Sayfa dosyasının büyüyebileceği pay için diskteki boş yer (hardware::commit_growable).
+  "Win32_Storage_FileSystem",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
   # Bilgisayarı kullanma (agent::computer): ekran görüntüsü, fare/klavye, ekran üstü işaretler.

@@ -193,7 +193,7 @@ export function restartForUpdate() {
 }
 
 export function placementLabel(p) {
-  return { gpu: 'Tamamı GPU', mixed: 'GPU + RAM', 'moe-cpu': 'MoE: uzmanlar RAM', cpu: 'Yalnızca CPU' }[p] || p;
+  return { gpu: 'Tamamı GPU', mixed: 'GPU + RAM', 'moe-cpu': 'MoE: uzmanlar RAM', 'moe-partial': 'GPU + MoE uzmanlarının bir kısmı RAM', cpu: 'Yalnızca CPU' }[p] || p;
 }
 
 // ---------------------------------------------------------------- ayarlar
