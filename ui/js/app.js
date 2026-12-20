@@ -1,6 +1,6 @@
 // FerIDE arayüz giriş noktası.
 import { Rpc } from './rpc.js';
-import { h, icon, toast, basename, store, modal, renderMarkdown, fmtVersion } from './util.js';
+import { h, icon, toast, basename, store, modal, renderMarkdown, fmtVersion, confirmBox } from './util.js';
 import * as Explorer from './views/explorer.js';
 import * as Sessions from './views/sessions.js';
 import * as Editor from './views/editor.js';
@@ -129,6 +129,14 @@ export function renderStatusbar() {
           : 'Sabit bağlam (Model Merkezi → Bağlam boyutu). Sınıra gelince eski konuşma özetlenir, görev durmaz.',
       }, `Bağlam ${Math.round(S.model.ctx / 1024)}K${grown ? ' (oto)' : ''}`));
     }
+  }
+  if (['starting', 'ready'].includes(S.expert?.state)) {
+    const ready = S.expert.state === 'ready';
+    sb.append(h('span', {
+      class: 'item click',
+      title: `Uzman model ${ready ? 'hazır' : 'yükleniyor'}: ${S.expert.model_name || ''}${S.expert.speculative ? ` (hızlandırma: ${S.expert.speculative})` : ''}. Zor işleri orkestratör ona verir; boşta kalınca kapanır. Ayarlar > Model.`,
+      onclick: () => Settings.open('model'),
+    }, h('span', { class: `dot ${ready ? 'ok' : 'warn'}` }), ready ? 'Uzman hazır' : 'Uzman yükleniyor…'));
   }
   if (S.usage?.prompt_tokens && S.usage?.ctx) {
     const pct = Math.round((S.usage.prompt_tokens / S.usage.ctx) * 100);
@@ -289,7 +297,23 @@ async function boot() {
   S.update = await S.rpc.call('update.status').catch(() => null);
   renderTopbar();
 
-  S.rpc.on('model.status', (st) => { S.model = st; renderTopbar(); renderStatusbar(); Models.onStatus?.(st); Chat.updateHint?.(); });
+  S.rpc.on('model.status', (st) => {
+    const prev = S.model?.state;
+    S.model = st;
+    renderTopbar();
+    renderStatusbar();
+    Models.onStatus?.(st);
+    Chat.updateHint?.();
+    Live.onModelStatus(st, prev);
+  });
+  // Orkestratör + uzman: uzman model yüklenince / çalışınca durum çubuğunda görünür.
+  S.rpc.on('expert.status', (st) => {
+    const prev = S.expert?.state;
+    S.expert = st;
+    renderStatusbar();
+    if (st.state !== prev) Settings.onExpert?.();
+    if (st.state === 'failed' && prev !== 'failed' && st.error) toast(`Uzman model başlatılamadı: ${st.error}`, 'err', 10000);
+  });
   S.rpc.on('settings.changed', (s) => { S.settings = s; applyTheme(); renderTopbar(); Chat.updateHint?.(); Live.syncStandby(); });
   S.rpc.on('update.status', (u) => {
     const was = S.update?.state;
@@ -336,9 +360,35 @@ async function boot() {
   Live.syncStandby();
 
   if (S.info.needs_setup) Setup.open(true);
-  else Editor.showWelcome();
+  else {
+    Editor.showWelcome();
+    setTimeout(() => offerOrchestrator().catch(() => {}), 6000);
+  }
   // Akıllı Uygulama Denetimi açık diye her açılışta uyarı gösterilmez: çoğu bilgisayarda bileşenler çalışır. Windows
   // bir bileşeni gerçekten engellerse model başlatılırken açıklama gelir ve Kurulum sayfasında uyarı görünür.
+}
+
+/**
+ * Orkestratör + uzman düzenini bir kez önerir: ana model yoğun (derin ama yavaş) bir modelse ve diskte hızlı bir MoE
+ * model varsa. Her önerilen orkestratör için yalnızca bir kez sorulur.
+ */
+async function offerOrchestrator() {
+  if (Chat.isRunning?.() || Live.isActive?.() || document.querySelector('.modal')) return;
+  const sg = await S.rpc.call('expert.suggest').catch(() => null);
+  if (!sg) return;
+  const key = `orchOffer:${sg.orchestrator}`;
+  if (store(key)) return;
+  store(key, true);
+  const ok = await confirmBox('Yeni: orkestratör ve uzman düzeni',
+    `FerIDE artık iki modeli birlikte kullanabilir:\n\n`
+    + `• ${sg.orchestrator_name}: hızlı ana model (orkestratör). Sohbeti, notları, yapılacaklar listesini ve yönlendirmeyi yapar.\n`
+    + `• ${sg.expert_name}: uzman model. Derin kod, matematik, bilim ve siber güvenlik gibi zor işleri yapar; yalnızca gerekince yüklenir.\n\n`
+    + `Bu düzen kullanılsın mı? Ana model ${sg.orchestrator_name} olur. İstediğiniz zaman Ayarlar > Model'den değiştirebilirsiniz.`,
+    'Evet, kullan');
+  if (!ok) return;
+  if (Chat.isRunning?.()) { toast('Ajan çalışırken model değiştirilemez; görev bitince Ayarlar > Model\'den seçebilirsiniz.', 'warn', 8000); return; }
+  await S.rpc.call('models.start', { model: sg.orchestrator });
+  toast(`Ana model: ${sg.orchestrator_name}. Zor işler ${sg.expert_name} uzmanına gidecek.`, 'ok', 8000);
 }
 
 boot().catch((e) => {

@@ -50,6 +50,97 @@ pub struct Core {
     pub telegram: crate::telegram::Telegram,
     /// Otomatik bağlamı en son büyüten sohbet (aynı sohbette küçültülmez; önbelleği korunur).
     ctx_grown_for: Mutex<Option<String>>,
+    /// Yerel modele giden süren istekler ve sesli sohbet önceliği (bkz. `flights`).
+    pub flights: Arc<crate::flights::Flights>,
+    /// Uzman model sunucusu (orkestratör + uzman; bkz. `expert_llm`). Olayları "expert.status" / "expert.log".
+    pub expert: Arc<LlamaManager>,
+    expert_state: Mutex<ExpertState>,
+}
+
+#[derive(Default)]
+struct ExpertState {
+    /// Otomatik seçimin önbelleği: (ana model + model listesi anahtarı, seçilen).
+    pick: Option<(String, Option<PathBuf>)>,
+    /// Süren uzman işleri.
+    busy: usize,
+    /// Her kullanımda artar: boşta kapatma zamanlayıcısı arada yeni kullanım olduysa kapatmaz.
+    epoch: u64,
+    /// Uzman ana modelin yanına sığmadığı için ana model kapatıldı: uzman işi bitince uzman da hemen kapatılır.
+    swapped: bool,
+}
+
+/// Uzman modelin bağlamı (token).
+const EXPERT_CTX: u32 = 32768;
+
+/// Bir uzman işinin süresi boyunca tutulur (bkz. `Core::expert_llm`).
+pub struct ExpertLease {
+    core: Arc<Core>,
+    done: bool,
+}
+
+impl ExpertLease {
+    /// Uzman işi bitti. Ana model uzman için kapatıldıysa uzman hemen kapatılır (ana model yeniden yüklenebilsin) ve
+    /// `true` döner; yoksa uzman bir süre açık kalır (art arda gelen uzman işleri yükleme beklemesin).
+    pub async fn release(mut self) -> bool {
+        self.done = true;
+        let swapped = self.core.expert_finish();
+        if swapped {
+            self.core.expert.stop().await;
+        }
+        swapped
+    }
+}
+
+impl Drop for ExpertLease {
+    fn drop(&mut self) {
+        if !self.done && self.core.expert_finish() {
+            let core = Arc::clone(&self.core);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move { core.expert.stop().await });
+            }
+        }
+    }
+}
+
+/// Otomatik uzman seçimi: ana model hızlı bir MoE ise (az parametre etkin, ör. Qwen4-35B-A3B, Gemma 4 26B-A4B) diskteki
+/// büyük (≥10 GiB) yoğun modellerden kendi hızlandırma katmanı (MTP) olan önce, sonra en büyüğü. Ana model zaten yoğunsa
+/// (derin model kendisi) uzman gerekmez.
+pub fn pick_expert(main: &std::path::Path, models: &[PathBuf], info: impl Fn(&std::path::Path) -> Option<crate::gguf::GgufInfo>) -> Option<PathBuf> {
+    if !info(main)?.is_moe() {
+        return None;
+    }
+    let mut cands: Vec<(bool, u64, PathBuf)> = models
+        .iter()
+        .filter(|p| p.as_path() != main)
+        .filter_map(|p| info(p).map(|i| (i, p.clone())))
+        .filter(|(i, _)| !i.is_moe() && i.weight_bytes >= 10 << 30 && i.has_chat_template)
+        .map(|(i, p)| (i.nextn_layers > 0, i.weight_bytes, p))
+        .collect();
+    cands.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    cands.into_iter().next().map(|c| c.2)
+}
+
+/// Ana model yoğun (derin ama yavaş) bir modelse ve diskte hızlı bir MoE model varsa önerilen düzen: (orkestratör,
+/// uzman). En büyük MoE orkestratör olur; uzmanı `pick_expert` seçer (ana model de olabilir).
+pub fn suggest_orchestrator(
+    main: &std::path::Path,
+    models: &[PathBuf],
+    info: impl Fn(&std::path::Path) -> Option<crate::gguf::GgufInfo>,
+) -> Option<(PathBuf, PathBuf)> {
+    if info(main)?.is_moe() {
+        return None;
+    }
+    let mut moes: Vec<(u64, PathBuf)> = models
+        .iter()
+        .filter(|p| p.as_path() != main)
+        .filter_map(|p| info(p).map(|i| (i, p.clone())))
+        .filter(|(i, _)| i.is_moe() && i.weight_bytes >= 8 << 30 && i.has_chat_template)
+        .map(|(i, p)| (i.weight_bytes, p))
+        .collect();
+    moes.sort_by(|a, b| b.0.cmp(&a.0));
+    let orchestrator = moes.into_iter().next()?.1;
+    let expert = pick_expert(&orchestrator, models, &info)?;
+    Some((orchestrator, expert))
 }
 
 impl Core {
@@ -92,6 +183,9 @@ impl Core {
             schedules: crate::schedule::Scheduler::new(paths.schedules_file()),
             telegram: crate::telegram::Telegram::new(paths.telegram_file()),
             ctx_grown_for: Mutex::new(None),
+            flights: Arc::new(crate::flights::Flights::default()),
+            expert: Arc::new(LlamaManager::named(paths.clone(), events.clone(), "expert")),
+            expert_state: Mutex::new(ExpertState::default()),
             memory,
             deps,
             events,
@@ -245,7 +339,137 @@ impl Core {
         }
         let base = st.base_url.clone().ok_or_else(|| anyhow::anyhow!("model adresi yok"))?;
         let name = st.model_name.clone().unwrap_or_else(|| "local".into());
-        Ok((LlmClient::new(&base, &name, None), st.ctx.unwrap_or(16384), st.vision))
+        Ok((LlmClient::new(&base, &name, None).with_caps(st.caps.clone()), st.ctx.unwrap_or(16384), st.vision))
+    }
+
+    /// Uzman model (orkestratör + uzman): uzak sağlayıcıda ya da ayar "off" ise yok; "manual": seçilen dosya;
+    /// "auto": `pick_expert`. Ana modelle aynı dosya uzman olamaz.
+    pub fn expert_model(&self) -> Option<PathBuf> {
+        let s = self.settings();
+        if s.provider.kind != "local" || s.expert.mode == "off" {
+            return None;
+        }
+        let main = s.model.selected.clone();
+        if s.expert.mode == "manual" {
+            return s.expert.model.clone().filter(|p| p.is_file() && Some(p) != main.as_ref());
+        }
+        let main = main.filter(|p| p.is_file())?;
+        let models: Vec<PathBuf> = crate::llama::scan_models(&self.llama.model_dirs(&s)).into_iter().map(|m| m.path).collect();
+        let key = format!(
+            "{}|{}",
+            main.display(),
+            models.iter().map(|p| format!("{}:{:?}", p.display(), std::fs::metadata(p).map(|m| m.len()).ok())).collect::<Vec<_>>().join(";")
+        );
+        if let Some((k, v)) = &self.expert_state.lock().unwrap().pick {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let pick = pick_expert(&main, &models, crate::gguf::read);
+        self.expert_state.lock().unwrap().pick = Some((key, pick.clone()));
+        pick
+    }
+
+    /// Seçili ana model yoğun bir modelse önerilen orkestratör + uzman düzeni (bkz. `suggest_orchestrator`).
+    pub fn orchestrator_suggestion(&self) -> Option<(PathBuf, PathBuf)> {
+        let s = self.settings();
+        if s.provider.kind != "local" || s.expert.mode == "off" {
+            return None;
+        }
+        let main = s.model.selected.clone().filter(|p| p.is_file())?;
+        let models: Vec<PathBuf> = crate::llama::scan_models(&self.llama.model_dirs(&s)).into_iter().map(|m| m.path).collect();
+        suggest_orchestrator(&main, &models, crate::gguf::read)
+    }
+
+    /// Uzman modeli hazırlar (gerekirse başlatır ve bekler): istemci, bağlam, görsel desteği ve iş bitince bırakılacak
+    /// kira. Uzman ana modelin yanında GPU'ya tam sığmıyorsa ve ana model o an boştaysa ana model geçici olarak kapatılır
+    /// (kira bırakılınca uzman kapanır, ana model ilk istekte yeniden yüklenir); sığıyorsa ikisi birlikte açık kalır.
+    pub async fn expert_llm(
+        self: &Arc<Self>,
+        on_status: &(dyn Fn(String) + Send + Sync),
+    ) -> anyhow::Result<(LlmClient, i64, bool, ExpertLease)> {
+        let path = self.expert_model().ok_or_else(|| anyhow::anyhow!("Uzman model seçili değil (Ayarlar > Model > Uzman model)."))?;
+        {
+            let mut st = self.expert_state.lock().unwrap();
+            st.busy += 1;
+            st.epoch += 1;
+        }
+        let lease = ExpertLease { core: Arc::clone(self), done: false };
+        let s = self.settings();
+        let name = crate::gguf::base_name(&path);
+        let mut rx = self.expert.subscribe();
+        let cur = rx.borrow_and_update().clone();
+        let running = cur.model_path.as_deref() == Some(path.as_path()) && (cur.state == "ready" || cur.state == "starting");
+        if !running {
+            // Uzmana tek başına anlaşılır bir iş verilir: 32K bağlam yeter (dolarsa eski adımlar özetlenir). Ana modelin
+            // yanında çalıştığı için Otomatik bağlamın büyük tabanı (ör. 128K) gereksiz bellek tutardı.
+            let ctx = if s.model.context > 0 { s.model.context.min(EXPERT_CTX) } else { EXPERT_CTX };
+            let req = StartRequest { model: path.clone(), mode: s.model.compute_mode, ctx, auto_base: None };
+            if let Ok((plan, _, _)) = self.expert.preview_plan(&s, &req).await {
+                let tight = plan.blocker.is_some() || plan.placement != "gpu";
+                let main_busy = self.flights.any() || self.runs.lock().unwrap().len() > 1;
+                if tight && self.llama.status().state == "ready" && !main_busy {
+                    on_status("Uzman model için bellek açılıyor: ana model geçici olarak kapatılıyor…".into());
+                    tracing::info!("uzman {name} ana modelin yanına sığmıyor ({}): ana model kapatılıyor", plan.placement);
+                    self.llama.stop().await;
+                    self.expert_state.lock().unwrap().swapped = true;
+                }
+            }
+            on_status(format!("Uzman model yükleniyor: {name}"));
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = me.expert.start(&s, req).await;
+            });
+            if tokio::time::timeout(std::time::Duration::from_secs(1800), rx.changed()).await.is_err() {
+                anyhow::bail!("Uzman model yüklenmesi çok uzun sürdü.");
+            }
+        }
+        loop {
+            let st = rx.borrow_and_update().clone();
+            match st.state.as_str() {
+                "ready" if st.model_path.as_deref() == Some(path.as_path()) => {
+                    let base = st.base_url.clone().ok_or_else(|| anyhow::anyhow!("uzman model adresi yok"))?;
+                    let client = LlmClient::new(&base, &name, None).with_caps(st.caps.clone());
+                    return Ok((client, st.ctx.unwrap_or(16384), st.vision, lease));
+                }
+                "failed" => anyhow::bail!(st.error.unwrap_or_else(|| "Uzman model başlatılamadı.".into())),
+                _ => {}
+            }
+            if tokio::time::timeout(std::time::Duration::from_secs(1800), rx.changed()).await.is_err() {
+                anyhow::bail!("Uzman model yüklenmesi çok uzun sürdü.");
+            }
+        }
+    }
+
+    /// Bir uzman işi bitti. Son iş bittiyse: ana model uzman için kapatılmışsa `true` (uzman hemen kapatılmalı); yoksa
+    /// ayardaki süre (Ayarlar: uzman boşta kapanma) boyunca yeni iş gelmezse uzman kapatılır.
+    fn expert_finish(self: &Arc<Self>) -> bool {
+        let (epoch, swapped) = {
+            let mut st = self.expert_state.lock().unwrap();
+            st.busy = st.busy.saturating_sub(1);
+            if st.busy > 0 {
+                return false;
+            }
+            (st.epoch, std::mem::take(&mut st.swapped))
+        };
+        if !swapped {
+            let idle = std::time::Duration::from_secs(self.settings().expert.idle_minutes as u64 * 60);
+            let me = Arc::clone(self);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    tokio::time::sleep(idle).await;
+                    let stale = {
+                        let st = me.expert_state.lock().unwrap();
+                        st.busy > 0 || st.epoch != epoch
+                    };
+                    if !stale {
+                        tracing::info!("uzman model boşta: kapatılıyor");
+                        me.expert.stop().await;
+                    }
+                });
+            }
+        }
+        swapped
     }
 
     /// Çalışan yerel model "Otomatik" bağlamla mı açık ve bağlamı yeniden boyutlamak güvenli mi? Başka bir sohbet de
@@ -262,13 +486,39 @@ impl Core {
         if self.runs.lock().unwrap().len() > 1 {
             return None;
         }
+        // Modele giden bir istek sürüyorsa (ör. canlı sohbetin ön ısıtması) yeniden başlatma onu da keserdi.
+        if self.flights.any() {
+            return None;
+        }
         Some(st)
+    }
+
+    /// Bu oturum dışında modele giden süren isteğin bilgisi: (oturum, sohbet başlığı, ön ısıtma mı, yüzde, kalan sn).
+    pub fn other_flight_info(&self, session: &str) -> Option<(String, String, bool, Option<i64>, Option<u64>)> {
+        let f = self.flights.other(session)?;
+        let title = self.flight_title(&f.session);
+        Some((f.session, title, f.prewarm, f.pct, f.eta))
+    }
+
+    /// Süren isteğin kime ait olduğu (sohbet başlığı ya da "Claude Code'dan gelen soru").
+    pub fn flight_title(&self, session: &str) -> String {
+        match session {
+            "" => "Yeni sohbet".to_string(),
+            crate::flights::ASK => "Claude Code'dan gelen soru".to_string(),
+            s => self.sessions.meta(s).map(|m| m.title).unwrap_or_default(),
+        }
+    }
+
+    /// Model sesli sohbete ayrılmış mı: başka bir oturumda sesli tur çalışıyor ya da canlı sohbet az önce kullanıldı
+    /// (`flights::VOICE_HOLD`). O sırada öbür görevler modele yeni istek göndermez.
+    pub fn voice_reserved(&self, except: &str) -> bool {
+        self.runs.lock().unwrap().values().any(|r| r.voice && r.session_id != except) || self.flights.voice_recent(except)
     }
 
     fn client_for(st: &crate::llama::ModelStatus) -> Option<(LlmClient, i64)> {
         let base = st.base_url.clone()?;
         let name = st.model_name.clone().unwrap_or_else(|| "local".into());
-        Some((LlmClient::new(&base, &name, None), st.ctx?))
+        Some((LlmClient::new(&base, &name, None).with_caps(st.caps.clone()), st.ctx?))
     }
 
     /// Otomatik bağlamda: `need` tokenlık istem mevcut bağlama sığmıyorsa ve bellek elveriyorsa modeli daha büyük
@@ -325,15 +575,26 @@ impl Core {
 
     /// Otomatik bağlam bir görev için büyütüldüyse ve şimdi başka, küçük bir sohbet başlıyorsa modeli taban bağlamla
     /// yeniden açar: büyük bağlamın belleği serbest kalır. Aynı sohbette küçültülmez (önbelleği boşa gitmesin).
+    /// Sesli sohbette küçültülmez: model yüklenip sohbet baştan işlenirken kullanıcı dakikalarca yanıt beklerdi. Büyük
+    /// sohbet son `GROWN_KEEP` içinde kullanıldıysa da küçültülmez: ona dönülünce bağlamı yeniden büyütmek ve tüm
+    /// geçmişi baştan işlemek gerekirdi (uzun sohbette onlarca dakika).
     pub async fn shrink_context(
         self: &Arc<Self>,
         session: &str,
         need: i64,
+        voice: bool,
         on_status: &(dyn Fn(String) + Send + Sync),
     ) -> Option<(LlmClient, i64)> {
+        if voice || self.voice_reserved(session) || self.flights.voice_recent("") {
+            return None;
+        }
         let st = self.resizable()?;
         let (cur, base) = (st.ctx?, st.base_ctx?);
-        if cur <= base || need > base / 2 || self.ctx_grown_for.lock().unwrap().as_deref() == Some(session) {
+        let grown = self.ctx_grown_for.lock().unwrap().clone();
+        if cur <= base || need > base / 2 || grown.as_deref() == Some(session) {
+            return None;
+        }
+        if grown.is_some_and(|g| self.flights.ended_within(&g, GROWN_KEEP)) {
             return None;
         }
         let s = self.settings();
@@ -363,6 +624,9 @@ impl Core {
     }
 }
 
+/// Otomatik bağlamı büyüten sohbet bu süre içinde kullanıldıysa bağlam küçültülmez (bkz. `Core::shrink_context`).
+const GROWN_KEEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// Otomatik bağlamı büyütürken denenecek boylar (büyükten küçüğe), modelin eğitim sınırına kadar: ihtiyacın 1,5 katı ya
 /// da iki katı (sık yeniden yüklemeyi önler); o sığmazsa bir buçuk katı. Bellek bir anda modelin en büyük bağlamına
 /// ayrılmaz, adım adım büyür. Boy, gereken istem + çıktı payını almıyorsa aday olmaz (büyütmek işe yaramaz, özetlenir).
@@ -378,7 +642,60 @@ pub fn growth_candidates(cur: i64, need: i64, train: i64) -> Vec<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::growth_candidates;
+    use super::{growth_candidates, pick_expert, suggest_orchestrator};
+    use crate::gguf::GgufInfo;
+    use std::path::{Path, PathBuf};
+
+    const GIB: u64 = 1 << 30;
+
+    /// Diskteki modeller (kullanıcının bilgisayarındakilere benzer).
+    fn disk(p: &Path) -> Option<GgufInfo> {
+        let n = p.to_string_lossy();
+        let moe = |w: u64| GgufInfo { expert_count: 128, expert_bytes: w * 9 / 10, weight_bytes: w, has_chat_template: true, ..Default::default() };
+        let dense = |w: u64, mtp: u64| GgufInfo { weight_bytes: w, nextn_layers: mtp, has_chat_template: true, ..Default::default() };
+        Some(match n.as_ref() {
+            "gemma-26b-a4b.gguf" => moe(27 * GIB),
+            "qwen4-35b-a3b.gguf" => moe(36 * GIB),
+            "tiny-moe.gguf" => moe(4 * GIB),
+            "huihui-27b-q4.gguf" => dense(16 * GIB, 1),
+            "huihui-27b-q8.gguf" => dense(28 * GIB, 1),
+            "gemma-31b-q4.gguf" => dense(18 * GIB, 0),
+            "gemma-12b.gguf" => dense(12 * GIB, 0),
+            _ => return None,
+        })
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn expert_is_a_big_dense_model_next_to_a_fast_moe() {
+        let all = paths(&["gemma-26b-a4b.gguf", "huihui-27b-q4.gguf", "huihui-27b-q8.gguf", "gemma-31b-q4.gguf", "gemma-12b.gguf"]);
+        // MoE ana model: hızlandırma katmanı (MTP) olanlardan en büyüğü uzman olur.
+        assert_eq!(pick_expert(Path::new("gemma-26b-a4b.gguf"), &all, disk), Some(PathBuf::from("huihui-27b-q8.gguf")));
+        // Ana model zaten yoğun (derin) bir model: uzman gerekmez.
+        assert_eq!(pick_expert(Path::new("huihui-27b-q4.gguf"), &all, disk), None);
+        // MTP'li model yoksa en büyük yoğun model.
+        let no_mtp = paths(&["gemma-26b-a4b.gguf", "gemma-31b-q4.gguf", "gemma-12b.gguf"]);
+        assert_eq!(pick_expert(Path::new("gemma-26b-a4b.gguf"), &no_mtp, disk), Some(PathBuf::from("gemma-31b-q4.gguf")));
+    }
+
+    #[test]
+    fn a_dense_main_model_gets_the_orchestrator_layout_suggested() {
+        let all = paths(&["gemma-26b-a4b.gguf", "tiny-moe.gguf", "huihui-27b-q4.gguf", "huihui-27b-q8.gguf"]);
+        // Kullanıcının durumu: ana model Huihui Q4 (yoğun) → Gemma 26B-A4B orkestratör, Huihui Q8 uzman.
+        assert_eq!(
+            suggest_orchestrator(Path::new("huihui-27b-q4.gguf"), &all, disk),
+            Some((PathBuf::from("gemma-26b-a4b.gguf"), PathBuf::from("huihui-27b-q8.gguf")))
+        );
+        // Qwen4-35B-A3B yeniden inerse daha büyük MoE olduğu için o önerilir.
+        let with_qwen4 = paths(&["gemma-26b-a4b.gguf", "qwen4-35b-a3b.gguf", "huihui-27b-q4.gguf", "huihui-27b-q8.gguf"]);
+        assert_eq!(suggest_orchestrator(Path::new("huihui-27b-q4.gguf"), &with_qwen4, disk).unwrap().0, PathBuf::from("qwen4-35b-a3b.gguf"));
+        // Ana model zaten MoE: öneri yok. Diskte MoE yoksa öneri yok.
+        assert_eq!(suggest_orchestrator(Path::new("gemma-26b-a4b.gguf"), &all, disk), None);
+        assert_eq!(suggest_orchestrator(Path::new("huihui-27b-q4.gguf"), &paths(&["huihui-27b-q4.gguf", "huihui-27b-q8.gguf"]), disk), None);
+    }
 
     #[test]
     fn context_grows_stepwise_up_to_the_model_limit() {

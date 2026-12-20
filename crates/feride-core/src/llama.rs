@@ -54,6 +54,10 @@ pub struct ModelStatus {
     pub auto_ctx: bool,
     /// Otomatik bağlamın başlangıç (taban) boyu; `ctx` bundan büyükse bağlam bir görev için büyütülmüştür.
     pub base_ctx: Option<i64>,
+    /// Sohbet şablonunun düşünme yetenekleri (düşünce seviyesi ve bütçesi nasıl gönderilir).
+    pub caps: crate::llm::ThinkingCaps,
+    /// Etkin hızlandırma (ör. "MTP"); yoksa boş.
+    pub speculative: Option<String>,
 }
 
 static QUANT_RE: LazyLock<Regex> =
@@ -153,6 +157,13 @@ pub fn find_mmproj(model: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
     best.map(|b| b.1)
 }
 
+/// Hızlandırma (MTP) kullanılsın mı: ayar kapalı değil, model kendi çok-token-tahmini katmanını taşıyor (ör. Qwen 3.5 ve
+/// sonrası; ek indirme gerekmez) ve kurulu llama-server bunu biliyor. Ölçülen (Radeon 8060S, Qwen 3.8 27B): üretim
+/// 1,5–2 kat hızlı, istem işleme aynı, ~2,5 GB ek bellek.
+pub fn use_mtp(settings: &Settings, info: Option<&GgufInfo>, flags: &BTreeSet<String>) -> bool {
+    settings.model.speculative != "off" && info.is_some_and(|i| i.nextn_layers > 0) && flags.contains("spec-mtp")
+}
+
 /// Başarısız başlatmanın nedenini günlükten Türkçe açıklar.
 pub fn explain_failure(log: &str, exit_code: Option<i32>) -> String {
     // Komut satırından sonraki llama-server çıktısı (ilk satır FerIDE'nin yazdığı komuttur).
@@ -188,7 +199,21 @@ pub fn explain_failure(log: &str, exit_code: Option<i32>) -> String {
             .into();
     }
     if l.contains("unknown model architecture") || l.contains("unknown architecture") {
-        return "Bu model mimarisi kurulu llama.cpp sürümünde desteklenmiyor. Kurulum'dan llama.cpp'yi güncelleyin.".into();
+        return "Bu model mimarisi kurulu llama.cpp sürümünde desteklenmiyor. Model dosyası büyük olasılıkla sağlam: silmeyin, \
+                Ayarlar > Kurulum'dan llama.cpp'yi güncelleyip yeniden başlatın."
+            .into();
+    }
+    // Model, kurulu llama.cpp'den yeni bir sözcük ayırıcı kullanıyor (ör. Qwen4: "unknown pre-tokenizer type: 'qwen4'").
+    // Bunu "dosya bozuk" diye açıklamak kullanıcıya sağlam bir modeli sildirir.
+    if l.contains("unknown pre-tokenizer") || l.contains("unknown tokenizer") || l.contains("error loading model vocabulary") {
+        let kind = Regex::new(r"pre-tokenizer type: '([^']+)'")
+            .ok()
+            .and_then(|re| re.captures(log).map(|c| format!(" («{}»)", &c[1])))
+            .unwrap_or_default();
+        return format!(
+            "Bu model, kurulu llama.cpp sürümünün tanımadığı yeni bir sözcük ayırıcı kullanıyor{kind}. Model dosyası sağlam: \
+             silmeyin. Ayarlar > Kurulum'dan llama.cpp'yi güncelleyip modeli yeniden başlatın."
+        );
     }
     if l.contains("address already in use") || l.contains("couldn't bind") || l.contains("failed to bind") {
         return "Port kullanımda: başka bir program aynı portu tutuyor.".into();
@@ -215,6 +240,8 @@ struct Inner {
 pub struct LlamaManager {
     paths: Paths,
     events: EventBus,
+    /// Olay adlarının öneki: ana model "model" (model.status, model.log), uzman model "expert".
+    topic: &'static str,
     inner: Mutex<Inner>,
     status_tx: watch::Sender<ModelStatus>,
     op: tokio::sync::Mutex<()>,
@@ -224,6 +251,7 @@ pub struct LlamaManager {
     http: reqwest::Client,
 }
 
+#[derive(Clone)]
 pub struct StartRequest {
     pub model: PathBuf,
     pub mode: ComputeMode,
@@ -236,10 +264,16 @@ pub struct StartRequest {
 
 impl LlamaManager {
     pub fn new(paths: Paths, events: EventBus) -> Self {
+        Self::named(paths, events, "model")
+    }
+
+    /// İkinci bir model sunucusu (uzman): olayları `{topic}.status` / `{topic}.log` adıyla yayınlar.
+    pub fn named(paths: Paths, events: EventBus, topic: &'static str) -> Self {
         let (status_tx, _) = watch::channel(ModelStatus { state: "idle".into(), ..Default::default() });
         Self {
             paths,
             events,
+            topic,
             inner: Mutex::new(Inner { kill: None, generation: 0 }),
             status_tx,
             op: tokio::sync::Mutex::new(()),
@@ -268,7 +302,7 @@ impl LlamaManager {
     }
 
     fn set_status(&self, s: ModelStatus) {
-        self.events.emit_ser("model.status", &s);
+        self.events.emit_ser(&format!("{}.status", self.topic), &s);
         self.status_tx.send_replace(s);
     }
 
@@ -280,7 +314,7 @@ impl LlamaManager {
             }
             l.push_back(line.clone());
         }
-        self.events.emit("model.log", serde_json::json!({ "line": line }));
+        self.events.emit(&format!("{}.log", self.topic), serde_json::json!({ "line": line }));
     }
 
     pub fn model_dirs(&self, settings: &Settings) -> Vec<PathBuf> {
@@ -350,6 +384,7 @@ impl LlamaManager {
             .and_then(|m| std::fs::metadata(m).ok())
             .map(|m| m.len() as i64)
             .unwrap_or(0);
+        let mtp = use_mtp(settings, info.as_ref(), &flags);
         let plan = planner::plan(PlanInput {
             model_bytes: size as i64,
             info: info.as_ref(),
@@ -358,6 +393,7 @@ impl LlamaManager {
             requested_ctx: req.ctx as i64,
             mmproj_bytes,
             flags: &flags,
+            mtp,
         });
         Ok((plan, info, hw))
     }
@@ -418,7 +454,7 @@ impl LlamaManager {
             self.fail(&req.model, &name, &msg, vec![]);
             anyhow::bail!(msg);
         }
-        let (plan, _info, _hw) = match self.preview_plan(settings, &req).await {
+        let (plan, info, _hw) = match self.preview_plan(settings, &req).await {
             Ok(x) => x,
             Err(e) => {
                 self.fail(&req.model, &name, &e.to_string(), vec![]);
@@ -432,6 +468,10 @@ impl LlamaManager {
         let flags = self.flags(&server).await;
         let has = |f: &str| flags.is_empty() || flags.contains(f);
         let mmproj = find_mmproj(&req.model, &self.model_dirs(settings));
+        // Hızlandırma: model kendi MTP katmanını taşıyorsa (ek dosya yok). Bu sürümde/modelde sunucu onunla açılamazsa
+        // hızlandırmasız yeniden denenir.
+        let mut mtp = use_mtp(settings, info.as_ref(), &flags) && plan.placement != "cpu";
+        let (mut child, kill, generation, port, base_url, started, ready, deadline) = 'attempt: loop {
         let port = free_port().ok_or_else(|| anyhow::anyhow!("boş port bulunamadı"))?;
 
         let mut args: Vec<String> = vec!["-m".into(), req.model.to_string_lossy().into()];
@@ -462,6 +502,10 @@ impl LlamaManager {
             if !plan.mmproj_offload && has("--no-mmproj-offload") {
                 args.push("--no-mmproj-offload".into());
             }
+        }
+
+        if mtp {
+            args.extend(["--spec-type".into(), "draft-mtp".into()]);
         }
 
         self.log.lock().unwrap().clear();
@@ -529,6 +573,18 @@ impl LlamaManager {
             if let Ok(Some(status)) = child.try_wait() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let logs = self.logs().join("\n");
+                let output = logs.lines().skip(1).collect::<Vec<_>>().join("\n").to_lowercase();
+                // MTP açıkken sunucu kapandıysa (çökme iletisi her zaman "mtp" demez; bellek de yetmemiş olabilir)
+                // hızlandırmasız bir kez daha dene. Dosya ya da mimari sorunu MTP'siz de açılmaz: hemen bildir.
+                let unrelated = ["unknown model architecture", "unknown pre-tokenizer", "unknown tokenizer", "error loading model vocabulary", "failed to open", "no such file", "invalid magic"]
+                    .iter()
+                    .any(|k| output.contains(k));
+                if mtp && !unrelated {
+                    tracing::warn!("MTP hızlandırmasıyla açılamadı; hızlandırmasız yeniden deneniyor");
+                    self.inner.lock().unwrap().kill = None;
+                    mtp = false;
+                    continue 'attempt;
+                }
                 crate::winsec::note_engine_result(status.code(), &logs.lines().skip(1).collect::<Vec<_>>().join("\n"));
                 let msg = explain_failure(&logs, status.code());
                 self.fail(&req.model, &name, &msg, plan.warnings.clone());
@@ -547,6 +603,8 @@ impl LlamaManager {
                 break false;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        break (child, kill, generation, port, base_url, started, ready, deadline);
         };
         if !ready {
             kill.kill_tree();
@@ -588,6 +646,11 @@ impl LlamaManager {
             error: None,
             auto_ctx,
             base_ctx: if auto_ctx { req.auto_base.or(Some(ctx)) } else { None },
+            caps: info
+                .as_ref()
+                .map(|i| crate::llm::ThinkingCaps { efforts: i.reasoning_efforts.clone(), budget: i.thinking_tags })
+                .unwrap_or_default(),
+            speculative: mtp.then(|| "MTP".to_string()),
         };
         self.set_status(st.clone());
         self.hw_cache.lock().unwrap().take();

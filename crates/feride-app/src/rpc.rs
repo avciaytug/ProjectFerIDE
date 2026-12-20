@@ -334,9 +334,34 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             let s = core.settings();
             let dirs = core.llama.model_dirs(&s);
             let models = tokio::task::spawn_blocking(move || feride_core::llama::scan_models(&dirs)).await?;
-            json!({"models": models, "selected": s.model.selected, "status": core.llama.status(), "dirs": core.llama.model_dirs(&s)})
+            let c = Arc::clone(core);
+            let expert = tokio::task::spawn_blocking(move || c.expert_model()).await?;
+            json!({
+                "models": models, "selected": s.model.selected, "status": core.llama.status(), "dirs": core.llama.model_dirs(&s),
+                "expert": expert, "expert_status": core.expert.status(),
+            })
         }
         "models.status" => serde_json::to_value(core.llama.status())?,
+        // Orkestratör + uzman: uzman modelin seçimi ve durumu.
+        "expert.status" => {
+            let c = Arc::clone(core);
+            let model = tokio::task::spawn_blocking(move || c.expert_model()).await?;
+            json!({"model": model, "status": core.expert.status()})
+        }
+        "expert.suggest" => {
+            let c = Arc::clone(core);
+            match tokio::task::spawn_blocking(move || c.orchestrator_suggestion()).await? {
+                Some((o, e)) => json!({
+                    "orchestrator": o, "orchestrator_name": feride_core::gguf::base_name(&o),
+                    "expert": e, "expert_name": feride_core::gguf::base_name(&e),
+                }),
+                None => Value::Null,
+            }
+        }
+        "expert.stop" => {
+            core.expert.stop().await;
+            json!(true)
+        }
         "models.logs" => json!(core.llama.logs()),
         "models.plan" => {
             let s = core.settings();
@@ -367,6 +392,9 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             }
             if core.llama.status().model_path.as_deref() == Some(path.as_path()) {
                 core.llama.stop().await;
+            }
+            if core.expert.status().model_path.as_deref() == Some(path.as_path()) {
+                core.expert.stop().await;
             }
             for part in feride_core::gguf::split_parts(&path) {
                 let _ = std::fs::remove_file(part);
@@ -471,11 +499,15 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             json!({"text": report.to_text(), "report": report, "ended": ended})
         }
         "chat.stop" => json!(agent::stop(core, p_str(&p, "session")?)),
+        // Sesli komut "diğer işi durdur": verilen sohbet dışındaki görevler (ve ön ısıtmalar) durur.
+        "chat.stop_others" => json!(agent::stop_others(core, p["session"].as_str().unwrap_or(""))),
         "chat.prewarm" => {
             let c = Arc::clone(core);
             let sid = p["session"].as_str().map(String::from);
             let voice = p["voice"].as_bool().unwrap_or(false);
-            tokio::spawn(async move { agent::prewarm(&c, sid, voice).await });
+            // live: canlı sohbet şu an açık (model yeniden yüklenince yapılan ön ısıtmada değil).
+            let hold = p["live"].as_bool().unwrap_or(false);
+            tokio::spawn(async move { agent::prewarm(&c, sid, voice, hold).await });
             json!(true)
         }
         "chat.approve" => {
@@ -626,7 +658,14 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
         "voice.transcribe" => {
             let quality = p["quality"].as_str().map(String::from).unwrap_or_else(|| core.settings().voice.stt_quality);
             let mime = p["mime"].as_str().unwrap_or("audio/webm");
-            json!(core.voice.transcribe(p_str(&p, "audio")?, mime, p["vad"].as_bool().unwrap_or(true), &quality).await?)
+            // GPU, model sunucusuyla meşgul olduğu için gecikirse işlemci motoru ayrı görevde hazırlanır.
+            let c = Arc::clone(core);
+            let start_cpu = move || {
+                let c = Arc::clone(&c);
+                tokio::spawn(async move { c.voice.start_cpu().await });
+            };
+            let audio = p_str(&p, "audio")?;
+            json!(core.voice.transcribe_with(audio, mime, p["vad"].as_bool().unwrap_or(true), &quality, &start_cpu).await?)
         }
         "voice.speak" => {
             let s = core.settings();

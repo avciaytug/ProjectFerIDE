@@ -341,12 +341,15 @@ select.pill { appearance: auto; padding: 0 6px 0 10px; outline: none; }
 select.pill:focus { box-shadow: 0 0 0 3px var(--accent-bg); }
 .mode-pick.mode-full_auto { color: var(--warn); border-color: rgba(251, 191, 36, .45); }
 .mode-pick.mode-plan { color: var(--info); border-color: rgba(96, 165, 250, .45); }
+.think-pick.on { color: var(--fg); border-color: rgba(139, 123, 255, .5); }
 .model-pick .name { max-width: 240px; }
 .foot-stats { display: inline-flex; align-items: center; gap: 8px; color: var(--fg-3); font: 11px var(--mono); white-space: nowrap; overflow: hidden; cursor: default; }
 .ctxbar { display: inline-block; width: 36px; height: 4px; border-radius: 99px; background: var(--bg-4); overflow: hidden; }
 .ctxbar i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
 .turn-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 6px; font-size: 11px; color: var(--fg-3); cursor: default; }
 .turn-stats span { display: inline-flex; align-items: center; gap: 3px; }
+.turn-stats .speak-btn { height: 20px; padding: 0 5px; margin-left: -4px; }
+.turn-stats .speak-btn svg.i { width: 13px; height: 13px; }
 .turn-stats b { color: var(--fg-2); font-weight: 600; font-family: var(--mono); }
 .turn-stats svg.i { width: 12px; height: 12px; color: var(--warn); }
 .model-menu { width: 360px; max-width: calc(100vw - 16px); max-height: 56vh; overflow: auto; }

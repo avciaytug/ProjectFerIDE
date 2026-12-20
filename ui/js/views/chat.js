@@ -5,6 +5,7 @@ import { Mic, encodeWav, bytesToB64 } from '../audio.js';
 import * as Editor from './editor.js';
 import * as Sessions from './sessions.js';
 import * as Live from './live.js';
+import * as Think from '../thinking.js';
 
 let root;
 let msgsEl;
@@ -106,29 +107,40 @@ function usageTitle(u) {
   ].filter(Boolean).join('\n');
 }
 
-function statsEl(u, seconds) {
+function statsEl(u, seconds, text) {
   if (!u) return null;
+  // Hoparlör: yanıtı sesli okur (çalarken basılırsa susturur).
+  const say = text && text.trim()
+    ? h('button', { class: 'btn sm ghost speak-btn', title: 'Yanıtı sesli oku (okurken basınca susar)', onclick: (e) => { e.stopPropagation(); if (isSpeaking()) audioEl.pause(); else speak(text); } }, icon('volume'))
+    : null;
   return h('div', { class: 'turn-stats', title: usageTitle(u) },
     h('span', {}, '↑ ', h('b', {}, fmtTok(u.input)), ' girdi'),
     h('span', {}, '↓ ', h('b', {}, fmtTok(u.output)), ' çıktı'),
     h('span', {}, icon('zap'), h('b', {}, fmtNum(u.tps)), ' token/sn'),
-    seconds ? h('span', {}, `${fmtNum(seconds, seconds < 10 ? 1 : 0)} sn`) : null);
+    seconds ? h('span', {}, `${fmtNum(seconds, seconds < 10 ? 1 : 0)} sn`) : null,
+    say);
+}
+
+/** Alt çubuğu yeniden çizer (ör. düşünce seviyesi sesle değişince). */
+export function refreshFoot() {
+  renderFoot();
 }
 
 function renderFoot() {
   if (!footEl) return;
   footEl.innerHTML = '';
-  const thinking = !!S.settings?.agent?.thinking;
-  const think = h('button', {
-    class: `pill ${thinking ? 'on' : ''}`,
-    title: thinking
-      ? 'Düşünme açık: model yanıt vermeden önce akıl yürütür (daha isabetli, daha yavaş). Kapatmak için tıkla.'
-      : 'Düşünme kapalı: model doğrudan yanıt verir (daha hızlı). Açmak için tıkla. Qwen3 gibi düşünebilen modellerde etkilidir.',
-    onclick: async () => {
-      await saveSettings({ agent: { thinking: !thinking } }).catch(() => {});
+  // Düşünce seviyesi: aç/kapa değil, kademeli (Ayarlar > Model'de bütçe de seçilebilir).
+  const level = Think.currentLevel(S.settings);
+  const think = h('select', {
+    class: `pill mode-pick think-pick ${level !== 'minimal' ? 'on' : ''}`,
+    title: `Düşünce seviyesi: model yanıtlamadan önce ne kadar düşünsün. Yüksek seviye daha isabetli ama daha yavaştır.\nŞu an: ${Think.LEVELS.find((l) => l[0] === level)?.[2] || ''}\n\n${Think.HINTS}`,
+    onchange: async (e) => {
+      const v = e.target.value;
+      await saveSettings(Think.levelPatch(v)).catch(() => {});
+      toast(`Düşünce seviyesi: ${Think.levelLabel(v)}`);
       renderFoot();
     },
-  }, icon('brain'), h('span', {}, 'Düşünme'), h('span', { class: 'sw' }));
+  }, Think.LEVELS.map(([v, l, d]) => h('option', { value: v, selected: v === level, title: d }, `Düşünce: ${l}`)));
 
   const remote = S.settings?.provider?.kind === 'openai';
   const st = S.model?.state || 'idle';
@@ -377,7 +389,7 @@ function renderMessages(messages) {
       if (!block) { block = assistantBlock(); msgsEl.append(block.el); }
       if (m.reasoning) block.body.append(reasoningEl(m.reasoning));
       if (m.content) block.body.append(renderMarkdown(typeof m.content === 'string' ? m.content : ''));
-      if (m.usage) { block.body.append(statsEl(m.usage, m.usage.seconds)); lastUsage = m.usage; }
+      if (m.usage) { block.body.append(statsEl(m.usage, m.usage.seconds, typeof m.content === 'string' ? m.content : '')); lastUsage = m.usage; }
       for (const tc of m.tool_calls || []) {
         let args = {};
         try { args = JSON.parse(tc.function.arguments || '{}'); } catch { /* */ }
@@ -460,7 +472,7 @@ const TOOL_LABEL = {
   read_file: 'Dosya okundu', write_file: 'Dosya yazıldı', edit_file: 'Dosya düzenlendi', list_directory: 'Klasör listelendi', glob: 'Dosya arandı',
   grep: 'İçerik arandı', run_command: 'Komut', web_search: 'Web araması', fetch_url: 'Sayfa okundu', todo_write: 'Yapılacaklar', use_skill: 'Skill',
   remember: 'Hafızaya kaydedildi', recall: 'Hafıza', spawn_agent: 'Alt ajan', read_document: 'Belge okundu', edit_document: 'Belge', open_in_system: 'Açıldı',
-  save_skill: 'Skill kaydedildi', process: 'Arka plan işlemi', browser: 'Tarayıcı',
+  save_skill: 'Skill kaydedildi', process: 'Arka plan işlemi', browser: 'Tarayıcı', uzmana_danis: 'Uzman model',
 };
 
 function summarize(name, a) {
@@ -473,6 +485,7 @@ function summarize(name, a) {
     case 'fetch_url': return a.url;
     case 'use_skill': return a.name;
     case 'spawn_agent': return a.task;
+    case 'uzmana_danis': return a.gorev;
     case 'edit_document': return a.output_path;
     case 'browser': return [a.action, a.url, a.ref != null ? `[${a.ref}]` : '', a.text ? `"${a.text}"` : '', a.key, a.value ? `→ ${a.value}` : '', a.message].filter(Boolean).join(' ');
     default: return name.startsWith('mcp__') ? JSON.stringify(a).slice(0, 160) : '';
@@ -495,6 +508,7 @@ function iconFor(n) {
   if (n.includes('search') || n === 'grep' || n === 'glob') return 'search';
   if (n.includes('write') || n.includes('edit')) return 'edit';
   if (n === 'spawn_agent') return 'layers';
+  if (n === 'uzmana_danis') return 'cpu';
   if (n === 'remember' || n === 'recall') return 'brain';
   if (n.startsWith('mcp__')) return 'plug';
   if (n === 'use_skill' || n === 'save_skill') return 'sparkles';
@@ -557,6 +571,9 @@ function scrollBottom(force) {
 }
 
 export function onAgentEvent(ev) {
+  // Ön ısıtma ilerlemesi yalnızca canlı sohbete gider (sohbet akışında yanıt balonu açmaz). Yeni sohbette oturum
+  // henüz yok; ön ısıtmayı yalnızca canlı sohbet başlattığı için oturuma bakılmaz.
+  if (ev.kind === 'prewarm') { Live.onAgentEvent(ev); return; }
   if (ev.kind === 'todos' && ev.session === session) renderTodos(ev.todos);
   if (ev.session !== session) { otherSessionEvent(ev); return; }
   if (!live && ev.kind !== 'done') live = newLiveBlock();
@@ -729,7 +746,7 @@ async function finishLive(ev) {
     flushText();
     live.status.remove();
     for (const a of live.approvals.values()) a.remove();
-    if (ev.usage) { lastUsage = ev.usage; live.stats.innerHTML = ''; live.stats.append(statsEl(ev.usage, ev.seconds)); renderFoot(); }
+    if (ev.usage) { lastUsage = ev.usage; live.stats.innerHTML = ''; live.stats.append(statsEl(ev.usage, ev.seconds, live.text)); renderFoot(); }
     if (ev.error) live.block.body.append(h('div', { class: 'error-box' }, ev.error));
     else if (reasons[ev.reason]) live.block.body.append(h('div', { class: 'status-line' }, icon('info'), reasons[ev.reason]));
     const finalText = live.text;
@@ -876,7 +893,7 @@ let audioEl = null;
 export const isSpeaking = () => !!audioEl && !audioEl.paused && !audioEl.ended;
 export async function speak(text) {
   try {
-    const clean = text.replace(/```[\s\S]*?```/g, ' kod bloğu ').replace(/[#*_`>|]/g, '').slice(0, 3000);
+    const clean = text.replace(/```[\s\S]*?```/g, ' kod bloğu ').replace(/\[sesli\]\s*/gi, '').replace(/[#*_`>|]/g, '').slice(0, 3000);
     const b64 = await S.rpc.call('voice.speak', { text: clean });
     audioEl?.pause();
     audioEl = new Audio(`data:audio/wav;base64,${b64}`);

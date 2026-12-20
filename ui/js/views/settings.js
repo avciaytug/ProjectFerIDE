@@ -1,7 +1,8 @@
 // Ayarlar: genel, ajan ve güvenlik, düzenleyici, ses, MCP, skill'ler, hafıza, Telegram, zamanlanmış görevler.
 import { S, saveSettings, loadSettings, restartForUpdate } from '../app.js';
-import { h, icon, toast, relTime, confirmBox, modal, renderMarkdown, fmtBytes, fmtVersion } from '../util.js';
+import { h, icon, toast, relTime, confirmBox, modal, renderMarkdown, fmtBytes, fmtVersion, basename } from '../util.js';
 import * as Editor from './editor.js';
+import * as Think from '../thinking.js';
 
 let tab = 'general';
 let el = null;
@@ -13,6 +14,7 @@ export function open(which) {
 
 const TABS = [
   ['general', 'Genel', 'settings'],
+  ['model', 'Model', 'cpu'],
   ['agent', 'Ajan ve güvenlik', 'shield'],
   ['browser', 'Tarayıcı', 'globe'],
   ['mcp', 'MCP sunucuları', 'plug'],
@@ -29,11 +31,16 @@ function render() {
     TABS.map(([id, label, ic]) => h('button', { class: `btn ${tab === id ? 'primary' : 'ghost'}`, onclick: () => { tab = id; render(); } }, icon(ic), label)));
   const body = h('div');
   el.append(h('div', { class: 'page-inner' }, h('h2', {}, 'Ayarlar'), nav, body));
-  ({ general, agent, browser, mcp, skills, memory, voice, telegram, schedules })[tab](body);
+  ({ general, model, agent, browser, mcp, skills, memory, voice, telegram, schedules })[tab](body);
 }
 
 // ---------------------------------------------------------------- güncellemeler
 let updateSec = null;
+
+/** Uzman model durumu değişti: Ayarlar > Model açıksa yeniden çizilir. */
+export function onExpert() {
+  if (tab === 'model' && el?.isConnected) render();
+}
 
 export function onUpdate() {
   if (updateSec?.isConnected) renderUpdate(updateSec);
@@ -148,6 +155,77 @@ function general(body) {
       h('span', { class: 'k' }, 'Platform'), `${S.info?.os} ${S.info?.arch}`,
       h('span', { class: 'k' }, 'Ajan kabuğu'), S.info?.shell,
       h('span', { class: 'k' }, 'Mimari'), 'Rust çekirdek + yerel sunucu + WebView arayüz')));
+}
+
+// ---------------------------------------------------------------- model: düşünce, orkestratör + uzman, hızlandırma
+const EXPERT_STATES = { idle: 'kapalı (gerekince yüklenir)', starting: 'yükleniyor…', ready: 'hazır', failed: 'başlatılamadı', stopping: 'kapatılıyor…' };
+
+async function model(body) {
+  const a = S.settings.agent || {};
+  const ex = S.settings.expert || {};
+  const level = Think.currentLevel(S.settings);
+  body.append(h('div', { class: 'section' },
+    h('div', { class: 'sh' }, h('h3', {}, 'Düşünce')),
+    h('div', { class: 'small muted', style: { marginBottom: '8px' } }, 'Model yanıtlamadan önce ne kadar düşünsün? Yüksek seviye daha isabetli ama daha yavaştır. Seviye mesaj kutusunun altından da seçilebilir.'),
+    field('Düşünce seviyesi', Think.LEVELS.find((l) => l[0] === level)?.[2],
+      select(level, Think.LEVELS.map(([v, l]) => [v, l]), async (v) => { await saveSettings(Think.levelPatch(v)); render(); })),
+    field('Düşünme bütçesi', 'En fazla kaç token düşünülsün. "Otomatik"te seviyeye göre seçilir; "En az" seviyesinde hiç düşünülmez.',
+      select(a.thinking_budget || 0, Think.BUDGETS, (v) => saveSettings({ agent: { thinking_budget: Number(v) } }))),
+    h('div', { class: 'small muted', style: { margin: '2px 0 4px' } }, Think.HINTS)));
+
+  const orch = h('div', { class: 'section' }, h('div', { class: 'sh' }, h('h3', {}, 'Orkestratör ve uzman')), h('div', { class: 'status-line' }, icon('loader', 'spin'), 'Modeller okunuyor…'));
+  body.append(orch);
+  const sp = S.settings.model?.speculative || 'auto';
+  body.append(h('div', { class: 'section' },
+    h('div', { class: 'sh' }, h('h3', {}, 'Hızlandırma')),
+    field('Hızlandırma (MTP)', 'Model kendi "çok token tahmini" katmanını taşıyorsa (ör. Qwen 3.5 ve sonrası, Huihui-Qwen3.8-27B) sonraki kelimeleri önceden tahmin edip tek adımda doğrular. Ek indirme gerekmez, ~2,5 GB ek bellek kullanır. Bu bilgisayarda ölçülen: Qwen3.8 27B Q4 saniyede 11 → 16–25 token, Q8 6 → 8,5–10 token. Değişiklik model yeniden başlatılınca geçerli olur.',
+      select(sp, [['auto', 'Otomatik (model destekliyorsa açık)'], ['off', 'Kapalı']], (v) => saveSettings({ model: { speculative: v } }))),
+    S.model?.speculative ? h('div', { class: 'small', style: { color: 'var(--ok)' } }, `Çalışan modelde açık: ${S.model.speculative}`) : null));
+
+  let list;
+  try { list = await S.rpc.call('models.list'); } catch (e) { orch.lastChild.textContent = e.message; return; }
+  if (!orch.isConnected) return;
+  // Yollar farklı yazılabilir (C:/… ya da C:\…): karşılaştırırken aynı biçime getirilir.
+  const samePath = (a, b) => !!a && !!b && a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
+  const models = (list.models || []).filter((m) => !samePath(m.path, S.settings.model?.selected));
+  const mainName = S.settings.model?.selected ? basename(S.settings.model.selected).replace(/\.gguf$/i, '') : 'seçilmedi';
+  const autoPick = (ex.mode || 'auto') === 'auto' ? list.expert : null;
+  const mode = ex.mode || 'auto';
+  const opts = [
+    ['auto', autoPick ? `Otomatik — ${basename(autoPick).replace(/\.gguf$/i, '')}` : 'Otomatik (ana model hızlı bir MoE olunca)'],
+    ['off', 'Kapalı'],
+    ...models.map((m) => [m.path, `${m.name} (${fmtBytes(m.size_bytes)})`]),
+  ];
+  let cur = mode;
+  if (mode === 'manual') {
+    const hit = models.find((m) => samePath(m.path, ex.model));
+    cur = hit ? hit.path : (ex.model || 'auto');
+    if (!hit && ex.model) opts.push([ex.model, `${basename(ex.model).replace(/\.gguf$/i, '')} (bulunamadı)`]);
+  }
+  const st = list.expert_status || {};
+  const stateText = EXPERT_STATES[st.state] || st.state || 'kapalı';
+  orch.lastChild.remove();
+  orch.append(...[
+    h('div', { class: 'small muted', style: { marginBottom: '8px' } },
+      'Ana model (orkestratör) günlük sohbeti, toplantı ve karar notlarını, yapılacaklar listesini ve yönlendirmeyi yapar. Derin kod mühendisliği, matematik, bilim ve siber güvenlik gibi zor işleri uzman modele verir; uzman yalnızca gerekince yüklenir. '
+      + 'En iyi düzen: orkestratör hızlı bir MoE model (ör. Qwen4-35B-A3B, Gemma 4 26B-A4B), uzman büyük yoğun bir model (ör. Huihui-Qwen3.8-27B).'),
+    field('Orkestratör (ana model)', 'Model Merkezi\'nden ya da mesaj kutusunun altındaki model seçiciden değiştirilir.', h('div', { class: 'row' }, h('b', {}, mainName),
+      h('button', { class: 'btn sm', onclick: () => import('./models.js').then((m) => m.open()) }, icon('cpu'), 'Model Merkezi'))),
+    field('Uzman model', 'Otomatik: ana model hızlı bir MoE ise diskteki en uygun büyük yoğun model (önce hızlandırma katmanı olan) uzman olur; ana model zaten büyük yoğun bir modelse uzman kullanılmaz.',
+      select(cur, opts, async (v) => {
+        await saveSettings(v === 'auto' || v === 'off' ? { expert: { mode: v } } : { expert: { mode: 'manual', model: v } });
+        render();
+      })),
+    field('Uzmanın düşünce seviyesi', 'Orkestratör iş başına daha düşük ya da yüksek seviye isteyebilir.',
+      select(ex.level || 'high', Think.LEVELS.filter(([v]) => v !== 'minimal').map(([v, l]) => [v, l]), (v) => saveSettings({ expert: { level: v } }))),
+    field('Uzman boşta kalınca', 'Uzman bu süre kullanılmazsa kapatılır ve belleği geri verilir.',
+      select(ex.idle_minutes ?? 10, [[0, 'İş bitince hemen kapat'], [5, '5 dk sonra kapat'], [10, '10 dk sonra kapat'], [30, '30 dk sonra kapat']], (v) => saveSettings({ expert: { idle_minutes: Number(v) } }))),
+    field('Uzman durumu', null, h('div', { class: 'row' },
+      h('span', {}, st.model_name ? `${st.model_name}: ${stateText}` : stateText),
+      st.speculative ? h('span', { class: 'badge ok' }, st.speculative) : null,
+      ['ready', 'starting'].includes(st.state) ? h('button', { class: 'btn sm', onclick: async () => { await S.rpc.call('expert.stop'); render(); } }, 'Kapat') : null)),
+    st.state === 'failed' && st.error ? h('div', { class: 'small', style: { color: 'var(--err)' } }, st.error) : null,
+  ].filter(Boolean));
 }
 
 function agent(body) {
@@ -328,7 +406,7 @@ async function voice(body) {
     field('Her yerden çağırma', hotkeyNote(v), check(v.summon_hotkey !== false, (x) => saveSettings({ voice: { summon_hotkey: x } }), 'Etkin')),
     h('div', { class: 'small muted', style: { margin: '2px 0 10px' } },
       'Canlı sohbette görev sürerken konuşursanız söyledikleriniz görevi durdurmadan ajana ek talimat olarak gider. Hemen uygulanan sesli komutlar: '
-      + '"dur", "sus", "yeni sohbet", "hangi modeli kullanıyorsun", "modeller neler", "Gemma modeline geç", "düşünmeyi aç / kapat", "görüşürüz".'),
+      + '"dur", "sus", "yeni sohbet", "hangi modeli kullanıyorsun", "modeller neler", "Gemma modeline geç", "düşünmeyi aç / kapat", "düşünce seviyesini yüksek yap", "görüşürüz".'),
     field('Dene', null, h('button', { class: 'btn sm', disabled: !st.installed, onclick: () => import('./chat.js').then((c) => c.speak('Merhaba, ben Feride. Sesim düzgün geliyor mu?')) }, icon('volume'), 'Örnek cümle'))));
 }
 

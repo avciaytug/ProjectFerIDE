@@ -12,6 +12,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+pub use crate::config::ThinkingLevel;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ToolCall {
     pub id: String,
@@ -126,6 +128,8 @@ pub enum Delta<'a> {
     Content(&'a str),
     Reasoning(&'a str),
     Status(String),
+    /// Uzun istemin işlenme ilerlemesi (llama-server `return_progress`): durum metni, yüzde ve kalan süre (sn; bilinmiyorsa 0).
+    Progress { text: String, pct: i64, eta: u64 },
 }
 
 #[derive(Clone)]
@@ -133,14 +137,71 @@ pub struct LlmClient {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    /// Yerel modelin düşünme yetenekleri (sohbet şablonundan; bkz. `ThinkingCaps`).
+    pub caps: ThinkingCaps,
     http: reqwest::Client,
+}
+
+/// Yerel modelin sohbet şablonuna göre düşünme yetenekleri.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ThinkingCaps {
+    /// Şablonun kabul ettiği `reasoning_effort` değerleri (boş: şablon seviye almaz).
+    pub efforts: Vec<String>,
+    /// Şablon llama.cpp'nin tanıdığı düşünme etiketlerini kullanıyor (`<think>`, Gemma `<|channel>` …): sunucu düşünme
+    /// bütçesini uygulayabilir. O zaman düşünme hep "açık" gönderilir, derinlik yalnızca bütçeyle ayarlanır (0 =
+    /// düşünmeden). Böylece istem öneki seviye değişse de aynı kalır ve sunucu önbelleği korunur (Gemma'da düşünme
+    /// anahtarı istemin en başını değiştirir).
+    pub budget: bool,
+}
+
+/// İstek başına düşünme ayarı. `level` sohbet şablonuna gider (Qwen 3.8'de sistem isteminin başına bir talimat ekler):
+/// oturum boyunca sabit kalmalı, yoksa yerel sunucu tüm sohbeti yeniden işler. `budget` yalnızca bu isteği etkiler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Thinking {
+    pub level: ThinkingLevel,
+    /// Düşünme bütçesi (token): 0 = düşünmeden, -1 = sınırsız.
+    pub budget: i32,
+}
+
+impl Thinking {
+    /// Ayarlardaki seviye ve bütçe.
+    pub fn from_settings(a: &crate::config::AgentSettings) -> Self {
+        Self { level: a.level(), budget: a.budget() }
+    }
+    /// Aynı şablon seviyesiyle, düşünmeden (özetleme gibi iç işler; önbellek ortak kalır).
+    pub fn quiet(self) -> Self {
+        Self { budget: 0, ..self }
+    }
+    pub fn none() -> Self {
+        Self { level: ThinkingLevel::Minimal, budget: 0 }
+    }
+    pub fn thinks(&self) -> bool {
+        self.budget != 0
+    }
+}
+
+/// Düşünme bütçesi dolunca düşüncenin sonuna eklenir: model düşünceyi yarıda bırakıp yanıtın içinde sürdürmesin
+/// (ölçülen: Gemma 4'te kesilen İngilizce düşünce yoksa yanıta taşıyordu).
+const BUDGET_MESSAGE: &str = "\n\nDüşünme süresi doldu; şimdi yanıtı doğrudan yazıyorum.\n";
+
+/// Seviyenin şablonun kabul ettiği en yakın `reasoning_effort` karşılığı. Eşitlikte düşük seviyeler aşağı, yüksekler
+/// yukarı yuvarlanır (Qwen 3.8: En az/Düşük → low, Orta → medium, Yüksek ve üstü → xhigh).
+pub fn effort_for(efforts: &[String], level: ThinkingLevel) -> Option<String> {
+    let rank = |s: &str| ThinkingLevel::ALL.iter().position(|l| l.as_str() == s).map(|i| i as i32);
+    let want = rank(level.as_str())?;
+    let up = level >= ThinkingLevel::High;
+    efforts
+        .iter()
+        .filter_map(|e| rank(e).map(|r| (e, r)))
+        .min_by_key(|(_, r)| ((r - want).abs(), if up { -r } else { *r }))
+        .map(|(e, _)| e.clone())
 }
 
 pub struct CompleteOptions<'a> {
     pub tools: &'a [Value],
     pub temperature: f32,
     pub max_tokens: u32,
-    pub thinking: bool,
+    pub thinking: Thinking,
     /// Tekrara karşı örnekleme: 0 yok, 1 hafif, 2 güçlü. Model aynı şeyi tekrar tekrar yazıp takıldıktan sonraki
     /// yeniden denemede kullanılır (`degenerate_tail`).
     pub anti_repeat: u8,
@@ -153,7 +214,27 @@ impl LlmClient {
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .expect("http istemcisi");
-        Self { base_url: base_url.trim_end_matches('/').to_string(), model: model.to_string(), api_key, http }
+        Self { base_url: base_url.trim_end_matches('/').to_string(), model: model.to_string(), api_key, caps: ThinkingCaps::default(), http }
+    }
+
+    pub fn with_caps(mut self, caps: ThinkingCaps) -> Self {
+        self.caps = caps;
+        self
+    }
+
+    /// Yerel sunucuya giden düşünme alanları (`complete_once` istek gövdesine ekler).
+    fn thinking_fields(&self, t: Thinking, body: &mut Value) {
+        let mut kw = json!({ "enable_thinking": if self.caps.budget { true } else { t.thinks() } });
+        if let Some(e) = effort_for(&self.caps.efforts, t.level) {
+            kw["reasoning_effort"] = json!(e);
+        }
+        body["chat_template_kwargs"] = kw;
+        if t.budget >= 0 && (self.caps.budget || t.budget > 0) {
+            body["thinking_budget_tokens"] = json!(t.budget);
+        }
+        if t.budget > 0 {
+            body["reasoning_budget_message"] = json!(BUDGET_MESSAGE);
+        }
     }
 
     /// Bir tur tamamlama. Geçici hatalarda (503 model yükleniyor, 5xx, 429) yeniden dener.
@@ -224,7 +305,7 @@ impl LlmClient {
         }
         if self.is_local() {
             body["cache_prompt"] = json!(true);
-            body["chat_template_kwargs"] = json!({"enable_thinking": opts.thinking});
+            self.thinking_fields(opts.thinking, &mut body);
             // Uzun istem işlenirken llama-server ilerleme bildirsin: hem arayüzde gösterilir hem de bağlantı canlı kalır.
             body["return_progress"] = json!(true);
         }
@@ -305,13 +386,17 @@ impl LlmClient {
                         last_progress = Some(Instant::now());
                         let secs = p["time_ms"].as_f64().unwrap_or(0.0) / 1000.0;
                         let eta = if done > 0 && secs > 1.0 { ((total - done) as f64 * secs / done as f64) as u64 } else { 0 };
-                        on_delta(Delta::Status(format!(
-                            "İstem işleniyor: {} / {} token (%{}){}",
-                            fmt_k(done.max(0)),
-                            fmt_k(total),
-                            done.max(0) * 100 / total,
-                            if eta >= 5 { format!(", ~{} kaldı", fmt_secs(eta)) } else { String::new() }
-                        )));
+                        let pct = done.max(0) * 100 / total;
+                        on_delta(Delta::Progress {
+                            text: format!(
+                                "İstem işleniyor: {} / {} token (%{pct}){}",
+                                fmt_k(done.max(0)),
+                                fmt_k(total),
+                                if eta >= 5 { format!(", ~{} kaldı", fmt_secs(eta)) } else { String::new() }
+                            ),
+                            pct,
+                            eta,
+                        });
                     }
                 }
                 if let Some(u) = j.get("usage").filter(|u| u.is_object()) {
@@ -448,7 +533,7 @@ impl LlmClient {
 
     /// Araçsız, akışsız kısa tamamlama (özetleme, başlık üretme).
     pub async fn simple(&self, messages: &[Value], max_tokens: u32, cancel: &CancellationToken) -> Result<String, LlmError> {
-        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking: false, anti_repeat: 0 };
+        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking: Thinking::none(), anti_repeat: 0 };
         let mut sink = |_d: Delta| {};
         let t = self.complete(messages, &opts, cancel, &mut sink).await?;
         Ok(if t.content.trim().is_empty() { t.reasoning } else { t.content })
@@ -631,6 +716,48 @@ pub fn describe_http_error(status: u16, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_levels_map_to_what_the_template_accepts() {
+        let qwen: Vec<String> = ["low", "medium", "xhigh"].iter().map(|s| s.to_string()).collect();
+        let e = |l| effort_for(&qwen, l);
+        assert_eq!(e(ThinkingLevel::Minimal).as_deref(), Some("low"));
+        assert_eq!(e(ThinkingLevel::Low).as_deref(), Some("low"));
+        assert_eq!(e(ThinkingLevel::Medium).as_deref(), Some("medium"));
+        assert_eq!(e(ThinkingLevel::High).as_deref(), Some("xhigh"));
+        assert_eq!(e(ThinkingLevel::Max).as_deref(), Some("xhigh"));
+        let gpt: Vec<String> = ["low", "medium", "high"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(effort_for(&gpt, ThinkingLevel::Max).as_deref(), Some("high"));
+        assert_eq!(effort_for(&[], ThinkingLevel::High), None);
+    }
+
+    #[test]
+    fn request_keeps_the_prompt_prefix_when_only_the_budget_changes() {
+        let caps = ThinkingCaps { efforts: vec!["low".into(), "medium".into(), "xhigh".into()], budget: true };
+        let c = LlmClient::new("http://127.0.0.1:1/v1", "m", None).with_caps(caps);
+        let body = |t: Thinking| {
+            let mut b = json!({});
+            c.thinking_fields(t, &mut b);
+            b
+        };
+        let quick = body(Thinking { level: ThinkingLevel::High, budget: 0 });
+        let deep = body(Thinking { level: ThinkingLevel::High, budget: -1 });
+        // Şablona giden alanlar aynı (istem öneki değişmez), yalnızca bütçe farklı.
+        assert_eq!(quick["chat_template_kwargs"], deep["chat_template_kwargs"]);
+        assert_eq!(quick["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(quick["chat_template_kwargs"]["reasoning_effort"], "xhigh");
+        assert_eq!(quick["thinking_budget_tokens"], 0);
+        assert!(deep.get("thinking_budget_tokens").is_none(), "sınırsız: alan gönderilmez");
+        let some = body(Thinking { level: ThinkingLevel::High, budget: 5000 });
+        assert_eq!(some["thinking_budget_tokens"], 5000);
+        assert!(some["reasoning_budget_message"].as_str().unwrap().contains("Düşünme süresi doldu"));
+        // Bütçeyi uygulayamayan (etiketleri bilinmeyen) şablon: eskisi gibi aç/kapa.
+        let plain = LlmClient::new("http://127.0.0.1:1/v1", "m", None);
+        let mut b = json!({});
+        plain.thinking_fields(Thinking::none(), &mut b);
+        assert_eq!(b["chat_template_kwargs"], json!({"enable_thinking": false}));
+        assert!(b.get("thinking_budget_tokens").is_none());
+    }
 
     #[test]
     fn stuck_output_is_found_and_cut() {

@@ -13,6 +13,7 @@ pub mod oscmd;
 pub mod permissions;
 pub mod prompt;
 pub mod report;
+pub mod thinking;
 pub mod tools;
 
 use serde_json::{json, Value};
@@ -147,6 +148,11 @@ pub struct ToolCtx {
     /// Model görsel görebiliyor (yerelde görsel adaptörü / mmproj yüklü).
     pub vision: bool,
     pub run: Arc<Run>,
+    /// Bu turun düşünme ayarı (bkz. `thinking::for_turn`).
+    pub thinking: crate::llm::Thinking,
+    /// Bu bağlam uzman modelde çalışıyor (`uzmana_danis`): ana modelin "meşgul" kayıtları, bağlam büyütme ve yeniden
+    /// başlatma ona uygulanmaz.
+    pub expert: bool,
 }
 
 impl ToolCtx {
@@ -212,6 +218,9 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
         }
         runs.insert(session_id.clone(), run.clone());
     }
+    if o.voice {
+        core.flights.mark_voice(&session_id);
+    }
     let core2 = Arc::clone(core);
     let sid = session_id.clone();
     let (text, images) = (o.text, o.images);
@@ -230,6 +239,11 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
             Outcome { turn, reason: reason.clone(), error: error.clone(), seconds, steps: usage.steps },
         );
         core2.runs.lock().unwrap().remove(&sid);
+        core2.flights.run_ended(&sid);
+        if run.voice {
+            // Kullanıcı yanıtı dinleyip yeni sorusunu sorarken model bir süre daha sesli sohbete ayrılır.
+            core2.flights.mark_voice(&sid);
+        }
         // Görev biterken yazılıp ajana ulaşamayan ek talimatlar arayüze geri verilir.
         let unsent: Vec<String> = std::mem::take(&mut *run.steer.lock().unwrap());
         let usage = if usage.steps > 0 { serde_json::to_value(&usage).ok() } else { None };
@@ -255,6 +269,25 @@ pub fn stop(core: &Core, session_id: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Verilen sohbet dışında çalışan görevleri ve ön ısıtmaları durdurur (sesli komut: "diğer işi durdur"). Dönüş:
+/// durdurulan görevlerin sohbet başlıkları.
+pub fn stop_others(core: &Core, except: &str) -> Vec<String> {
+    let ids: Vec<String> = core.runs.lock().unwrap().keys().filter(|s| s.as_str() != except).cloned().collect();
+    let mut stopped = vec![];
+    for s in ids {
+        if stop(core, &s) {
+            stopped.push(s);
+        }
+    }
+    // Görev dışı istekler: başka sohbetin ön ısıtması, Claude Code'dan gelen soru.
+    for s in core.flights.cancel_others(except) {
+        if !stopped.contains(&s) {
+            stopped.push(s);
+        }
+    }
+    stopped.iter().map(|s| core.flight_title(s)).collect()
 }
 
 pub fn answer_approval(core: &Core, session_id: &str, approval_id: &str, answer: ApprovalAnswer) -> bool {
@@ -287,8 +320,7 @@ async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<St
     let history = core.sessions.messages(&sid)?;
 
     // Kullanıcı mesajını hemen kaydet (model yüklenirken uygulama kapansa bile kaybolmaz).
-    let umsg = user_message(&text, &images);
-    let mut saved_umsg = umsg.clone();
+    let mut saved_umsg = user_message(&text, &images);
     if run.voice {
         saved_umsg["voice"] = json!(true);
     }
@@ -330,18 +362,23 @@ async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<St
         n_ctx: Arc::new(std::sync::atomic::AtomicI64::new(n_ctx)),
         vision,
         run: run.clone(),
+        thinking: thinking::for_turn(&settings, &text, run.voice),
+        expert: false,
     };
     // Bağlam ölçeri önceki turun ölçtüğü orandan başlar.
     let ratio = history.iter().rev().find_map(|m| m["usage"]["ratio"].as_f64());
     run.usage.lock().unwrap().ratio = ratio;
-    let mut messages = base_messages(core, &settings, &workspace, &shell, &llm.model, history, &text, run.voice, meta.origin.as_deref());
-    context::push_user(&mut messages, umsg);
+    let mut messages = base_messages(
+        core, &settings, &workspace, &shell, &llm.model, history, &text, run.voice, meta.origin.as_deref(), Some(&meta.created_at),
+    );
+    // Modele, sonraki turlarda dosyadan kurulacak biçim gider (sesli işareti dahil; bkz. context::model_message).
+    context::push_user(&mut messages, context::model_message(&saved_umsg));
 
     // Otomatik bağlam başka bir sohbet için büyütülmüştü ve bu sohbet küçükse: belleği geri ver.
     if llm.is_local() {
         let meter = ratio.map(context::Meter::with_ratio).unwrap_or_default();
         let need = meter.tokens(&messages, context::tools_tokens(&tool_specs_for(core, false, true)));
-        if let Some((l, c)) = core.shrink_context(&sid, need, &status).await {
+        if let Some((l, c)) = core.shrink_context(&sid, need, run.voice, &status).await {
             note(&ctx, format!("Bağlam küçültüldü: {}K → {}K (büyük bağlamın belleği serbest bırakıldı).", n_ctx / 1024, c / 1024));
             *ctx.llm.write().unwrap() = l;
             ctx.n_ctx.store(c, std::sync::atomic::Ordering::Relaxed);
@@ -364,18 +401,17 @@ fn base_messages(
     text: &str,
     voice: bool,
     origin: Option<&str>,
+    memory_until: Option<&str>,
 ) -> Vec<Value> {
-    // Hafıza araması oturumun ilk mesajına göre yapılır; böylece sistem istemi her turda aynı kalır ve model
-    // önceki turları yeniden işlemez. Sesli sohbette istem tamamen sabit olsun diye ilgili hafıza eklenmez
-    // (ajan gerekirse `recall` ile bakar); böylece istem kullanıcı konuşmadan önce işlenebilir.
-    let first_text = if voice {
-        String::new()
-    } else {
-        history
-            .iter()
-            .find(|m| m["role"] == "user")
-            .map(|m| crate::sessions::content_text(&m["content"]))
-            .unwrap_or_else(|| text.to_string())
+    // Sistem istemi oturum boyunca, sesli ve yazılı turlarda aynı kalmalı: değişirse yerel sunucu önbelleği (KV) geçersiz
+    // olur ve model tüm sohbeti baştan işler (büyük modelde turda dakikalar). Bu yüzden hafıza araması oturumun ilk
+    // mesajıyla yapılır; oturum sesle başladıysa hiç yapılmaz (istem kullanıcı ilk cümlesini söylemeden hazırlanabilsin;
+    // ajan gerekirse `recall` ile bakar). Sesli sohbet bölümü her istekte vardır, sesli mesajlar işaretlidir.
+    let first_text = match history.iter().find(|m| m["role"] == "user") {
+        Some(m) if m["voice"] == true => String::new(),
+        Some(m) => crate::sessions::content_text(&m["content"]),
+        None if voice => String::new(),
+        None => text.to_string(),
     };
     let system = prompt::build(&prompt::PromptInput {
         core,
@@ -385,7 +421,7 @@ fn base_messages(
         model_name,
         subagent: false,
         plan_mode: settings.agent.permission_mode == PermissionMode::Plan,
-        voice,
+        memory_until,
         origin,
     });
     let mut messages = vec![json!({"role": "system", "content": system})];
@@ -407,6 +443,10 @@ fn tool_specs_for(core: &Core, explore_only: bool, main: bool) -> Vec<Value> {
     if !explore_only && main && computer::available(core) {
         specs.push(computer::spec());
     }
+    // Orkestratör + uzman: uzman model varsa zor işler ona verilebilir.
+    if !explore_only && main && core.expert_model().is_some() {
+        specs.push(tools::expert_spec());
+    }
     if !explore_only {
         for t in core.mcp.tools() {
             specs.push(json!({"type": "function", "function": {
@@ -418,34 +458,58 @@ fn tool_specs_for(core: &Core, explore_only: bool, main: bool) -> Vec<Value> {
 }
 
 /// Ön ısıtma: sistem istemini, araçları ve sohbet geçmişini modele bir kez işletir (1 token üretir).
-/// Canlı sohbet açılınca çağrılır; kullanıcı ilk cümlesini söylerken ~8K tokenlık istem hazır olur.
-/// Model yüklü değilse yükler. Hatalar yalnızca günlüğe yazılır.
-pub async fn prewarm(core: &Arc<Core>, session_id: Option<String>, voice: bool) {
+/// Canlı sohbet açılınca (ve "Hey Feride" açıkken model yüklenince) çağrılır; kullanıcı ilk cümlesini söylerken istem
+/// hazır olur. Model yüklü değilse yükler. Uzun istemin ilerlemesi oturuma `prewarm` olayıyla bildirilir (canlı sohbet
+/// beklemeyi gösterip seslendirir); bitince `{done: true}`. Hatalar yalnızca günlüğe yazılır.
+/// `hold`: canlı sohbet şu an açık (kullanıcı birazdan soracak): öbür görevler bir süre modele yeni istek göndermez.
+pub async fn prewarm(core: &Arc<Core>, session_id: Option<String>, voice: bool, hold: bool) {
+    let sid = session_id.filter(|s| crate::sessions::valid_id(s));
     let res: anyhow::Result<()> = async {
-        let sid = session_id.filter(|s| crate::sessions::valid_id(s));
         if let Some(s) = &sid {
             if core.runs.lock().unwrap().contains_key(s) {
                 return Ok(()); // görev zaten çalışıyor
             }
         }
         let settings = core.settings();
-        let (workspace, history, origin) = match &sid {
+        let (workspace, history, origin, created) = match &sid {
             Some(s) => {
                 let meta = core.sessions.meta(s)?;
-                (meta.workspace.clone().filter(|w| w.is_dir()).unwrap_or_else(|| core.workspace()), core.sessions.messages(s)?, meta.origin)
+                let ws = meta.workspace.clone().filter(|w| w.is_dir()).unwrap_or_else(|| core.workspace());
+                (ws, core.sessions.messages(s)?, meta.origin, Some(meta.created_at))
             }
-            None => (core.workspace(), vec![], None),
+            None => (core.workspace(), vec![], None, None),
         };
+        if hold {
+            // Canlı sohbet açıldı: kullanıcı sorusunu söylerken öbür görevler modeli kapmasın.
+            core.flights.mark_voice(sid.as_deref().unwrap_or(""));
+        }
         let (llm, _n_ctx, _vision) = core.llm(&|_| {}).await?;
         let shell = Shell::detect(&core.paths, &settings.agent.shell);
-        let mut messages = base_messages(core, &settings, &workspace, &shell, &llm.model, history, "", voice, origin.as_deref());
+        let mut messages =
+            base_messages(core, &settings, &workspace, &shell, &llm.model, history, "", voice, origin.as_deref(), created.as_deref());
         // Sohbet şablonları bir kullanıcı mesajı bekler; önek (sistem + geçmiş) gerçek istekle aynıdır.
         messages.push(json!({"role": "user", "content": "."}));
         let tool_specs = tool_specs_for(core, false, true);
-        let opts = CompleteOptions { tools: &tool_specs, temperature: settings.agent.temperature, max_tokens: 1, thinking: settings.agent.thinking, anti_repeat: 0 };
+        let opts = CompleteOptions {
+            tools: &tool_specs,
+            temperature: settings.agent.temperature,
+            max_tokens: 1,
+            thinking: thinking::for_turn(&settings, "", voice),
+            anti_repeat: 0,
+        };
         let started = Instant::now();
-        let mut sink = |_d: Delta| {};
-        let t = llm.complete(&messages, &opts, &CancellationToken::new(), &mut sink).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        // Süren istek olarak kaydedilir: model bu arada yeniden başlatılmaz; "diğer işi durdur" ön ısıtmayı da keser.
+        let cancel = CancellationToken::new();
+        let flight = llm.is_local().then(|| core.flights.begin(sid.as_deref().unwrap_or(""), true, Some(cancel.clone())));
+        let mut sink = |d: Delta| {
+            if let Delta::Progress { pct, eta, .. } = d {
+                if let Some(f) = &flight {
+                    f.progress(pct, eta);
+                }
+                emit(core, sid.as_deref().unwrap_or(""), "prewarm", json!({"pct": pct, "eta": eta}));
+            }
+        };
+        let t = llm.complete(&messages, &opts, &cancel, &mut sink).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
         tracing::info!("ön ısıtma: {} token, {:.1} sn", t.prompt_tokens.unwrap_or(0), started.elapsed().as_secs_f64());
         Ok(())
     }
@@ -453,6 +517,7 @@ pub async fn prewarm(core: &Arc<Core>, session_id: Option<String>, voice: bool) 
     if let Err(e) = res {
         tracing::warn!("ön ısıtma yapılamadı: {e}");
     }
+    emit(core, sid.as_deref().unwrap_or(""), "prewarm", json!({"done": true}));
 }
 
 /// Bir görevde model sunucusu en çok bu kadar kez kendiliğinden yeniden başlatılır.
@@ -460,9 +525,10 @@ const MAX_MODEL_RESTARTS: u32 = 3;
 
 /// Modele ulaşılamadığında: yerel sunucu beklenmedik biçimde mi kapandı? Kapanış bildirimi istek hatasından biraz
 /// sonra gelebildiği için birkaç saniye beklenir. Kullanıcının bilerek durdurduğu model ("idle") yeniden başlatılmaz.
-async fn model_server_down(core: &Core) -> bool {
+async fn model_server_down(core: &Core, expert: bool) -> bool {
+    let manager = if expert { &core.expert } else { &core.llama };
     for _ in 0..12 {
-        match core.llama.status().state.as_str() {
+        match manager.status().state.as_str() {
             "failed" | "starting" => return true,
             "ready" => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             _ => return false,
@@ -483,13 +549,11 @@ fn note(ctx: &ToolCtx, text: String) {
 
 /// Ajanın kendi eklediği kullanıcı mesajı (ör. yarıda kesilen yanıttan sonra "devam et"). Arayüzde not olarak görünür.
 fn push_auto_user(ctx: &ToolCtx, messages: &mut Vec<Value>, text: &str) {
-    let merged = messages.last().is_some_and(|m| m["role"] == "user");
     context::push_user(messages, json!({"role": "user", "content": text}));
     if ctx.depth == 0 {
-        if !merged {
-            let _ = ctx.core.sessions.append(&ctx.session_id, &json!({"role": "user", "content": text, "auto": true}));
-            let _ = ctx.core.sessions.touch(&ctx.session_id, |m| m.message_count += 1);
-        }
+        // Önceki mesaja eklense de ayrı kaydedilir: sonraki turlarda geçmiş de aynı biçimde birleştirilir (model_view).
+        let _ = ctx.core.sessions.append(&ctx.session_id, &json!({"role": "user", "content": text, "auto": true}));
+        let _ = ctx.core.sessions.touch(&ctx.session_id, |m| m.message_count += 1);
         emit(&ctx.core, &ctx.session_id, "note", json!({"text": "Yanıt uzunluk sınırına takılıp yarıda kesildi; ajan kaldığı yerden devam ediyor."}));
     }
 }
@@ -625,8 +689,8 @@ async fn make_room(
     if !overflow && need <= n_ctx - context::out_reserve(n_ctx) {
         return Ok(false);
     }
-    // 1) Otomatik bağlam ve yeterli bellek: bağlamı büyüt, konuşma olduğu gibi kalsın.
-    if ctx.llm().is_local() {
+    // 1) Otomatik bağlam ve yeterli bellek: bağlamı büyüt, konuşma olduğu gibi kalsın (yalnızca ana model).
+    if ctx.llm().is_local() && !ctx.expert {
         if let Some((llm, new_ctx)) = ctx.core.grow_context(&ctx.session_id, need, status).await {
             *ctx.llm.write().unwrap() = llm;
             ctx.n_ctx.store(new_ctx, std::sync::atomic::Ordering::Relaxed);
@@ -648,7 +712,9 @@ async fn make_room(
     } else {
         String::new()
     };
-    let inp = context::CompactInput { n_ctx: ctx.n_ctx(), tools: tool_specs, thinking: ctx.settings.agent.thinking, todos, overflow };
+    let inp = context::CompactInput { n_ctx: ctx.n_ctx(), tools: tool_specs, thinking: ctx.thinking, todos, overflow };
+    // Özetleme de modele giden bir istektir: süren istek sayılır (model bu arada yeniden başlatılmaz).
+    let _flight = (ctx.llm().is_local() && !ctx.expert).then(|| ctx.core.flights.begin(&ctx.session_id, false, None));
     let Some(c) = context::compact(messages, &inp, meter, &ctx.llm(), &ctx.cancel, status).await? else {
         return Ok(false);
     };
@@ -668,14 +734,70 @@ async fn make_room(
 fn take_steer(ctx: &ToolCtx, messages: &mut Vec<Value>) -> anyhow::Result<()> {
     let texts: Vec<String> = std::mem::take(&mut *ctx.run.steer.lock().unwrap());
     for t in &texts {
-        ctx.core.sessions.append(&ctx.session_id, &json!({"role": "user", "content": t}))?;
-        messages.push(json!({"role": "user", "content": format!(
-            "{t}\n\n(Bunu görev sürerken yazdım; önceliklidir. Yaptığın işi buna göre değiştir, gerekirse durdur.)"
-        )}));
+        // Dosyaya işaretiyle yazılır; modele giden not (context::STEER_NOTE) sonraki turlarda da aynen eklenir.
+        let row = json!({"role": "user", "content": t, "steer": true});
+        ctx.core.sessions.append(&ctx.session_id, &row)?;
+        context::push_user(messages, context::model_message(&row));
         emit(&ctx.core, &ctx.session_id, "steer", json!({"text": t}));
     }
     if !texts.is_empty() {
         let _ = ctx.core.sessions.touch(&ctx.session_id, |m| m.message_count += texts.len());
+    }
+    Ok(())
+}
+
+/// Tek yuvalı yerel model sunucusunda sıra ve öncelik (bkz. `flights`).
+/// - Sesli tur, başka bir sohbetin modele giden süren isteği bitene kadar burada bekler. Kullanıcıya hangi sohbetin işinin
+///   beklendiği ve kalan süre `busy` durumuyla bildirilir (canlı sohbet bunu söyler; "diğer işi durdur" denebilir).
+/// - Öbür görevler, sesli sohbet sürerken (ve sesli tur bittikten sonra kısa bir süre) modele yeni istek göndermez.
+///
+/// Dönüş `Err`: görev bu sırada durduruldu.
+async fn wait_for_model(ctx: &ToolCtx, status: &(dyn Fn(String) + Sync)) -> Result<(), ()> {
+    let core = &ctx.core;
+    let sid = ctx.session_id.as_str();
+    let mut told: Option<(String, i64)> = None;
+    let mut held = false;
+    loop {
+        if ctx.cancel.is_cancelled() {
+            return Err(());
+        }
+        if ctx.run.voice {
+            let Some(f) = core.other_flight_info(sid) else { break };
+            // İlerleme %10 değiştikçe yenilenir (ekranda kalan süre güncel kalsın).
+            let key = (f.0.clone(), f.3.unwrap_or(-10) / 10);
+            if ctx.depth == 0 && told.as_ref() != Some(&key) {
+                let (session, title, prewarm, pct, eta) = f;
+                let left = match eta {
+                    Some(e) if e >= 5 => format!("~{} kaldı", crate::llm::fmt_secs(e)),
+                    _ => String::new(),
+                };
+                let ask = session == crate::flights::ASK;
+                let what = match (ask, prewarm, left.is_empty()) {
+                    (true, _, true) => "Claude Code'dan gelen bir soru yanıtlanıyor".to_string(),
+                    (true, _, false) => format!("Claude Code'dan gelen bir soru yanıtlanıyor ({left})"),
+                    (false, true, true) => format!("başka bir sohbet hazırlanıyor («{title}»)"),
+                    (false, true, false) => format!("başka bir sohbet hazırlanıyor («{title}», {left})"),
+                    (false, false, true) => format!("başka bir sohbetteki iş sürüyor («{title}»)"),
+                    (false, false, false) => format!("başka bir sohbetteki iş sürüyor («{title}», {left})"),
+                };
+                emit(core, sid, "status", json!({
+                    "text": format!("Model meşgul: {what}. O bitince yanıt verilecek."),
+                    "busy": {"session": session, "title": title, "prewarm": prewarm, "ask": ask, "pct": pct, "eta": eta},
+                }));
+                told = Some(key);
+            }
+        } else if core.voice_reserved(sid) {
+            if !held {
+                status("Sesli sohbet sürüyor; model ona ayrıldı. Sesli sohbet bitince görev kaldığı yerden devam edecek…".into());
+                held = true;
+            }
+        } else {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            _ = ctx.cancel.cancelled() => return Err(()),
+        }
     }
     Ok(())
 }
@@ -718,6 +840,11 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
         if ctx.cancel.is_cancelled() {
             return Ok("cancelled".into());
         }
+        // Tek yuvalı yerel sunucu: sesli sohbet öncelikli; sesli tur başka sohbetin süren isteğini bekliyorsa söylenir.
+        // Ek talimatlar beklemeden sonra alınır: beklerken söylenenler de bu adıma girer.
+        if ctx.llm().is_local() && !ctx.expert && wait_for_model(ctx, &status).await.is_err() {
+            return Ok("cancelled".into());
+        }
         if is_main {
             take_steer(ctx, messages)?;
         }
@@ -732,22 +859,35 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
             tools: &tool_specs,
             temperature: ctx.settings.agent.temperature,
             max_tokens: context::step_max_tokens(llm.is_local(), n_ctx, meter.tokens(messages, tools_est)),
-            thinking: ctx.settings.agent.thinking,
+            thinking: ctx.thinking,
             anti_repeat,
         };
+        // Uzman ayrı sunucuda çalışır: ana modeli meşgul göstermez (sesli soru beklemesin).
+        let flight = (llm.is_local() && !ctx.expert).then(|| core.flights.begin(sid, false, None));
         let mut on_delta = |d: Delta| {
+            if let (Delta::Progress { pct, eta, .. }, Some(f)) = (&d, &flight) {
+                f.progress(*pct, *eta);
+            }
             if !is_main {
+                // Uzman çalışırken ne yaptığı (istem işleniyor, model yükleniyor) durum satırında görünür.
+                match d {
+                    Delta::Status(s) if ctx.expert => emit(core, sid, "status", json!({"text": format!("Uzman: {s}")})),
+                    Delta::Progress { text, .. } if ctx.expert => emit(core, sid, "status", json!({"text": format!("Uzman: {text}")})),
+                    _ => {}
+                }
                 return;
             }
             match d {
                 Delta::Content(c) => emit(core, sid, "content", json!({"text": c})),
                 Delta::Reasoning(r) => emit(core, sid, "reasoning", json!({"text": r})),
                 Delta::Status(s) => emit(core, sid, "status", json!({"text": s})),
+                Delta::Progress { text, pct, eta } => emit(core, sid, "status", json!({"text": text, "pct": pct, "eta": eta})),
             }
         };
         // Önceki deneme tekrara düştüyse modele geçici bir not (oturuma yazılmaz, istekten sonra geri alınır).
         let nudge = (anti_repeat > 0).then(|| push_transient_user(messages, REPEAT_NUDGE));
         let res = llm.complete(messages, &opts, &ctx.cancel, &mut on_delta).await;
+        drop(flight);
         if let Some(old) = nudge {
             pop_transient_user(messages, old);
         }
@@ -772,7 +912,7 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, explore_only: bool
             Err(e) => {
                 // Yerel model sunucusu görev sürerken kapandıysa (çöktü ya da bir komut kapattı) görevi bitirme:
                 // sunucuyu yeniden başlat ve aynı adımı tekrarla.
-                if llm.is_local() && restarts < MAX_MODEL_RESTARTS && model_server_down(core).await {
+                if llm.is_local() && !ctx.expert && restarts < MAX_MODEL_RESTARTS && model_server_down(core, false).await {
                     restarts += 1;
                     status(format!(
                         "Model sunucusu kapandı; yeniden başlatılıyor ve kaldığı yerden devam ediliyor ({restarts}/{MAX_MODEL_RESTARTS}). \
@@ -1139,6 +1279,8 @@ pub fn run_subagent<'a>(
             n_ctx: parent.n_ctx.clone(),
             vision: parent.vision,
             run: parent.run.clone(),
+            thinking: parent.thinking,
+            expert: parent.expert,
         };
         let parent_llm = parent.llm();
         let system = prompt::build(&prompt::PromptInput {
@@ -1149,7 +1291,7 @@ pub fn run_subagent<'a>(
             model_name: &parent_llm.model,
             subagent: true,
             plan_mode: explore,
-            voice: false,
+            memory_until: None,
             origin: None,
         });
         let mut messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": task})];
@@ -1165,6 +1307,110 @@ pub fn run_subagent<'a>(
                 }
             }
             Err(e) => tools::ToolResult::err(format!("Alt ajan hatası: {e}")),
+        }
+    })
+}
+
+/// `uzmana_danis` aracı (orkestratör + uzman): görevi uzman modelde, ayrı bağlamda çalışan bir alt ajana verir. Uzman
+/// yüklenemezse orkestratöre işi kendisinin yapmasını söyler.
+pub fn run_expert<'a>(
+    parent: &'a ToolCtx,
+    task: &'a str,
+    area: &'a str,
+    level: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = tools::ToolResult> + Send + 'a>> {
+    Box::pin(async move {
+        if parent.depth >= 1 {
+            return tools::ToolResult::err("Uzmana yalnızca ana ajan (orkestratör) danışabilir.");
+        }
+        if task.trim().is_empty() {
+            return tools::ToolResult::err("gorev boş");
+        }
+        let core = &parent.core;
+        let sid = parent.session_id.clone();
+        let status = |s: String| emit(core, &sid, "status", json!({"text": s}));
+        let thinking = thinking::for_expert(&parent.settings, crate::config::ThinkingLevel::parse(level));
+        let got = tokio::select! {
+            r = core.expert_llm(&status) => r,
+            _ = parent.cancel.cancelled() => return tools::ToolResult::err("İptal edildi."),
+        };
+        let (llm, n_ctx, vision, lease) = match got {
+            Ok(x) => x,
+            Err(e) => {
+                return tools::ToolResult::err(format!(
+                    "Uzman model kullanılamadı: {e}\nGörevi kendin yap; gerekiyorsa adım adım ve dikkatle düşün."
+                ))
+            }
+        };
+        let model = llm.model.clone();
+        let area_label = match area {
+            "kod" => "derin kod mühendisliği",
+            "matematik" => "matematik",
+            "bilim" => "bilim",
+            "guvenlik" => "siber güvenlik",
+            _ => "genel",
+        };
+        note(parent, format!("Uzman model çalışıyor: {model} (alan: {area_label}, düşünce: {}).", thinking.level.label()));
+        status(format!("Uzman model ({model}) görev üzerinde çalışıyor…"));
+        let ctx = ToolCtx {
+            core: Arc::clone(core),
+            session_id: parent.session_id.clone(),
+            turn: parent.turn,
+            workspace: parent.workspace.clone(),
+            cancel: parent.cancel.child_token(),
+            depth: parent.depth + 1,
+            shell: parent.shell.clone(),
+            settings: parent.settings.clone(),
+            llm: Arc::new(std::sync::RwLock::new(llm)),
+            n_ctx: Arc::new(std::sync::atomic::AtomicI64::new(n_ctx)),
+            vision,
+            run: parent.run.clone(),
+            thinking,
+            expert: true,
+        };
+        let explore = parent.settings.agent.permission_mode == PermissionMode::Plan;
+        let system = prompt::build(&prompt::PromptInput {
+            core,
+            workspace: &parent.workspace,
+            shell: &parent.shell,
+            user_text: task,
+            model_name: &model,
+            subagent: true,
+            plan_mode: explore,
+            memory_until: None,
+            origin: None,
+        });
+        let user = format!(
+            "Sen orkestratörün iş verdiği uzman modelsin (alan: {area_label}). Görevi eksiksiz ve doğru yap: gerekirse \
+             dosyaları oku, düzenle, komut çalıştır ve sonucu doğrula. Sonunda ne yaptığını ve ne bulduğunu kısa, net bir \
+             rapor olarak yaz.\n\nGörev:\n{task}"
+        );
+        let mut messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": user})];
+        let started = Instant::now();
+        let res = agent_loop(&ctx, &mut messages, explore).await;
+        if lease.release().await {
+            // Ana model uzman için kapatılmıştı: yeniden yükle, orkestratör kaldığı yerden sürsün.
+            status("Uzman işini bitirdi; ana model yeniden yükleniyor…".into());
+            match core.llm(&status).await {
+                Ok((l, c, _)) => {
+                    *parent.llm.write().unwrap() = l;
+                    parent.n_ctx.store(c, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(e) => tracing::warn!("uzmandan sonra ana model yüklenemedi: {e}"),
+            }
+        }
+        tracing::info!("uzman işi bitti: {model}, {:.0} sn", started.elapsed().as_secs_f64());
+        match res {
+            Ok(reason) => {
+                let last = messages.iter().rev().find(|m| m["role"] == "assistant" && m.get("tool_calls").is_none());
+                let text = last.map(|m| crate::sessions::content_text(&m["content"])).unwrap_or_default();
+                if text.trim().is_empty() {
+                    tools::ToolResult::err(format!("Uzman sonuç üretmeden bitti ({reason})."))
+                } else {
+                    tools::ToolResult::ok(format!("[Uzman raporu — {model}]\n{text}"))
+                }
+            }
+            Err(e) => tools::ToolResult::err(format!("Uzman hatası: {e}")),
         }
     })
 }
@@ -1252,7 +1498,143 @@ mod loop_tests {
                 reported: Mutex::new(HashSet::new()),
                 steer: Mutex::new(vec![]),
             }),
+            thinking: crate::llm::Thinking::none(),
+            expert: false,
         }
+    }
+
+    fn voice_run(session: &str) -> Arc<Run> {
+        Arc::new(Run {
+            session_id: session.into(),
+            cancel: CancellationToken::new(),
+            approvals: Mutex::new(HashMap::new()),
+            started: Instant::now(),
+            voice: true,
+            usage: Mutex::new(UsageTotals::default()),
+            pending: Mutex::new(vec![]),
+            reported: Mutex::new(HashSet::new()),
+            steer: Mutex::new(vec![]),
+        })
+    }
+
+    #[tokio::test]
+    async fn tasks_wait_while_voice_chat_runs() {
+        // Sesli sohbet sürerken başka sohbetin görevi modele yeni istek göndermez (sesli yanıt onun arkasında kalmaz).
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let core = Arc::clone(&ctx.core);
+        let quiet = |_: String| {};
+        core.runs.lock().unwrap().insert("ses".into(), voice_run("ses"));
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(700), wait_for_model(&ctx, &quiet)).await;
+        assert!(waited.is_err(), "sesli tur sürerken beklemeli");
+        // Sesli tur bitti: model kısa bir süre daha sesli sohbete ayrılır.
+        core.runs.lock().unwrap().remove("ses");
+        core.flights.mark_voice("ses");
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(700), wait_for_model(&ctx, &quiet)).await;
+        assert!(waited.is_err(), "sesli tur az önce bittiyse de beklemeli");
+        // Kendi oturumundaki sesli etkinlik onu bekletmez.
+        core.flights.mark_voice("deneme");
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(700), wait_for_model(&ctx, &quiet)).await;
+        assert_eq!(waited, Ok(Ok(())));
+        // Durdurulan görev beklemeyi bırakır.
+        core.flights.mark_voice("ses");
+        let c = ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            c.cancel();
+        });
+        assert_eq!(wait_for_model(&ctx, &quiet).await, Err(()));
+    }
+
+    #[tokio::test]
+    async fn voice_turn_says_which_chat_holds_the_model() {
+        // Sesli soru başka sohbetin süren isteğini bekliyorsa bu, hangi sohbet olduğu ve kalan süreyle bildirilir.
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(dir.path());
+        ctx.run = voice_run("deneme");
+        let core = Arc::clone(&ctx.core);
+        let other = core.sessions.create(None, None).unwrap();
+        core.sessions.touch(&other.id, |m| m.title = "Qwen 4'ü indir".into()).unwrap();
+        let mut rx = core.events.subscribe();
+        let flight = core.flights.begin(&other.id, false, None);
+        flight.progress(40, 130);
+        let quiet = |_: String| {};
+        let waiting = tokio::spawn({
+            let ctx = ctx_clone(&ctx);
+            async move { wait_for_model(&ctx, &quiet).await }
+        });
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        let busy = &ev.data["busy"];
+        assert_eq!(busy["title"], "Qwen 4'ü indir");
+        assert_eq!((busy["pct"].as_i64(), busy["eta"].as_u64()), (Some(40), Some(130)));
+        assert!(ev.data["text"].as_str().unwrap().contains("2 dk 10 sn kaldı"), "{}", ev.data["text"]);
+        assert!(!waiting.is_finished());
+        drop(flight);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(3), waiting).await.unwrap().unwrap();
+        assert_eq!(r, Ok(()));
+
+        // Claude Code'dan gelen soru (feride_sor) da bildirilir; "diğer işi durdur" onu keser.
+        let asked = tokio_util::sync::CancellationToken::new();
+        let flight = core.flights.begin(crate::flights::ASK, false, Some(asked.clone()));
+        let waiting = tokio::spawn({
+            let ctx = ctx_clone(&ctx);
+            async move { wait_for_model(&ctx, &quiet).await }
+        });
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(ev.data["busy"]["ask"], true);
+        assert!(ev.data["text"].as_str().unwrap().contains("Claude Code'dan gelen bir soru"), "{}", ev.data["text"]);
+        assert_eq!(stop_others(&core, "deneme"), vec!["Claude Code'dan gelen soru".to_string()]);
+        assert!(asked.is_cancelled());
+        drop(flight);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(3), waiting).await.unwrap().unwrap();
+        assert_eq!(r, Ok(()));
+    }
+
+    fn ctx_clone(c: &ToolCtx) -> ToolCtx {
+        ToolCtx {
+            core: Arc::clone(&c.core),
+            session_id: c.session_id.clone(),
+            turn: c.turn,
+            workspace: c.workspace.clone(),
+            cancel: c.cancel.clone(),
+            depth: c.depth,
+            shell: c.shell.clone(),
+            settings: c.settings.clone(),
+            llm: Arc::clone(&c.llm),
+            n_ctx: Arc::clone(&c.n_ctx),
+            vision: c.vision,
+            run: Arc::clone(&c.run),
+            thinking: c.thinking,
+            expert: c.expert,
+        }
+    }
+
+    #[test]
+    fn system_prompt_stays_the_same_across_voice_and_typed_turns() {
+        // Sesli ve yazılı turlar arasında geçince ya da sohbet sürerken hafızaya bir şey kaydedilince sistem istemi
+        // değişmemeli: değişirse yerel model tüm sohbeti baştan işler (büyük modelde her turda dakikalar).
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let core = &ctx.core;
+        let settings = core.settings();
+        let started = "2000-01-01T00:00:00+03:00"; // oturumun başlangıcı: aşağıda kaydedilen tercih ondan sonra
+        let history = vec![
+            json!({"role": "user", "content": "Fenerbahçe maçı ne zaman?", "voice": true}),
+            json!({"role": "assistant", "content": "Salı akşamı."}),
+        ];
+        let build = |text: &str, voice: bool, until: Option<&str>| {
+            base_messages(core, &settings, &ctx.workspace, &ctx.shell, "m", history.clone(), text, voice, None, until)
+        };
+        let spoken = build("", true, Some(started)); // ön ısıtma / sesli tur
+        core.memory.as_ref().expect("hafıza").add("preference", "Kullanıcıya Aytuğ Bey diye hitap et", "").unwrap();
+        let typed = build("yazılı soru", false, Some(started));
+        assert_eq!(spoken, typed, "sesli ve yazılı turda istem aynı olmalı");
+        let system = spoken[0]["content"].as_str().unwrap();
+        assert!(system.contains("# SESLİ SOHBET") && system.contains("\"[sesli]\""), "{system}");
+        assert!(!system.contains("Aytuğ Bey"), "oturum sürerken kaydedilen tercih bu oturumun istemine girmez");
+        assert_eq!(spoken[1]["content"], "[sesli] Fenerbahçe maçı ne zaman?");
+        let fresh = build("", true, None)[0]["content"].as_str().unwrap().to_string();
+        assert!(fresh.contains("Aytuğ Bey"), "yeni oturumda görünür");
     }
 
     #[tokio::test]

@@ -38,6 +38,11 @@ pub struct GgufInfo {
     pub parts: Vec<PathBuf>,
     pub has_chat_template: bool,
     pub nextn_layers: u64,
+    /// Sohbet şablonunun kabul ettiği `reasoning_effort` değerleri (ör. Qwen 3.8: low, medium, xhigh). Boşsa şablon
+    /// seviye almaz; düşünme yalnızca bütçeyle ayarlanır.
+    pub reasoning_efforts: Vec<String>,
+    /// Şablon llama.cpp'nin düşünme bütçesini uygulayabildiği düşünme etiketlerini kullanıyor (bkz. `llm::ThinkingCaps`).
+    pub thinking_tags: bool,
     /// Kelime dağarcığı (çıktı katmanının genişliği); bilinmiyorsa 0.
     pub vocab_size: u64,
     /// Bir katmandaki FFN ara genişliği (MoE'de etkin uzmanlar + paylaşılan uzman); bilinmiyorsa 0.
@@ -278,9 +283,18 @@ fn parse_file(path: &Path, want_meta: bool) -> std::io::Result<Parsed> {
         let interesting = key == "general.alignment"
             || key == "tokenizer.chat_template"
             || (want_meta && (key == "general.architecture" || !key.starts_with("tokenizer.")));
-        // Sohbet şablonu çok uzun olabilir; yalnızca varlığını kaydet.
+        // Sohbet şablonu çok uzun olabilir: yalnızca varlığı ve desteklediği düşünce seviyeleri (`reasoning_effort`)
+        // saklanır.
         if key == "tokenizer.chat_template" {
-            r.value(t, false)?;
+            if let Some(Val::S(tpl)) = r.value(t, want_meta)? {
+                let efforts = template_efforts(&tpl);
+                if !efforts.is_empty() {
+                    meta.insert("feride.reasoning_efforts".into(), Val::S(efforts.join(",")));
+                }
+                if template_thinking_tags(&tpl) {
+                    meta.insert("feride.thinking_tags".into(), Val::B(true));
+                }
+            }
             meta.insert(key, Val::B(true));
             continue;
         }
@@ -329,6 +343,33 @@ fn parse_file(path: &Path, want_meta: bool) -> std::io::Result<Parsed> {
         }
     }
     Ok(Parsed { meta, data_bytes, expert_bytes: expert, vocab })
+}
+
+/// Şablonun `reasoning_effort` için tanıdığı değerler (tırnak içinde geçenler). Şablon değişkeni hiç kullanmıyorsa ya
+/// da tek bir değer görünüyorsa (seçenek yok, ör. yalnızca varsayılan) boş döner: bilinmeyen değer gönderilirse bazı
+/// şablonlar hata verir (Qwen 3.8: "Unexpected reasoning effort").
+pub fn template_efforts(tpl: &str) -> Vec<String> {
+    if !tpl.contains("reasoning_effort") {
+        return vec![];
+    }
+    let found: Vec<String> = crate::config::ThinkingLevel::ALL
+        .iter()
+        .map(|l| l.as_str())
+        .filter(|name| tpl.contains(&format!("'{name}'")) || tpl.contains(&format!("\"{name}\"")))
+        .map(str::to_string)
+        .collect();
+    if found.len() >= 2 {
+        found
+    } else {
+        vec![]
+    }
+}
+
+/// Şablon llama.cpp'nin düşünce başı/sonu olarak tanıdığı etiketlerden birini kullanıyor mu (Qwen/DeepSeek `<think>`,
+/// Gemma 4 `<|channel>`/`<|think|>`, Mistral `[THINK]`, Seed `<seed:think>`). Ölçülen: Qwen 3.8 ve Gemma 4'te istek
+/// başına bütçe (0 dahil) uygulanıyor.
+pub fn template_thinking_tags(tpl: &str) -> bool {
+    ["<think>", "<|think|>", "<|channel>", "[THINK]", "<seed:think>"].iter().any(|t| tpl.contains(t))
 }
 
 pub fn read(path: &Path) -> Option<GgufInfo> {
@@ -454,6 +495,11 @@ fn read_inner(path: &Path) -> std::io::Result<GgufInfo> {
         parts,
         has_chat_template: meta.contains_key("tokenizer.chat_template"),
         nextn_layers: nextn,
+        reasoning_efforts: match meta.get("feride.reasoning_efforts") {
+            Some(Val::S(v)) => v.split(',').map(str::to_string).collect(),
+            _ => vec![],
+        },
+        thinking_tags: matches!(meta.get("feride.thinking_tags"), Some(Val::B(true))),
         vocab_size: vocab,
         ffn_width,
         recurrent_state_bytes: n_recurrent * per_recurrent,
@@ -464,6 +510,20 @@ fn read_inner(path: &Path) -> std::io::Result<GgufInfo> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn finds_the_effort_levels_a_template_accepts() {
+        let qwen = "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}\n\
+                    {%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}{{ raise_exception('x') }}";
+        assert_eq!(template_efforts(qwen), vec!["low", "medium", "xhigh"]);
+        // Gemma 4: yalnızca enable_thinking; seviye yok.
+        assert!(template_efforts("{%- if enable_thinking %}<|think|>{%- endif %}").is_empty());
+        // Seviye değişkeni var ama tek değer görünüyor (seçenekler bilinmiyor): gönderilmez.
+        assert!(template_efforts("Reasoning: {{ reasoning_effort | default('medium') }}").is_empty());
+        assert!(template_thinking_tags("{{- '<think>\\n' }}"));
+        assert!(template_thinking_tags("{%- if enable_thinking %}<|think|>{%- endif %}"));
+        assert!(!template_thinking_tags("{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}"));
+    }
 
     /// Elle: `FERIDE_TEST_GGUF=<model.gguf> cargo test -p feride-core -- --ignored --nocapture print_real_gguf`
     #[test]

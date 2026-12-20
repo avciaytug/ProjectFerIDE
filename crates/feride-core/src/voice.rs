@@ -4,7 +4,9 @@
 //!
 //! Konuşma tanıma iki motorla yapılır:
 //! - GPU: whisper.cpp sunucusu (Vulkan/Metal) + Whisper large-v3-turbo — doğru ve hızlı (~0,5 sn).
-//! - CPU: Python faster-whisper (small / large-v3-turbo) — GPU yoksa ya da GPU motoru hata verirse.
+//! - CPU: Python faster-whisper (small / large-v3-turbo) — GPU yoksa, GPU motoru hata verirse ya da ekran kartı
+//!   meşgul olduğu için gecikirse (model sunucusu uzun bir istemi işlerken whisper.cpp saniyelerce bekler). Gecikmede
+//!   işlemci motoru hemen hazırlanır, iki motordan önce biten kullanılır ve sonraki konuşmalar bir süre işlemcide çevrilir.
 
 use base64::Engine;
 use serde::Serialize;
@@ -58,6 +60,33 @@ pub struct Voice {
     gpu_off: AtomicBool,
     voices: Mutex<Option<serde_json::Value>>,
     start_lock: tokio::sync::Mutex<()>,
+    /// GPU konuşma tanıma bu ana kadar yavaş sayılır: o sürede işlemcideki motor (hazırsa) kullanılır.
+    gpu_slow_until: Mutex<Option<std::time::Instant>>,
+    /// İşlemci motoru arka planda başlatılıyor.
+    cpu_starting: AtomicBool,
+}
+
+/// GPU yavaş görülünce işlemci motoru bu süre kullanılır; sonra GPU yeniden denenir.
+const GPU_SLOW_HOLD: Duration = Duration::from_secs(60);
+
+/// GPU çevirisi bu süreyi aşarsa ekran kartı meşgul sayılır. Boşta ~0,5 sn sürer (20 sn'lik kayıt ~1,5 sn);
+/// işlemci motoru kısa bir kaydı ~3-4 sn'de çevirir.
+fn gpu_limit(audio_secs: f64) -> Duration {
+    Duration::from_secs_f64((audio_secs * 0.6).max(2.5))
+}
+
+/// WAV kaydının süresi (saniye; başlık okunamazsa 0).
+fn wav_seconds(wav: &[u8]) -> f64 {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" {
+        return 0.0;
+    }
+    let ch = u16::from_le_bytes([wav[22], wav[23]]).max(1) as f64;
+    let rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]) as f64;
+    let bits = u16::from_le_bytes([wav[34], wav[35]]).max(8) as f64;
+    if rate <= 0.0 {
+        return 0.0;
+    }
+    (wav.len() - 44) as f64 / (rate * ch * bits / 8.0)
 }
 
 impl Voice {
@@ -71,6 +100,8 @@ impl Voice {
             gpu_off: AtomicBool::new(false),
             voices: Mutex::new(None),
             start_lock: tokio::sync::Mutex::new(()),
+            gpu_slow_until: Mutex::new(None),
+            cpu_starting: AtomicBool::new(false),
         }
     }
 
@@ -276,6 +307,22 @@ impl Voice {
         Ok(text)
     }
 
+    fn gpu_slow(&self) -> bool {
+        self.gpu_slow_until.lock().unwrap().is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    /// İşlemci motorunu başlatır (GPU gecikirken kullanılmak üzere). Yarıda kesilmemesi için ayrı görevde
+    /// çağrılmalıdır (`transcribe_with`'e verilen `start_cpu`).
+    pub async fn start_cpu(&self) {
+        if self.cpu_starting.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Err(e) = self.ensure("stt").await {
+            tracing::warn!("işlemci konuşma tanıma motoru başlatılamadı: {e}");
+        }
+        self.cpu_starting.store(false, Ordering::Relaxed);
+    }
+
     /// Canlı sohbet öncesi konuşma tanıma ve ses sunucularını başlatır (ilk yanıt beklemesin).
     pub async fn warmup(&self) -> anyhow::Result<()> {
         if self.ensure_gpu().await.is_none() {
@@ -289,20 +336,84 @@ impl Voice {
     /// `vad`: false ise sunucudaki Silero VAD atlanır (kayıt arayüzde zaten konuşma olarak ayrıldıysa).
     /// `quality`: auto | fast | accurate (bkz. `VoiceSettings::stt_quality`).
     pub async fn transcribe(&self, audio_b64: &str, mime: &str, vad: bool, quality: &str) -> anyhow::Result<String> {
+        self.transcribe_with(audio_b64, mime, vad, quality, &|| {}).await
+    }
+
+    /// `start_cpu`: GPU gecikirse işlemci motorunu ayrı bir görevde başlatır (`Voice::start_cpu`).
+    pub async fn transcribe_with(
+        &self,
+        audio_b64: &str,
+        mime: &str,
+        vad: bool,
+        quality: &str,
+        start_cpu: &(dyn Fn() + Sync),
+    ) -> anyhow::Result<String> {
         let bytes = base64::engine::general_purpose::STANDARD.decode(audio_b64)?;
         if bytes.len() > 50 << 20 {
             anyhow::bail!("ses kaydı çok büyük");
         }
-        // GPU motoru: en doğru model, hızlı. "fast" kipinde ve WAV dışı kayıtlarda Python motoru kullanılır.
-        if quality != "fast" && mime.contains("wav") {
+        // GPU motoru: en doğru model, hızlı. "fast" kipinde ve WAV dışı kayıtlarda Python motoru kullanılır. GPU az önce
+        // gecikti (ekran kartı model sunucusuyla meşgul) ve işlemci motoru hazırsa o kullanılır.
+        let cpu_ready = self.stt.lock().unwrap().is_some();
+        if quality != "fast" && mime.contains("wav") && !(self.gpu_slow() && cpu_ready) {
             if let Some(port) = self.ensure_gpu().await {
-                match self.transcribe_gpu(port, &bytes).await {
-                    Ok(t) => return Ok(t),
-                    Err(e) => tracing::warn!("GPU konuşma tanıma hatası, işlemciye geçiliyor: {e}"),
+                let gpu = self.transcribe_gpu(port, &bytes);
+                tokio::pin!(gpu);
+                match tokio::time::timeout(gpu_limit(wav_seconds(&bytes)), &mut gpu).await {
+                    Ok(Ok(t)) => return Ok(t),
+                    Ok(Err(e)) => tracing::warn!("GPU konuşma tanıma hatası, işlemciye geçiliyor: {e}"),
+                    Err(_) if !self.installed() => return gpu.await,
+                    Err(_) => {
+                        // GPU kuyrukta bekliyor: işlemci motoru hazırlanır, önce biten kullanılır.
+                        *self.gpu_slow_until.lock().unwrap() = Some(std::time::Instant::now() + GPU_SLOW_HOLD);
+                        tracing::info!("GPU konuşma tanıma gecikti (ekran kartı meşgul); işlemci motoru devreye giriyor");
+                        start_cpu();
+                        let cpu = self.transcribe_cpu_when_ready(&bytes, mime, vad, quality);
+                        tokio::pin!(cpu);
+                        return tokio::select! {
+                            r = &mut gpu => match r {
+                                Ok(t) => Ok(t),
+                                Err(e) => {
+                                    tracing::warn!("GPU konuşma tanıma hatası: {e}");
+                                    cpu.await
+                                }
+                            },
+                            r = &mut cpu => match r {
+                                Ok(t) => {
+                                    tracing::info!("konuşma işlemci motorunda çevrildi (GPU beklenmedi)");
+                                    Ok(t)
+                                }
+                                Err(e) => {
+                                    tracing::warn!("işlemci konuşma tanıma kullanılamadı: {e}");
+                                    gpu.await
+                                }
+                            },
+                        };
+                    }
                 }
             }
         }
         let port = self.ensure("stt").await?;
+        self.transcribe_cpu(port, &bytes, mime, vad, quality).await
+    }
+
+    /// İşlemci motoru hazır olunca (başka bir görev başlatıyor) çevirir; başlamazsa hata döner.
+    async fn transcribe_cpu_when_ready(&self, bytes: &[u8], mime: &str, vad: bool, quality: &str) -> anyhow::Result<String> {
+        let asked = std::time::Instant::now();
+        let port = loop {
+            let ready = self.stt.lock().unwrap().as_ref().map(|s| s.port);
+            if let Some(p) = ready {
+                break p;
+            }
+            if !self.cpu_starting.load(Ordering::Relaxed) && asked.elapsed() > Duration::from_secs(2) {
+                anyhow::bail!("işlemci motoru başlamadı");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        self.transcribe_cpu(port, bytes, mime, vad, quality).await
+    }
+
+    async fn transcribe_cpu(&self, port: u16, bytes: &[u8], mime: &str, vad: bool, quality: &str) -> anyhow::Result<String> {
         let r = self
             .http
             .post(format!("http://127.0.0.1:{port}/transcribe"))
@@ -310,14 +421,14 @@ impl Voice {
             .header("X-Language", "tr")
             .header("X-Vad", if vad { "on" } else { "off" })
             .header("X-Quality", quality)
-            .body(bytes)
+            .body(bytes.to_vec())
             .send()
             .await?;
         let j: serde_json::Value = r.json().await?;
         if let Some(e) = j["error"].as_str() {
             anyhow::bail!("{e}");
         }
-        Ok(j["text"].as_str().unwrap_or_default().trim().to_string())
+        Ok(clean_transcript(j["text"].as_str().unwrap_or_default().trim()))
     }
 
     /// Metni sese çevirir; WAV baytlarını base64 döndürür.
@@ -372,7 +483,20 @@ pub fn clean_transcript(t: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_transcript;
+    use super::{clean_transcript, gpu_limit, silent_wav, wav_seconds};
+    use std::time::Duration;
+
+    #[test]
+    fn busy_gpu_is_noticed() {
+        assert!((wav_seconds(&silent_wav(1500)) - 1.5).abs() < 0.01);
+        assert_eq!(wav_seconds(b"kisa"), 0.0);
+        // Boşta: kısa kayıt ~0,5 sn, 20 sn'lik kayıt ~1,5 sn; sınırı aşmaz.
+        assert!(gpu_limit(3.0) > Duration::from_secs_f64(0.6));
+        assert!(gpu_limit(20.0) > Duration::from_secs_f64(1.5));
+        // Ekran kartı model sunucusuyla meşgulken: 3 sn'lik kayıt 15 sn, 20 sn'lik kayıt 14 sn; sınırı aşar.
+        assert!(gpu_limit(3.0) < Duration::from_secs(15));
+        assert!(gpu_limit(20.0) < Duration::from_secs(14));
+    }
 
     #[test]
     fn transcript_cleanup() {

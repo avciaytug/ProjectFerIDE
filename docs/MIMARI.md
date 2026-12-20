@@ -53,11 +53,11 @@ Amaç: her işletim sisteminde aynı davranan, kurulumu kendi yapan, çökmeye d
 | `hardware` | RAM, çekirdek, GPU belleği (`llama-server --list-devices`), paylaşımlı bellek tespiti. |
 | `gguf` | GGUF başlık okuyucu: mimari, katman, KV ihtiyacı, MoE uzman boyutu. |
 | `planner` | Bellek-farkında başlatma planı (v5.3.8'den birebir taşındı, testleriyle). |
-| `llama` | llama-server yaşam döngüsü: tek model, sağlık denetimi, günlük, çökme nedeni. |
+| `llama` | llama-server yaşam döngüsü: sağlık denetimi, günlük, çökme nedeni; MTP (`--spec-type draft-mtp`) destekleniyorsa açılır, açılamazsa MTP'siz yeniden denenir. `Core` iki yönetici tutar: ana model (`llama`, olaylar `model.*`) ve uzman model (`expert`, olaylar `expert.*`; `Core::expert_llm`, `pick_expert`, `suggest_orchestrator`). |
 | `hub` | Hugging Face arama, devam ettirilebilir indirme, SHA-256 doğrulama. |
 | `deps` | Bağımlılık tespiti ve kurulumu; yönetici isteyen işler **tek seferde** toplanır. |
 | `llm` | OpenAI uyumlu akışlı istemci; yerel araç çağrısı ayrıştırma (`<tool_call>`). |
-| `agent` | Ajan döngüsü, araçlar, izin katmanı, bağlam yönetimi (`context.rs`: sunucunun gerçek token sayısıyla ölçüm, görev içinde kısaltma/özet, geçmişi silmeyen `compaction` kaydı; Otomatik bağlamı büyütme/küçültme `Core::grow_context` / `shrink_context`), alt ajan, kontrol noktaları; `report.rs`: dışarıdan verilen görevlerin kısa raporu ve bekleme (`feride mcp`). |
+| `agent` | Ajan döngüsü, araçlar, izin katmanı, düşünce seviyesi (`thinking.rs`: ayardaki seviye/bütçe + mesajdaki "hızlı cevap ver / derin düşün / maksimum doğruluk" + sesli tur sınırı), orkestratör + uzman (`run_expert`, `uzmana_danis` aracı), bağlam yönetimi (`context.rs`: sunucunun gerçek token sayısıyla ölçüm, görev içinde kısaltma/özet, geçmişi silmeyen `compaction` kaydı; Otomatik bağlamı büyütme/küçültme `Core::grow_context` / `shrink_context`), alt ajan, kontrol noktaları; `report.rs`: dışarıdan verilen görevlerin kısa raporu ve bekleme (`feride mcp`). |
 | `sessions` | JSONL oturum günlüğü, başlık, yapılacaklar, geri alma noktaları. |
 | `skills` | `SKILL.md` dosyaları tek doğru kaynak; veritabanı kopyası yok. |
 | `memory` | Aegis hafıza: SQLite + FTS5 (v5.3.8 deneyimleri taşınır). |

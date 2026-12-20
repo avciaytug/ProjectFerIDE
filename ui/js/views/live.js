@@ -8,8 +8,9 @@
 import { S, renderStatusbar, saveSettings } from '../app.js';
 import { h, icon, toast, confirmBox, basename, store } from '../util.js';
 import { Mic, Player, encodeWav, levelDb, voicing, bytesToB64 } from '../audio.js';
-import { matchWake, findWake, voiceCommand, pickModel, norm } from '../voicecmd.js';
+import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration } from '../voicecmd.js';
 import * as Chat from './chat.js';
+import * as Think from '../thinking.js';
 
 let L = null;
 let wakeError = '';
@@ -44,11 +45,19 @@ const WAKE_MAX_MS = 12000;
 const HIST_FRAMES = 240;
 // Uyandırmayla ya da kısayolla açılan sohbet bu kadar sessizlikten sonra beklemeye döner.
 const IDLE_MS = 20000;
+// Yanıt bu kadar gecikirse (model yükleniyor, uzun sohbet geçmişi işleniyor, yavaş model) Feride bir kez sesli bilgi
+// verir: kullanıcı duyulmadığını sanmasın.
+const WAIT_NOTICE_MS = 5000;
+// Sesli soru başka bir sohbetin süren işini bekliyorsa (yerel model aynı anda tek iş yapar) bu kadar sonra söylenir.
+const BUSY_NOTICE_MS = 2500;
+// Model yeniden yüklenince sohbet, canlı sohbet bu süre içinde kullanıldıysa önceden işlenir (ilk yanıt beklemesin).
+const RECENT_VOICE_MS = 15 * 60 * 1000;
 
 // Uyandırılınca ve ek talimat alınınca hemen çalınan kısa yanıtlar (önceden seslendirilip saklanır).
 const ACK_TEXTS = ['Evet, dinliyorum.', 'Efendim?', 'Buyur, seni dinliyorum.', 'Hıhı, dinliyorum.', 'Evet?'];
 const OK_TEXTS = ['Tamam.', 'Anladım.'];
-let clips = { key: '', ack: [], ok: [] };
+const WAIT_TEXTS = ['Bir saniye, düşünüyorum.', 'Hmm, bir saniye.'];
+let clips = { key: '', ack: [], ok: [], wait: [] };
 let clipsBusy = null;
 
 /** Canlı sohbet ekranı açık mı (bekleme kipi sayılmaz). */
@@ -160,7 +169,7 @@ function newState(mode, via) {
     lastActivity: performance.now(), quietUntil: 0, greetUntil: 0, checking: false, queued: null, seg: null,
     spec: null, hush: false, warm: false, closeAfterSpeech: false, ignoreRun: false, waitingSend: false, holdMs: 0, workSub: '',
     hist: new Float32Array(HIST_FRAMES), histN: 0, wakeInside: false, uttId: 0, stab: false, stabAt: 0, stabKey: null,
-    vst: null, voiced: false, voicedMs: 0, lastVoicedMs: 0, preV: [],
+    vst: null, voiced: false, voicedMs: 0, lastVoicedMs: 0, preV: [], waitAt: 0, waitSaid: false, prog: null, lastActiveAt: 0,
   };
 }
 
@@ -248,8 +257,9 @@ function activate({ via = 'wake', command = '' } = {}) {
 function enterActive() {
   L.agentDone = !Chat.isRunning();
   L.lastActivity = performance.now();
+  L.lastActiveAt = L.lastActivity;
   // Sistem istemini ve geçmişi modele şimdiden işlet: ilk cümleye yanıt beklemeden gelsin.
-  if (L.agentDone && modelChosen()) S.rpc.call('chat.prewarm', { session: Chat.currentId(), voice: true }).catch(() => {});
+  if (L.agentDone && modelChosen()) S.rpc.call('chat.prewarm', { session: Chat.currentId(), voice: true, live: true }).catch(() => {});
   setState(L.agentDone ? 'listening' : 'thinking');
   tick();
 }
@@ -274,6 +284,7 @@ function toStandby(bye) {
   Object.assign(L, {
     el: null, onKey: null, mode: 'standby', via: 'wake', approval: null, hush: false, spec: null, seg: null,
     closeAfterSpeech: false, inSpeech: false, utt: [], uttMs: 0, silenceMs: 0, loudMs: 0, wakeInside: false,
+    waitAt: 0, prog: null, lastActiveAt: performance.now(),
   });
   if (L.muted) { L.muted = false; L.mic.setMuted(false); }
   setState('standby');
@@ -304,7 +315,7 @@ function buildUi() {
     approvalBox,
     h('div', { class: 'live-controls' }, muteBtn, stopBtn, endBtn),
     h('div', { class: 'live-hint tiny muted' }, 'Görev sürerken konuşursan söylediğin ajana ek talimat olarak gider; "dur" dersen durur. '
-      + 'Sesli komutlar: "sus", "yeni sohbet", "modeller neler", "… modeline geç", "düşünmeyi aç/kapat", "görüşürüz".'),
+      + 'Sesli komutlar: "sus", "kapat" ya da "görüşürüz", "yeni sohbet", "modeller neler", "… modeline geç", "düşünmeyi aç/kapat", "diğer işi durdur".'),
     h('label', { class: 'check tiny muted live-opt', title: 'Açıkken Feride konuşurken konuşmaya başlarsan susar. Hoparlör sesi mikrofona kaçıp kendi sözünü kesiyorsa kapat ya da kulaklık kullan.' },
       barge, 'Konuşurken sözünü kesebileyim'));
   Object.assign(L, { el, orb, label, sub, you, her, approvalBox, muteBtn });
@@ -387,7 +398,10 @@ function onFrame(f) {
     while (L.preMs > 450 && L.pre.length > 1) { L.pre.shift(); L.preV.shift(); L.preMs -= ms; }
   }
   if (L.mode === 'standby') standbyFrame(f, db, ms);
-  else activeFrame(f, db, ms);
+  else {
+    if (L.waitAt) waitNotice();
+    activeFrame(f, db, ms);
+  }
 }
 
 function trackSpeech(f, db, ms) {
@@ -430,8 +444,15 @@ function endSpeech() {
 
 async function transcribe(frames) {
   const wav = encodeWav(frames, L.mic.rate);
-  // Konuşma tarayıcıda zaten ayrıldı: sunucudaki ikinci VAD kapalı (kaydı bütünüyle atabiliyordu).
-  return S.rpc.call('voice.transcribe', { audio: bytesToB64(wav), mime: 'audio/wav', vad: false });
+  const me = L;
+  const t0 = performance.now();
+  try {
+    // Konuşma tarayıcıda zaten ayrıldı: sunucudaki ikinci VAD kapalı (kaydı bütünüyle atabiliyordu).
+    return await S.rpc.call('voice.transcribe', { audio: bytesToB64(wav), mime: 'audio/wav', vad: false });
+  } finally {
+    // Son çevirinin süresi: ekran kartı model sunucusuyla meşgulken uzar; uzun konuşmadaki ara denetimler seyrekleşir.
+    me.sttMs = performance.now() - t0;
+  }
 }
 
 // ------------------------------------------------ bekleme kipi ("Hey Feride")
@@ -581,7 +602,9 @@ function activeFrame(f, db, ms) {
   if (L.voicedMs >= 100 && L.uttMs - L.lastVoicedMs >= 900) { endUtterance(); return; }
   // Arkada müzik varken insan sesi de kesilmeyebilir: uzun konuşmada metin ara ara çıkarılır; iki denetimde aynıysa
   // konuşma bitmiş sayılır, ikisinde de anlamlı söz yoksa ses atılır.
-  if (!L.stab && L.uttMs >= (L.wakeInside ? 2000 : 4000) && now - L.stabAt >= 1500) stabilityCheck();
+  // Her denetim konuşmanın tamamını yeniden çevirir: çeviri yavaşken (ekran kartı meşgul) sıklığı azalır, yoksa
+  // istekler konuşma tanımada birikir ve söylenenler dakikalarca geç yazıya döker.
+  if (!L.stab && L.uttMs >= (L.wakeInside ? 2000 : 4000) && now - L.stabAt >= Math.max(1500, 2 * (L.sttMs || 0))) stabilityCheck();
   if (L.silenceMs >= 800) endUtterance();
   else if (L.uttMs >= 30000) discardUtterance(); // 30 sn kesintisiz ses: müzik/TV, komut değil
 }
@@ -690,7 +713,9 @@ async function sendText(text) {
   L.codeSaid = false;
   L.agentDone = false;
   L.hush = false;
-  L.workSub = S.settings?.agent?.thinking ? 'Düşünme modu açık; yanıt biraz gecikebilir.' : '';
+  // Sesli turda model kısa düşünür; kullanıcı "derin düşün" / "maksimum doğruluk" dediyse uzun düşünür (bkz. agent::thinking).
+  L.workSub = /derin(lemesine)? düşün|iyice düşün|dikkatlice düşün|maksimum doğruluk|en derin/i.test(text || '')
+    ? 'Derin düşünüyor; yanıt biraz gecikebilir.' : '';
   setState('thinking');
   setSub(L.workSub);
   // Sözü kesilen tur kapanana kadar bekle (aynı sohbette tek görev çalışır).
@@ -704,8 +729,73 @@ async function sendText(text) {
     say('Henüz bir model seçilmedi. Model Merkezi\'nden bir model seç ya da "modeller neler" diye sor.');
     return;
   }
+  L.waitAt = performance.now();
+  L.waitSaid = false;
+  L.busy = null;
+  L.busySaid = false;
   const ok = await Chat.sendText(text, { voice: true });
-  if (!ok && L) { L.agentDone = true; setState('listening'); }
+  if (!ok && L) { L.agentDone = true; L.waitAt = 0; setState('listening'); }
+}
+
+/** Yanıt gecikiyor: bir kez, nedenine göre sesli bilgi (yanıtın ilk sözcüğü, araç ya da onay gelince beklenmez). */
+function waitNotice() {
+  if (L.state !== 'thinking' || L.hush || L.inSpeech || L.player.busy || L.pendingTts) return;
+  const now = performance.now();
+  // Model başka bir sohbetin işini bitiriyor: hangi iş olduğu, kalan süre ve "diğer işi durdur" bir kez söylenir.
+  if (L.busy && !L.busySaid && now - L.waitAt >= BUSY_NOTICE_MS) {
+    L.busySaid = true;
+    L.waitSaid = true;
+    say(busySentence(L.busy));
+    return;
+  }
+  if (L.waitSaid || now - L.waitAt < WAIT_NOTICE_MS) return;
+  L.waitSaid = true;
+  const p = L.prog && now - L.prog.at < 8000 ? L.prog : null;
+  if (S.model?.state === 'starting') say('Model yükleniyor, biraz sürecek.');
+  else if (p && p.eta >= 8) say(`Sohbet geçmişini hazırlıyorum, yaklaşık ${spokenDuration(p.eta)} sürecek.`);
+  else playClip('wait');
+}
+
+/** "Şu an "Qwen 4'ü indir" sohbetindeki bir iş sürüyor, yaklaşık 2 dakika sürecek. …" */
+function busySentence(b) {
+  const title = String(b.title || '').split(/[.?!…\n]/)[0].trim().split(/\s+/).filter(Boolean).slice(0, 6).join(' ');
+  const what = b.ask ? "Claude Code'dan gelen bir soruyu yanıtlıyorum"
+    : b.prewarm ? 'başka bir sohbeti hazırlıyorum'
+    : title ? `"${title}" sohbetindeki bir iş sürüyor` : 'başka bir sohbetteki bir iş sürüyor';
+  const eta = b.eta >= 20 ? `, yaklaşık ${spokenDuration(b.eta)} sürecek` : '';
+  return `Şu an ${what}${eta}. O bitince yanıtlayacağım. Beklemek istemezsen "diğer işi durdur" de.`;
+}
+
+/** Ekranda: "Sohbet geçmişi hazırlanıyor: %45, ~1 dk 10 sn kaldı". */
+function progressText(pct, eta) {
+  const left = eta >= 5 ? `, ~${eta >= 60 ? `${Math.floor(eta / 60)} dk ${eta % 60} sn` : `${eta} sn`} kaldı` : '';
+  return `Sohbet geçmişi hazırlanıyor: %${pct}${left}`;
+}
+
+/** Ön ısıtmanın ilerlemesi (canlı sohbet açılınca ya da model yüklenince sohbet önceden işlenirken). */
+function onPrewarm(ev) {
+  const mine = L.workSub.startsWith('Sohbet geçmişi');
+  if (ev.done) {
+    L.prog = null;
+    if (mine) L.workSub = '';
+    if (L.state === 'listening') setSub(L.muted ? 'Konuşmak için mikrofonu aç (M).' : 'Konuşabilirsin.');
+    else if (L.state === 'thinking' && mine) setSub('');
+    return;
+  }
+  L.prog = { eta: ev.eta || 0, at: performance.now() };
+  const t = progressText(ev.pct || 0, ev.eta || 0);
+  if (L.state === 'thinking') { L.workSub = t; setSub(t); }
+  else if (L.state === 'listening' && !L.muted) setSub(`${t}. Konuşabilirsin.`);
+}
+
+/**
+ * Model durumu değişti. Yeni bir model yüklenince (ör. model değiştirildi) sohbet hemen önceden işlenir; canlı sohbet
+ * yakın zamanda kullanıldıysa ilk soru, istemin baştan işlenmesini (büyük modelde dakikalar) beklemesin.
+ */
+export function onModelStatus(st, prev) {
+  if (st?.state !== 'ready' || prev === 'ready' || !L?.warm || Chat.isRunning()) return;
+  if (L.mode !== 'active' && !(L.lastActiveAt && performance.now() - L.lastActiveAt < RECENT_VOICE_MS)) return;
+  S.rpc.call('chat.prewarm', { session: Chat.currentId(), voice: true, live: L.mode === 'active' }).catch(() => {});
 }
 
 // ---------------------------------------------------------------- sesli komutlar
@@ -726,17 +816,44 @@ async function runCommand(cmd) {
       L.closeAfterSpeech = true;
       say('Görüşürüz.');
       break;
+    case 'stop_others': {
+      // Başka sohbetlerde çalışan görevler (ve ön ısıtmalar) durur; bekleyen sesli soru hemen yanıtlanır.
+      stopSpeaking(false);
+      let titles = [];
+      try { titles = (await S.rpc.call('chat.stop_others', { session: Chat.currentId() || '' })) || []; } catch { /* */ }
+      if (!L) return;
+      const waiting = !!L.busy;
+      L.busy = null;
+      L.busySaid = true;
+      L.hush = false; // bu sohbetin süren turu durmadı: yanıtı seslendirilsin
+      if (titles.length) say(`Tamam, ${titles.length > 1 ? `${titles.length} işi` : 'diğer işi'} durdurdum.${waiting ? ' Şimdi sorunu yanıtlıyorum.' : ''}`);
+      else say(waiting ? 'Tamam, bekleyen işi durdurdum. Şimdi sorunu yanıtlıyorum.' : 'Şu an başka bir sohbette çalışan bir iş yok.');
+      setState(Chat.isRunning() ? 'thinking' : 'listening');
+      break;
+    }
     case 'new_chat':
       if (running) { say('Önce çalışan görevi durdurmam gerekiyor. "Dur" diyebilirsin.'); break; }
       Chat.newChat();
       say('Yeni bir sohbet açtım.');
       break;
     case 'thinking':
+    case 'thinking_level':
+    case 'thinking_step': {
+      // Düşünce seviyesi kademelidir: "aç" en azdan Orta'ya çıkarır, "kapat" En az yapar.
+      const cur = Think.currentLevel(S.settings);
+      const order = Think.LEVELS.map((l) => l[0]);
+      let next = cur;
+      if (cmd.kind === 'thinking') next = cmd.on ? (cur === 'minimal' ? 'medium' : cur) : 'minimal';
+      else if (cmd.kind === 'thinking_level') next = cmd.level;
+      else next = order[Math.max(0, Math.min(order.length - 1, order.indexOf(cur) + cmd.dir))];
       try {
-        await saveSettings({ agent: { thinking: cmd.on } });
-        say(cmd.on ? 'Düşünme modunu açtım.' : 'Düşünme modunu kapattım.');
+        await saveSettings(Think.levelPatch(next));
+        Chat.refreshFoot?.();
+        if (next === cur) say(`Düşünce seviyesi zaten ${Think.levelLabel(cur).toLowerCase()}.`);
+        else say(next === 'minimal' ? 'Düşünmeyi kapattım; artık doğrudan yanıt vereceğim.' : `Düşünce seviyesini ${Think.levelLabel(next).toLowerCase()} yaptım.`);
       } catch (e) { say('Ayarı değiştiremedim.'); toast(e.message, 'err'); }
       break;
+    }
     case 'which_model':
       say(currentModelSentence());
       break;
@@ -796,7 +913,9 @@ async function switchModel(name, running) {
 // ---------------------------------------------------------------- yanıtı seslendirme
 export function onAgentEvent(ev) {
   if (!L || L.mode !== 'active') return;
+  if (ev.kind === 'prewarm') { onPrewarm(ev); return; }
   L.lastActivity = performance.now();
+  if (ev.kind === 'content' || ev.kind === 'tool_start' || ev.kind === 'approval' || ev.kind === 'done') { L.waitAt = 0; L.prog = null; }
   // Sözü kesilen turun geç gelen parçaları seslendirilmez.
   if (L.ignoreRun) {
     if (ev.kind === 'done') { L.ignoreRun = false; L.agentDone = !L.waitingSend; maybeListen(); }
@@ -824,8 +943,12 @@ export function onAgentEvent(ev) {
       if (L.hush === 'steer') { L.hush = false; L.her.textContent = ''; L.text = ''; }
       break;
     case 'status':
-      L.workSub = ev.text;
-      if (L.state === 'thinking') setSub(ev.text);
+      // Uzun istem işleniyor: ilerleme ve kalan süre (bekleme bildirimi de bunu söyler).
+      if (ev.pct != null) L.prog = { eta: ev.eta || 0, at: performance.now() };
+      // Model başka bir sohbetin işiyle meşgul (bkz. waitNotice).
+      L.busy = ev.busy || null;
+      L.workSub = ev.busy ? `${ev.text} "Diğer işi durdur" diyebilirsin.` : ev.pct != null ? progressText(ev.pct, ev.eta || 0) : ev.text;
+      if (L.state === 'thinking') setSub(L.workSub);
       break;
     case 'tool_start':
       if (!L.hush) pumpSentences(true); else L.text = '';
@@ -902,6 +1025,7 @@ function pumpSentences(final) {
 
 function speechText(t) {
   return t
+    .replace(/\[sesli\]\s*/gi, '') // sesli mesaj işareti (model yanlışlıkla yazarsa okunmasın)
     .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/https?:\/\/\S+/g, 'bağlantı')
@@ -950,7 +1074,8 @@ function prepareClips() {
     };
     const ack = await make(ACK_TEXTS);
     const ok = await make(OK_TEXTS);
-    if (ack.length) clips = { key, ack, ok };
+    const wait = await make(WAIT_TEXTS);
+    if (ack.length) clips = { key, ack, ok, wait };
   })().finally(() => { clipsBusy = null; });
   return clipsBusy;
 }
@@ -958,7 +1083,7 @@ function prepareClips() {
 function playClip(kind) {
   if (!L) return;
   const list = clips.key === clipKey() ? clips[kind] : null;
-  if (!list?.length) { say(kind === 'ack' ? 'Evet, dinliyorum.' : 'Tamam.'); return; }
+  if (!list?.length) { say(kind === 'ack' ? 'Evet, dinliyorum.' : kind === 'wait' ? WAIT_TEXTS[0] : 'Tamam.'); return; }
   L.player.enqueue(list[Math.floor(Math.random() * list.length)]).catch(() => {});
 }
 
@@ -976,6 +1101,7 @@ function stopSpeaking(stopAgent) {
   L.pendingTts = 0;
   L.text = '';
   L.player.stop();
+  if (stopAgent) L.waitAt = 0;
   if (stopAgent && Chat.isRunning()) { L.ignoreRun = true; Chat.stopRun(); }
 }
 

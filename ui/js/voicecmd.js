@@ -1,5 +1,6 @@
 // Konuşmadan yazıya çevrilen metni yorumlar: "Hey Feride" uyandırma sözcüğü ve hemen uygulanan kısa sesli komutlar
-// (dur, sus, yeni sohbet, model değiştir…). Saf işlevler; tarayıcıya ve sunucuya dokunmaz (testleri tools/ altında).
+// (dur, sus, kapat, yeni sohbet, model değiştir…). Saf işlevler; tarayıcıya ve sunucuya dokunmaz
+// (testleri: node scripts/voicecmd_test.mjs).
 
 /** Türkçe küçük harf, aksansız (ı→i, ş→s, ğ→g, ü→u, ö→o, ç→c). */
 export function fold(s) {
@@ -76,7 +77,7 @@ export function findWake(text) {
   return null;
 }
 
-const NUM = { bir: '1', iki: '2', uc: '3', dort: '4', bes: '5', alti: '6', yedi: '7', sekiz: '8', dokuz: '9', on: '10', yirmi: '20', otuz: '30', kirk: '40', elli: '50', yetmis: '70' };
+const NUM = { bir: '1', iki: '2', uc: '3', dort: '4', bes: '5', alti: '6', yedi: '7', sekiz: '8', dokuz: '9', on: '10', yirmi: '20', otuz: '30', kirk: '40', elli: '50', altmis: '60', yetmis: '70', seksen: '80', doksan: '90' };
 // Model adlarının Türkçe konuşmada duyulduğu biçimler.
 const ALIAS = [
   [/\b(kuven|kuen|kven|kuvin|kuvven|kiven|kwen|kuyven|kuin)\b/g, 'qwen'],
@@ -95,8 +96,20 @@ function modelWords(s) {
   t = t.replace(/[^a-z0-9]+/g, ' ');
   for (const [re, to] of ALIAS) t = t.replace(re, to);
   t = t.replace(/([a-z])(\d)/g, '$1 $2').replace(/(\d)([a-z])/g, '$1 $2');
-  return t.split(' ').filter(Boolean).map((x) => NUM[x] || x)
-    .filter((x) => !/^[a-z]$/.test(x) && !/^(it|instruct|gguf|ud|xl|chat|hf)$/.test(x));
+  // Sözle söylenen sayılar: "otuz bir" → 31, "yirmi altı" → 26, "on iki" → 12.
+  const out = [];
+  for (const x of t.split(' ').filter(Boolean).map((w) => NUM[w] || w)) {
+    const prev = out[out.length - 1];
+    if (/^[1-9]$/.test(x) && /^[1-9]0$/.test(prev || '')) out[out.length - 1] = String(Number(prev) + Number(x));
+    else out.push(x);
+  }
+  return out.filter((x) => !/^[a-z]$/.test(x) && !/^(it|instruct|gguf|ud|xl|chat|hf)$/.test(x));
+}
+
+/** Dosya adındaki nicemleme düzeyi (Q8_0 → 8, Q4_K_M → 4, F16 → 16; yoksa 0). */
+function quantLevel(name) {
+  const m = /(?:^|[-_.])(?:i?q(\d)|b?f(16|32))(?=$|[-_.])/i.exec(String(name || ''));
+  return m ? Number(m[1] || m[2]) : 0;
 }
 
 /** Söylenen model adına en çok benzeyen yerel model ({name, path} listesinden); emin değilse null. */
@@ -112,24 +125,83 @@ export function pickModel(spoken, models) {
       if (mt.includes(x)) score += /^\d+$/.test(x) ? 2 : 3;
       else if (x.length >= 3 && mt.some((y) => y.length >= 3 && (y.startsWith(x) || x.startsWith(y)))) score += 1;
     }
-    if (score > bestScore) { best = m; bestScore = score; }
+    // Eşitlikte daha yüksek nicemleme (aynı modelin Q8'i Q4'ünden önce) seçilir.
+    if (score > bestScore || (score > 0 && score === bestScore && quantLevel(m.name) > quantLevel(best.name))) {
+      best = m;
+      bestScore = score;
+    }
   }
   return bestScore >= 3 ? best : null;
+}
+
+// Canlı sohbeti kapatma: vedalaşma ya da "kapat" fiili. Bir nesne söylendiyse canlı sohbetle ilgili olmalı ("canlı
+// oturum modunu kapat", "sesli sohbeti bitir", "canlı moddan çık"); "dosyayı kapat", "tarayıcıyı kapat" ajana gider.
+// Nesne sözcükleri küçük duyma hatalarına dayanıklı eşleşir ("İkânlı oturu modunu kapat" → canlı oturum modunu kapat).
+const BYE_PHRASE = /^(gorusuruz|gorusmek uzere|hosca kal|gule gule|bay bay|bye bye|iyi geceler|bu kadar|simdilik bu kadar|bugunluk bu kadar|bu kadar yeter|beklemeye gec|bekleme moduna gec|uyku moduna gec|dinlemeyi birak|beni dinlemeyi birak)$/;
+const BYE_FILLER = new Set(['tamam', 'peki', 'hadi', 'haydi', 'lutfen', 'artik', 'simdi', 'hemen', 'feride', 'hey', 'tesekkurler',
+  'tesekkur', 'ederim', 'ediyorum', 'sagol', 'sag', 'ol', 'eyvallah', 'istiyorum', 'rica', 'evet']);
+// Yalnızca "… kapat" yapısında atılır ("bu kadar" vedalaşmasını bozmasın).
+const BYE_POINTER = new Set(['bu', 'su', 'sen', 'bakalim']);
+const LIVE_WORDS = ['canli', 'sesli', 'oturum', 'oturumu', 'oturumunu', 'sohbet', 'sohbeti', 'sohbetten', 'konusma', 'konusmayi',
+  'konusmadan', 'mod', 'modu', 'modunu', 'moddan', 'modundan', 'dinleme', 'dinlemeyi', 'dinlemeden', 'mikrofon', 'mikrofonu'];
+const isLiveWord = (w) => LIVE_WORDS.includes(w)
+  || (w.length >= 5 && LIVE_WORDS.some((x) => x.length >= 5 && lev(w, x) <= (w.length >= 6 ? 2 : 1)));
+const CLOSE_VERB = /^(kapat(ir|irsin|abilir|abilirsin|abilirsiniz|alim|in|iniz|sana|iver|mani|manizi)?|kapa|kapan(sin|abilir|abilirsin|ir)?|cik(alim|abilir|abilirsin|in)?|cikis)$/;
+// "Bitir", "sonlandır" tek başına görevle ilgili olabilir: yalnızca canlı sohbet söylendiyse kapatır.
+const END_VERB = /^(bitir(elim|ebilir|ebilirsin|in)?|sonlandir(alim|abilir|abilirsin|in)?)$/;
+const ASK_WORD = /^(misin|musun|misiniz|musunuz|mi|mu)$/;
+
+function isBye(s) {
+  if (BYE_PHRASE.test(s)) return true;
+  let w = s.split(' ').filter((x) => !BYE_FILLER.has(x));
+  if (!w.length) return false;
+  if (BYE_PHRASE.test(w.join(' '))) return true;
+  w = w.filter((x) => !BYE_POINTER.has(x));
+  if (!w.length) return false;
+  if (w.length > 1 && ASK_WORD.test(w[w.length - 1])) w = w.slice(0, -1);
+  if (w.length > 1 && w[w.length - 1] === 'yap' && w[w.length - 2] === 'cikis') w = w.slice(0, -1);
+  const verb = w[w.length - 1];
+  const objs = w.slice(0, -1);
+  if (!objs.every(isLiveWord)) return false;
+  return CLOSE_VERB.test(verb) || (objs.length > 0 && END_VERB.test(verb));
+}
+
+// Başka sohbette çalışan işi durdurma: "diğer işi durdur", "öbür görevi iptal et", "arka plandaki işleri durdur",
+// "diğer sohbeti kapat". Sesli soru başka bir sohbetin işini beklerken Feride bunu önerir.
+const OTHER_WORD = /^(diger|digeri|digerini|digerleri|digerlerini|obur|oburu|oburunu|oburleri|oburlerini|oteki|otekini|otekileri|otekilerini|baska|baskalarini|arkadaki|arkaplandaki|tum|butun)$/;
+const OTHER_TASK = /^(is|isi|isler|isleri|isini|islerini|gorev|gorevi|gorevler|gorevleri|gorevini|gorevlerini|sohbet|sohbeti|sohbetteki|sohbetdeki|sohbetleri|sohbetlerdeki|islem|islemi|islemleri|hepsini)$/;
+const OTHER_STOP = /^(durdur(un|sana|ur|abilir|abilirsin)?|bitir|sonlandir|kes|iptal|kapat|birak)$/;
+function isStopOthers(s) {
+  let w = s.split(' ').filter((x) => !BYE_FILLER.has(x));
+  while (w.length > 1 && /^(musun|misin|mi|mu|et|eder|edebilir|edebilirsin|edin|ediver|lutfen)$/.test(w[w.length - 1])) w = w.slice(0, -1);
+  const at = w.indexOf('arka');
+  if (at >= 0 && w[at + 1] === 'plandaki') w.splice(at, 2, 'arkaplandaki');
+  if (w.length < 2 || !OTHER_STOP.test(w[w.length - 1])) return false;
+  const mid = w.slice(0, -1);
+  return mid.some((x) => OTHER_WORD.test(x) && x !== 'tum' && x !== 'butun') && mid.every((x) => OTHER_WORD.test(x) || OTHER_TASK.test(x));
 }
 
 /**
  * Hemen uygulanan kısa sesli komutlar. Yalnızca cümlenin tamamı komutsa eşleşir; böylece "testleri çalıştır, hata
  * çıkarsa dur" gibi istekler ajana gider.
  */
+const LEVEL_WORDS = { 'en az': 'minimal', minimum: 'minimal', dusuk: 'low', orta: 'medium', yuksek: 'high', 'cok yuksek': 'xhigh', 'en yuksek': 'max', maksimum: 'max' };
+
 export function voiceCommand(text) {
   const s = norm(text);
   if (!s || s.split(' ').length > 8) return null;
+  if (isStopOthers(s)) return { kind: 'stop_others' };
   if (/^(tamam |hayir |lutfen )?(dur|durdur|durun|dur dur|iptal|iptal et|vazgec|vazgectim|birak|yeter|stop|gorevi durdur|isi durdur|durdur onu|hemen dur)( lutfen)?$/.test(s)) return { kind: 'stop' };
   if (/^(tamam )?(sus|sessiz ol|sesini kes|kes sesini|biraz sus|sus artik|konusma)( lutfen)?$/.test(s)) return { kind: 'hush' };
-  if (/^(tamam |tesekkurler |tesekkur ederim |sagol |sag ol )?(kapat|kapan|gorusuruz|gorusmek uzere|hosca kal|bu kadar|simdilik bu kadar|canli sohbeti kapat|dinlemeyi birak|dinlemeyi kapat)$/.test(s)) return { kind: 'bye' };
+  if (isBye(s)) return { kind: 'bye' };
   if (/^(yeni (bir )?sohbet( ac| baslat| olustur)?|sohbeti sifirla|yeni konusma( baslat| ac)?)$/.test(s)) return { kind: 'new_chat' };
   if (/^(dusunme(yi)?|dusunme modunu|dusunerek calismayi) (ac|etkinlestir)$/.test(s)) return { kind: 'thinking', on: true };
   if (/^(dusunme(yi)?|dusunme modunu|dusunerek calismayi) (kapat|kapa)$/.test(s)) return { kind: 'thinking', on: false };
+  // Düşünce seviyesi: "düşünce seviyesini yüksek yap", "düşünmeyi en yüksek yap", "düşünce seviyesini artır".
+  const lv = s.match(/^(?:dusunce seviyesi(?:ni)?|dusunme seviyesi(?:ni)?|dusunceyi|dusunmeyi) (en az|minimum|dusuk|orta|yuksek|cok yuksek|en yuksek|maksimum)(?: yap| olsun| ayarla| sec)?$/);
+  if (lv) return { kind: 'thinking_level', level: LEVEL_WORDS[lv[1]] };
+  if (/^(dusunce seviyesi(ni)?|dusunme seviyesi(ni)?|dusunceyi|dusunmeyi) (artir|yukselt|arttir|cogalt)$/.test(s)) return { kind: 'thinking_step', dir: 1 };
+  if (/^(dusunce seviyesi(ni)?|dusunme seviyesi(ni)?|dusunceyi|dusunmeyi) (azalt|dusur|indir)$/.test(s)) return { kind: 'thinking_step', dir: -1 };
   if (/^(su an |simdi )?hangi model(i|le|de)? ?(kullaniyorsun|calisiyorsun|acik|yuklu|kullaniliyor)?$/.test(s) && s.includes('hangi')) return { kind: 'which_model' };
   if (/^((hangi |yuklu |yerel )?modeller(i|im)? ?(neler|say|listele|var|nedir)?|model listesi)$/.test(s)) return { kind: 'list_models' };
   let m = s.match(/^(?:modeli|model) (.+?) (?:yap|olsun|sec|ac|baslat|yukle|kullan|olarak degistir|ile degistir)$/);
@@ -139,4 +211,12 @@ export function voiceCommand(text) {
   m = s.match(/^modeli (?:degistir|degis) (.+)$/);
   if (m) return { kind: 'model', name: m[1] };
   return null;
+}
+
+/** Kalan süre, seslendirmek için yuvarlanmış: 114 → "2 dakika", 75 → "1 buçuk dakika", 25 → "30 saniye". */
+export function spokenDuration(secs) {
+  if (secs < 50) return `${Math.max(10, Math.round(secs / 10) * 10)} saniye`;
+  const halves = Math.round(secs / 30);
+  const m = Math.floor(halves / 2);
+  return halves % 2 ? `${m} buçuk dakika` : `${m} dakika`;
 }

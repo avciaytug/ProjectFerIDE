@@ -31,6 +31,88 @@ pub enum PermissionMode {
     FullAuto,
 }
 
+/// Düşünce seviyesi (aç/kapa değil, kademeli): model yanıtlamadan önce ne kadar düşünsün. Yerel modelde llama-server'a
+/// istek başına düşünme bütçesi (`thinking_budget_tokens`) ve şablon destekliyorsa `reasoning_effort` olarak gider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingLevel {
+    /// Düşünmeden, en hızlı.
+    #[default]
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ThinkingLevel {
+    pub const ALL: [ThinkingLevel; 6] =
+        [ThinkingLevel::Minimal, ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High, ThinkingLevel::Xhigh, ThinkingLevel::Max];
+
+    /// Bu seviyenin düşünme bütçesi (token): 0 = düşünmeden, -1 = sınırsız.
+    pub fn budget(self) -> i32 {
+        match self {
+            ThinkingLevel::Minimal => 0,
+            ThinkingLevel::Low => 1024,
+            ThinkingLevel::Medium => 4096,
+            ThinkingLevel::High => 8192,
+            ThinkingLevel::Xhigh => 16384,
+            ThinkingLevel::Max => -1,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThinkingLevel::Minimal => "minimal",
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::Xhigh => "xhigh",
+            ThinkingLevel::Max => "max",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThinkingLevel::Minimal => "En az (düşünmeden)",
+            ThinkingLevel::Low => "Düşük",
+            ThinkingLevel::Medium => "Orta",
+            ThinkingLevel::High => "Yüksek",
+            ThinkingLevel::Xhigh => "Çok yüksek",
+            ThinkingLevel::Max => "En yüksek",
+        }
+    }
+
+    /// İngilizce adlar ve Türkçe karşılıkları ("dusuk", "çok yüksek", "en_yuksek" …).
+    pub fn parse(s: &str) -> Option<Self> {
+        let t: String = s
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| match c {
+                'ç' => 'c',
+                'ğ' => 'g',
+                'ı' => 'i',
+                'ö' => 'o',
+                'ş' => 's',
+                'ü' => 'u',
+                ' ' | '-' => '_',
+                c => c,
+            })
+            .collect();
+        Some(match t.as_str() {
+            "minimal" | "min" | "none" | "off" | "en_az" | "kapali" | "yok" | "dusunmeden" => ThinkingLevel::Minimal,
+            "low" | "dusuk" | "az" => ThinkingLevel::Low,
+            "medium" | "med" | "orta" => ThinkingLevel::Medium,
+            "high" | "yuksek" => ThinkingLevel::High,
+            "xhigh" | "x_high" | "cok_yuksek" => ThinkingLevel::Xhigh,
+            "max" | "maximum" | "en_yuksek" | "maksimum" | "azami" => ThinkingLevel::Max,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -48,6 +130,28 @@ pub struct Settings {
     pub browser: BrowserSettings,
     pub computer: ComputerSettings,
     pub telegram: TelegramSettings,
+    pub expert: ExpertSettings,
+}
+
+/// Orkestratör + uzman: ana model (orkestratör) günlük sohbeti, planı ve yönlendirmeyi yapar; zor işleri (derin kod
+/// mühendisliği, matematik, bilim, siber güvenlik) `uzmana_danis` aracıyla ayrı bir uzman modele verir.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExpertSettings {
+    /// auto: ana model hızlı bir MoE ise diskteki en uygun büyük yoğun model uzman olur | manual: `model` | off
+    pub mode: String,
+    /// Elle seçilmiş uzman modelin tam yolu (mode = manual).
+    pub model: Option<PathBuf>,
+    /// Uzmanın varsayılan düşünce seviyesi (orkestratör görev başına değiştirebilir).
+    pub level: ThinkingLevel,
+    /// Uzman bu kadar dakika kullanılmazsa kapatılır (belleği geri verir); 0 = iş bitince hemen kapat.
+    pub idle_minutes: u32,
+}
+
+impl Default for ExpertSettings {
+    fn default() -> Self {
+        Self { mode: "auto".into(), model: None, level: ThinkingLevel::High, idle_minutes: 10 }
+    }
 }
 
 /// Telegram'dan Feride'ye görev verme (bkz. `telegram`). Bot anahtarı ayarlarda değil, şifreli sır deposunda
@@ -134,6 +238,7 @@ impl Default for Settings {
             browser: BrowserSettings::default(),
             computer: ComputerSettings::default(),
             telegram: TelegramSettings::default(),
+            expert: ExpertSettings::default(),
         }
     }
 }
@@ -156,6 +261,9 @@ pub struct ModelSettings {
     pub auto_start: bool,
     /// Model Merkezi'nden model indirirken görsel adaptörü (mmproj) de indir (kullanıcının son seçimi).
     pub download_vision: bool,
+    /// Hızlandırma (spekülatif çözme): auto = model kendi MTP katmanını taşıyorsa (ör. Qwen 3.5 ve sonrası) onunla
+    /// tahmin edip doğrular (ölçülen: 1,5–2 kat hızlı üretim, ek indirme yok, ~2,5 GB ek bellek) | off = kapalı.
+    pub speculative: String,
 }
 
 impl Default for ModelSettings {
@@ -169,6 +277,7 @@ impl Default for ModelSettings {
             server_path: None,
             auto_start: false,
             download_vision: true,
+            speculative: "auto".into(),
         }
     }
 }
@@ -197,7 +306,12 @@ pub struct AgentSettings {
     /// Bir görevde en fazla model adımı; 0 = sınırsız.
     pub max_steps: u32,
     pub temperature: f32,
+    /// Eski aç/kapa düşünme ayarı (5.4.33 öncesi). `thinking_level` boşsa seviye bundan türetilir.
     pub thinking: bool,
+    /// Düşünce seviyesi; boşsa eski `thinking` ayarından türetilir (açık → En yüksek, kapalı → En az).
+    pub thinking_level: Option<ThinkingLevel>,
+    /// Düşünme bütçesi (token): 0 = seviyeye göre (Otomatik), -1 = sınırsız, N = en fazla N token düşün.
+    pub thinking_budget: i32,
     pub max_tool_output_chars: usize,
     /// auto | bash | powershell | cmd | sh
     pub shell: String,
@@ -213,10 +327,28 @@ impl Default for AgentSettings {
             max_steps: 100,
             temperature: 0.6,
             thinking: false,
+            thinking_level: None,
+            thinking_budget: 0,
             max_tool_output_chars: 16_000,
             shell: "auto".into(),
             command_timeout_secs: 300,
             check_after_edit: true,
+        }
+    }
+}
+
+impl AgentSettings {
+    /// Geçerli düşünce seviyesi.
+    pub fn level(&self) -> ThinkingLevel {
+        self.thinking_level.unwrap_or(if self.thinking { ThinkingLevel::Max } else { ThinkingLevel::Minimal })
+    }
+
+    /// Seviyeye ve bütçe ayarına göre düşünme bütçesi (token; 0 = düşünmeden, -1 = sınırsız).
+    pub fn budget(&self) -> i32 {
+        match self.level() {
+            ThinkingLevel::Minimal => 0,
+            l if self.thinking_budget == 0 => l.budget(),
+            _ => self.thinking_budget.max(-1),
         }
     }
 }
@@ -306,6 +438,33 @@ mod tests {
         assert_eq!(m.agent.permission_mode, PermissionMode::Plan);
         assert_eq!(m.theme, "light");
         assert_eq!(m.agent.max_steps, 100);
+    }
+
+    #[test]
+    fn thinking_level_comes_from_the_old_switch_until_chosen() {
+        // 5.4.33 öncesi ayar dosyası: yalnızca aç/kapa vardı.
+        let old: Settings = toml::from_str("[agent]\nthinking = true\n").unwrap();
+        assert_eq!(old.agent.level(), ThinkingLevel::Max);
+        assert_eq!(old.agent.budget(), -1);
+        let off: Settings = toml::from_str("[agent]\nthinking = false\n").unwrap();
+        assert_eq!(off.agent.level(), ThinkingLevel::Minimal);
+        assert_eq!(off.agent.budget(), 0);
+        // Seviye seçildikten sonra kaydedilip yeniden okunur; bütçe ayarı seviyeninkini geçersiz kılar.
+        let m = off.merged(&serde_json::json!({"agent": {"thinking_level": "high"}})).unwrap();
+        let back: Settings = toml::from_str(&toml::to_string_pretty(&m).unwrap()).unwrap();
+        assert_eq!(back.agent.level(), ThinkingLevel::High);
+        assert_eq!(back.agent.budget(), 8192);
+        let b = back.merged(&serde_json::json!({"agent": {"thinking_budget": 5000}})).unwrap();
+        assert_eq!(b.agent.budget(), 5000);
+        // "En az" seviyesinde bütçe ayarı ne olursa olsun düşünülmez.
+        let z = b.merged(&serde_json::json!({"agent": {"thinking_level": "minimal"}})).unwrap();
+        assert_eq!(z.agent.budget(), 0);
+        assert_eq!(ThinkingLevel::parse("Çok yüksek"), Some(ThinkingLevel::Xhigh));
+        assert_eq!(ThinkingLevel::parse("en_yuksek"), Some(ThinkingLevel::Max));
+        assert_eq!(ThinkingLevel::parse("orta"), Some(ThinkingLevel::Medium));
+        assert_eq!(ThinkingLevel::parse("abc"), None);
+        assert_eq!(Settings::default().expert.mode, "auto");
+        assert_eq!(Settings::default().model.speculative, "auto");
     }
 
     #[test]

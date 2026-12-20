@@ -1,0 +1,151 @@
+// Sesli komut ve "Hey Feride" ayrıştırıcısının testleri: node scripts/voicecmd_test.mjs
+import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration } from '../ui/js/voicecmd.js';
+let fail = 0;
+const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.stringify(want); if (!ok) { fail++; console.log('HATA', name, '→', JSON.stringify(got), 'beklenen', JSON.stringify(want)); } };
+// uyandırma
+eq('a', matchWake('Hey Feride.'), '');
+eq('b', matchWake('Hey, Feride!'), '');
+eq('c', matchWake('Hey Feride, yarın hava nasıl olacak?'), 'yarın hava nasıl olacak?');
+eq('d', matchWake('HEY FERİDE bana bir fıkra anlat'), 'bana bir fıkra anlat');
+eq('e', matchWake('Hey Ferid.'), '');
+eq('f', matchWake('Hey Veride, dur'), 'dur');
+eq('g', matchWake('Ey Feride'), '');
+eq('h', matchWake('Feride?'), '');
+eq('i', matchWake('Feride geldi mi?'), null);
+eq('j', matchWake('Merhaba nasılsın'), null);
+eq('k', matchWake('Feride bir yapay zeka asistanıdır.'), null);
+eq('l', matchWake('Heyferide'), '');
+eq('m', matchWake('Hey Fer ide'), '');
+eq('n', matchWake('Hey Fred'), null);
+eq('o', matchWake('hey'), null);
+eq('p', matchWake('Bugün Feride ile konuştum'), null);
+eq('q', matchWake(''), null);
+eq('r', matchWake('Hey Ferhat'), null);
+// komutlar
+eq('c1', voiceCommand('Dur.'), { kind: 'stop' });
+eq('c2', voiceCommand('Durdur lütfen'), { kind: 'stop' });
+eq('c3', voiceCommand('İptal et'), { kind: 'stop' });
+eq('c4', voiceCommand('Sus.'), { kind: 'hush' });
+eq('c5', voiceCommand('Görüşürüz!'), { kind: 'bye' });
+eq('c6', voiceCommand('Teşekkürler, bu kadar.'), { kind: 'bye' });
+eq('c7', voiceCommand('Yeni sohbet aç'), { kind: 'new_chat' });
+eq('c8', voiceCommand('Düşünmeyi aç'), { kind: 'thinking', on: true });
+eq('c9', voiceCommand('Düşünme modunu kapat'), { kind: 'thinking', on: false });
+eq('t1', voiceCommand('Düşünce seviyesini yüksek yap'), { kind: 'thinking_level', level: 'high' });
+eq('t2', voiceCommand('düşünce seviyesini çok yüksek yap.'), { kind: 'thinking_level', level: 'xhigh' });
+eq('t3', voiceCommand('Düşünmeyi en yüksek yap'), { kind: 'thinking_level', level: 'max' });
+eq('t4', voiceCommand('düşünce seviyesi orta olsun'), { kind: 'thinking_level', level: 'medium' });
+eq('t5', voiceCommand('Düşünce seviyesini artır'), { kind: 'thinking_step', dir: 1 });
+eq('t6', voiceCommand('düşünce seviyesini düşür'), { kind: 'thinking_step', dir: -1 });
+eq('t7', voiceCommand('Derin düşün ve bu hatayı bul'), null);
+eq('c10', voiceCommand('Hangi modeli kullanıyorsun?'), { kind: 'which_model' });
+eq('c11', voiceCommand('Modeller neler?'), { kind: 'list_models' });
+eq('c12', voiceCommand('Gemma modeline geç'), { kind: 'model', name: 'gemma' });
+eq('c13', voiceCommand('Modeli Qwen 3 yap'), { kind: 'model', name: 'qwen 3' });
+eq('c14', voiceCommand('Kuven modelini aç'), { kind: 'model', name: 'kuven' });
+eq('c15', voiceCommand('Testleri çalıştır, hata çıkarsa dur'), null);
+eq('c16', voiceCommand('Bu dosyayı aç ve oku'), null);
+eq('c17', voiceCommand('Dosyayı kapat'), null);
+eq('c18', voiceCommand('Yeni modeli yükle'), null);
+eq('c19', voiceCommand('Modeli değiştir Gemma'), { kind: 'model', name: 'gemma' });
+// model seçimi
+const models = [
+  { name: 'gemma-4-26B-A4B-it-Q4_K_M.gguf', path: 'a' },
+  { name: 'Qwen3-8B-Q8_0.gguf', path: 'b' },
+  { name: 'Qwen3.8-27B-UD-Q8_K_XL.gguf', path: 'c' },
+  { name: 'gpt-oss-20b-mxfp4.gguf', path: 'd' },
+];
+eq('m1', pickModel('gemma', models)?.path, 'a');
+eq('m2', pickModel('kuven 3 8b', models)?.path, 'b');
+eq('m3', pickModel('qwen 27b', models)?.path, 'c');
+eq('m4', pickModel('ci pi ti os', models)?.path, 'd');
+eq('m5', pickModel('mistral', models), null);
+eq('m6', pickModel('gemma dört', models)?.path, 'a');
+// sözle söylenen sayılar ve aynı modelin farklı nicemlemeleri
+const mine = ['Huihui-Qwen3.8-27B-abliterated-Q4_K.gguf', 'Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf', 'gemma-4-12b-it-Q8_0.gguf',
+  'gemma-4-26B-A4B-it-Q8_0.gguf', 'gemma-4-31B-it-Q4_K_M.gguf', 'gemma-4-31B-it-Q8_0.gguf'].map((n) => ({ name: n, path: n }));
+eq('m7', pickModel('gemma otuz bir', mine)?.path, 'gemma-4-31B-it-Q8_0.gguf');
+eq('m8', pickModel('gemma yirmi altı', mine)?.path, 'gemma-4-26B-A4B-it-Q8_0.gguf');
+eq('m9', pickModel('gemma on iki', mine)?.path, 'gemma-4-12b-it-Q8_0.gguf');
+eq('m10', pickModel('gemma 31b', mine)?.path, 'gemma-4-31B-it-Q8_0.gguf');
+eq('m11', pickModel('kuven yirmi yedi', mine)?.path, 'Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf');
+eq('m12', voiceCommand('Gemma yirmi altı modeline geç.'), { kind: 'model', name: 'gemma yirmi alti' });
+// başka sohbetteki işi durdurma (sesli soru onu beklerken)
+const so = { kind: 'stop_others' };
+eq('so1', voiceCommand('Diğer işi durdur.'), so);
+eq('so2', voiceCommand('Öbür görevi iptal et.'), so);
+eq('so3', voiceCommand('Arka plandaki işleri durdur lütfen.'), so);
+eq('so4', voiceCommand('Diğerlerini durdurur musun?'), so);
+eq('so5', voiceCommand('Hey Feride, diğer sohbetteki işi durdur.'), so);
+eq('so6', voiceCommand('Diğer sohbeti kapat.'), so);
+eq('so7', voiceCommand('Tamam, öteki işi bırak.'), so);
+eq('so8', voiceCommand('Tüm diğer işleri durdur.'), so);
+eq('nso1', voiceCommand('İşi durdur.'), { kind: 'stop' });
+eq('nso2', voiceCommand('Durdur.'), { kind: 'stop' });
+eq('nso3', voiceCommand('Diğer dosyayı kapat.'), null);
+eq('nso4', voiceCommand('Başka bir şarkı aç.'), null);
+eq('nso5', voiceCommand('Diğer modeli kapat.'), null);
+eq('nso6', voiceCommand('Tüm işleri durdur.'), null);
+eq('nso7', voiceCommand('Canlı sohbeti kapat.'), { kind: 'bye' });
+eq('n1', norm('Hey, FERİDE!  Işık'), 'hey feride isik');
+// metnin ortasında seslenme (müzik/TV sürerken)
+eq('fw1', findWake('Müzik çalıyor ve hey Feride müziği kapat.'), 'müziği kapat.');
+eq('fw2', findWake('bugün hava çok güzel, hey Feride.'), '');
+eq('fw3', findWake('Feride geldi mi?'), null);
+eq('fw4', findWake('Hey Feride, yarın?'), 'yarın?');
+eq('fw5', findWake('Ali ile Feride geldi'), null);
+eq('fw6', findWake('Bu Türkçe bir konuşmadır. Feride bir yapay zeka asistanıdır.'), null);
+eq('fw7', findWake('falan filan hey fer ide saat kaç'), 'saat kaç');
+eq('fw8', findWake('Dün akşam arkadaşlarla sahile yürüdük'), null);
+eq('fw9', findWake('Feride.'), '');
+// canlı sohbeti kapatma
+const bye = { kind: 'bye' };
+eq('b1', voiceCommand('Canlı oturum modunu kapat.'), bye);
+eq('b2', voiceCommand('Sesli sohbeti kapatır mısın?'), bye);
+eq('b3', voiceCommand('Canlı moddan çık.'), bye);
+eq('b4', voiceCommand('Tamam, kapatabilirsin.'), bye);
+eq('b5', voiceCommand('Feride, canlı sohbeti kapat lütfen.'), bye);
+eq('b6', voiceCommand('Oturumu sonlandır.'), bye);
+eq('b7', voiceCommand('Sohbeti bitirelim.'), bye);
+eq('b8', voiceCommand('Kapat.'), bye);
+eq('b9', voiceCommand('Görüşürüz Feride!'), bye);
+eq('b10', voiceCommand('Hoşça kal.'), bye);
+eq('b11', voiceCommand('Teşekkür ederim, şimdilik bu kadar.'), bye);
+eq('b12', voiceCommand('Mikrofonu kapat.'), bye);
+eq('b13', voiceCommand('Dinlemeyi bırak.'), bye);
+eq('b14', voiceCommand('Canlı sohbeti kapat'), bye);
+eq('b15', voiceCommand('Beklemeye geç.'), bye);
+eq('b16', voiceCommand('İyi geceler.'), bye);
+eq('b17', voiceCommand('Kapan.'), bye);
+eq('b18', voiceCommand('Çıkış yap.'), bye);
+eq('b20', voiceCommand('"İkânlı oturu" modunu kapat.'), bye); // Whisper'ın duyma hatası
+eq('b21', voiceCommand('Şimdi bu oturumu kapat bakalım.'), bye);
+eq('b22', voiceCommand('Canlı sohbetten çıkalım.'), bye);
+// kapatma sayılmayanlar (ajana gider ya da başka komut)
+eq('nb13', voiceCommand('Oyunu kapat.'), null);
+eq('nb14', voiceCommand('Modeli kapat.'), null);
+eq('nb15', voiceCommand('Sesi kapat.'), null);
+eq('nb16', voiceCommand('Bu dosyayı kapat.'), null);
+eq('nb17', voiceCommand('Canlı yayını kapat.'), null);
+eq('nb18', voiceCommand('Ekranı kapat.'), null);
+eq('nb1', voiceCommand('Tarayıcıyı kapat.'), null);
+eq('nb2', voiceCommand('Bitir.'), null);
+eq('nb3', voiceCommand('Kapatma!'), null);
+eq('nb4', voiceCommand('Kapalı mı?'), null);
+eq('nb5', voiceCommand('Düşünme modunu kapat.'), { kind: 'thinking', on: false });
+eq('nb6', voiceCommand('Işıkları kapat.'), null);
+eq('nb7', voiceCommand('Sesli sohbet nasıl çalışıyor?'), null);
+eq('nb8', voiceCommand('Konuşma.'), { kind: 'hush' });
+eq('b19', voiceCommand('Bu kadar yeter.'), bye);
+eq('nb10', voiceCommand('Yeni sohbet aç'), { kind: 'new_chat' });
+eq('nb11', voiceCommand('Karanlık modu kapat.'), null);
+eq('nb12', voiceCommand('Teşekkürler.'), null);
+// bekleme bildirimindeki süre
+eq('d1', spokenDuration(114), '2 dakika');
+eq('d2', spokenDuration(75), '1 buçuk dakika');
+eq('d3', spokenDuration(25), '30 saniye');
+eq('d4', spokenDuration(8), '10 saniye');
+eq('d5', spokenDuration(50), '1 dakika');
+eq('d6', spokenDuration(400), '6 buçuk dakika');
+console.log(fail ? `${fail} hata` : 'hepsi geçti');
+process.exit(fail ? 1 : 0);

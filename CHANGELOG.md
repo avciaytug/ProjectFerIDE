@@ -1,5 +1,146 @@
 # Sürüm notları
 
+## v5.4.33 beta — Orkestratör ve uzman model, düşünce seviyesi, MTP ile hızlanma, canlı sohbet düzeltmeleri
+
+**Orkestratör ve uzman model**
+
+- FerIDE artık iki modeli birlikte kullanabiliyor. Hızlı ana model (orkestratör) günlük sohbeti, toplantı ve karar
+  notlarını, kararları yapılacaklar listesine dökmeyi ve işleri yönlendirmeyi yapıyor. Derin kod mühendisliği
+  (karmaşık hata ayıklama, mimari, algoritma, büyük değişiklik), ileri matematik, bilim ve siber güvenlik gibi zor
+  işleri yeni `uzmana_danis` aracıyla uzman modele veriyor. Uzman işi ayrı bir bağlamda yapıyor (dosya okuyup
+  düzenleyebiliyor, komut çalıştırabiliyor) ve rapor döndürüyor; orkestratör sonucu size kendi sözleriyle aktarıyor.
+- Uzman yalnızca gerekince yükleniyor ve boşta kalınca kapanıyor (varsayılan 10 dakika). Ana modelin yanına
+  sığıyorsa ikisi birlikte açık kalıyor. Sığmıyorsa ana model, uzman çalışırken geçici olarak kapatılıyor ve iş
+  bitince yeniden yükleniyor.
+- Otomatik seçim: ana model hızlı bir MoE model ise (ör. Qwen4-35B-A3B, Gemma 4 26B-A4B), diskteki büyük yoğun
+  modellerden uzman seçiliyor. Önce kendi hızlandırma katmanı olanlara, sonra büyüklüğe bakılıyor; bu bilgisayarda
+  Huihui-Qwen3.8-27B Q8 seçiliyor. Ana model zaten büyük yoğun bir modelse uzman kullanılmıyor.
+- Ana model yoğun bir modelse ve diskte hızlı bir MoE model varsa FerIDE bu düzeni bir kez öneriyor ("Evet, kullan").
+- Ayarlar > Model: orkestratör, uzman model (Otomatik / Kapalı / seçilen model), uzmanın düşünce seviyesi, uzmanın
+  boşta kapanma süresi ve uzmanın durumu. Uzman yüklüyken durum çubuğunda "Uzman hazır" yazıyor.
+- Uzman sohbeti görmüyor; orkestratör işi ona tek başına anlaşılır biçimde yazıyor. Uzman yüklenemezse orkestratör
+  işi kendisi yapıyor.
+- Ajan, ana modelin sunucusu gibi uzman modelin sunucusunu da kapatamıyor.
+
+**Düşünce seviyesi (aç/kapa yerine)**
+
+- Mesaj kutusunun altındaki "Düşünme" anahtarının yerine düşünce seviyesi seçiliyor: En az (düşünmeden), Düşük,
+  Orta, Yüksek, Çok yüksek, En yüksek. Seviyeler yaklaşık şu kadar düşünüyor: Düşük 1 bin, Orta 4 bin, Yüksek 8 bin,
+  Çok yüksek 16 bin token, En yüksek sınırsız.
+- Ayarlar > Model'de düşünme bütçesi de seçilebiliyor: Otomatik (seviyeye göre), Sınırsız, 1.000, 5.000 ya da
+  10.000 token.
+- Mesajda istenince yalnızca o yanıt için düşünme süresi değişiyor: "hızlı cevap ver" az, "derin düşün" ya da
+  "dikkatlice düşün" çok, "maksimum doğruluk" sınırsız düşündürüyor. "Derin düşünmene gerek yok" gibi olumsuz
+  cümleler derin düşünme isteği sayılmıyor.
+- Canlı sesli sohbette model, ayrıca istenmedikçe en fazla 1 bin token düşünüyor; sesli yanıt gecikmiyor.
+- Düşünme sınırı değişince sohbet yeniden işlenmiyor: model aynı talimatı alıyor, yalnızca düşünme süresi
+  değişiyor. Şablonu destekleyen modellerde (ör. Qwen3.8) seviye şablona da bildiriliyor. Seviyeyi değiştirmek
+  sohbeti bir kez yeniden işletebilir.
+- Yeni sesli komutlar: "düşünce seviyesini yüksek yap", "düşünce seviyesini artır" ve "düşünce seviyesini düşür".
+  "Düşünmeyi aç" Orta'ya çıkarıyor, "düşünmeyi kapat" En az yapıyor.
+- Eski "Düşünme" ayarı korunuyor: bir seviye seçilene kadar açıksa En yüksek, kapalıysa En az sayılıyor.
+
+**Hızlandırma: MTP (çok token tahmini)**
+
+- Kendi tahmin katmanını taşıyan modeller (ör. Qwen 3.5 ve sonrası, Huihui-Qwen3.8-27B) bu katmanla çalışıyor:
+  model sonraki birkaç kelimeyi önceden tahmin edip tek adımda doğruluyor. Ek indirme gerekmiyor, yanıtlar
+  değişmiyor, yaklaşık 2,5 GB ek bellek kullanılıyor. Bu bilgisayarda ölçülen hızlar (saniyede token):
+  - Huihui-Qwen3.8-27B Q4: 11-12'den 16,5-25'e.
+  - Huihui-Qwen3.8-27B Q8: 6'dan 8,5-10'a.
+- Ayarlar > Model > Hızlandırma: Otomatik ya da Kapalı. Model MTP ile açılamazsa FerIDE onu MTP'siz yeniden
+  başlatıyor. Model Merkezi'nin planı MTP'nin belleğini de hesaba katıyor.
+- Ayrı, küçük bir "taslak model" ile hızlandırma denendi ve eklenmedi:
+  - Gemma 4 31B, Gemma 4 12B taslakla saniyede 11 yerine 7,6-8,2 token üretti (daha yavaş, 13,5 GB fazla bellek).
+  - Qwen modelleri Gemma taslağıyla hiç çalışmıyor (sözcük dağarcıkları farklı).
+
+**Açılamayan model için yanlış "dosya bozuk" uyarısı düzeltildi**
+
+- Kurulu llama.cpp'nin tanımadığı yeni bir model (ör. Qwen4-35B-A3B, "unknown pre-tokenizer type: 'qwen4'")
+  açılamayınca FerIDE "dosya eksik inmiş, bozuk" diyordu, oysa dosya sağlamdı. Artık "Model dosyası sağlam:
+  silmeyin. Ayarlar > Kurulum'dan llama.cpp'yi güncelleyin" diyor. Tanınmayan model mimarisinde de aynısı geçerli.
+
+**Sohbette ses düğmeleri**
+
+- Her yanıtın altında bir hoparlör düğmesi var: yanıtı Türkçe sesli okuyor, okurken basınca susuyor. Mesaj
+  kutusundaki mikrofon düğmesi önceden de vardı.
+
+**Canlı sohbeti sesle kapatma**
+
+- "Kapat", "canlı oturum modunu kapat", "sesli sohbeti kapatır mısın", "canlı moddan çık", "sesli sohbeti bitir",
+  "bu kadar yeter", "görüşürüz" gibi sözlerle canlı sohbet kapanıyor: Feride "Görüşürüz." deyip yeniden "Hey Feride"
+  beklemesine dönüyor. Eskiden "canlı oturum modunu kapat" modele gidiyor, model de kapatamadığı hâlde
+  "kapatıyorum" diyordu.
+- Konuşma tanıma küçük duyma hataları yapsa da kapatma anlaşılıyor ("İkânlı oturu modunu kapat" gibi). "Tarayıcıyı
+  kapat", "dosyayı kapat", "oyunu kapat" gibi istekler eskisi gibi ajana gidiyor.
+- Feride düşünürken ya da bir görev sürerken de kapatılabiliyor; kapandıktan sonra gelen yanıt sesli okunmuyor,
+  sohbette yazılı olarak duruyor.
+- Model artık canlı sohbeti kapattığını söylemiyor; kapatmak isteyene "kapat" ya da "görüşürüz" demesini öneriyor.
+
+**Yanıt gecikince haber verme**
+
+- Yanıt 5 saniyeden uzun sürerse Feride sessiz kalmıyor, "Bir saniye, düşünüyorum." diyor. Uzun bir sohbet geçmişi
+  işleniyorsa ne kadar süreceğini söylüyor ("Sohbet geçmişini hazırlıyorum, yaklaşık 2 dakika sürecek."); model
+  yükleniyorsa "Model yükleniyor, biraz sürecek." diyor.
+- Canlı sohbet ekranında ilerleme görünüyor: "Sohbet geçmişi hazırlanıyor: %40, ~1 dk 10 sn kaldı".
+- Model değiştirildikten ya da yeniden yüklendikten sonra, canlı sohbet son 15 dakikada kullanıldıysa sohbet geçmişi
+  hemen önceden işleniyor; ilk sesli soruda bekleme kısalıyor.
+
+**Sesli ve yazılı mesajlar arasında geçince uzun bekleme giderildi**
+
+- Sesli bir mesajdan sonra yazınca (ya da tersi) Feride'nin sistem talimatı değişiyordu; yerel model bu yüzden
+  sohbetin büyük kısmını baştan işliyordu. Büyük bir modelde (ör. 27B, Q8) bu her geçişte 1-1,5 dakika sürüyordu.
+  Artık talimat sesli ve yazılı turlarda aynı; sesli mesajlar modele "[sesli]" işaretiyle gidiyor.
+- Görev sürerken söylenen ya da yazılan ek talimatlar sonraki turlarda da modele aynı biçimde gidiyor; sohbet o
+  noktadan sonra yeniden işlenmiyor. Yanıtsız kalan bir turdan sonraki mesaj için de aynısı geçerli.
+- Sohbet sürerken hafızaya kaydedilen yeni bilgiler o sohbetin talimatını değiştirmiyor (değiştirseydi sohbetin
+  tamamı yeniden işlenirdi); yeni sohbetlerde geçerli oluyor. Söylenenler zaten o sohbetin içinde.
+- Bu sürüme geçtikten sonra eski bir sohbette ilk yanıt, talimat değiştiği için bir kez uzun sürebilir.
+
+**Sesle model değiştirme**
+
+- Model adındaki sayılar sözle söylenince de anlaşılıyor: "Gemma yirmi altı modeline geç", "Gemma otuz bir modeline
+  geç" (eskiden yanlış modeli seçebiliyordu). Aynı modelin birden çok sürümü varsa daha kaliteli olanı (ör. Q8)
+  seçiliyor.
+
+**Model başka bir işle meşgulken sesli soru**
+
+- Yerel model aynı anda tek bir istek işliyor. Başka bir sohbette uzun bir iş sürerken sorulan sesli soru eskiden
+  sessizce sırada bekliyordu: Feride soruyu anlıyor, ekranda "Düşünüyor…" yazıyor ama dakikalarca yanıt vermiyordu.
+  Artık hangi işin sürdüğünü ve yaklaşık ne kadar kaldığını söylüyor: "Şu an "Qwen 4'ü indir" sohbetindeki bir iş
+  sürüyor, yaklaşık 2 dakika sürecek. O bitince yanıtlayacağım. Beklemek istemezsen "diğer işi durdur" de." Canlı
+  sohbet ekranında da yazıyor.
+- Yeni sesli komut: "diğer işi durdur" (ya da "öbür sohbeti durdur", "arkadaki işi iptal et"). Öteki sohbetlerdeki
+  görevler, hazırlıklar ve Claude Code'dan gelen sorular durur; sesli soru hemen yanıtlanır.
+- Canlı sohbet sürerken model ona ayrılıyor. Öteki sohbetlerdeki görevler, Telegram mesajları, zamanlanmış görevler
+  ve Claude Code'dan gelen sorular, son sesli konuşmadan 45 saniye sonrasına kadar modele yeni istek göndermiyor;
+  sonra kaldıkları yerden devam ediyor. Bekleyen görevin ekranında "Sesli sohbet sürüyor…" yazıyor.
+- Model bir isteği işlerken bağlamı otomatik büyütmek ya da küçültmek için artık yeniden başlatılmıyor. Eskiden bağlam
+  küçültülürken model yeniden başlıyor, o sırada hazırlanan iş boşa gidiyordu. Bağlam, sesli sohbet sürerken ve
+  büyütülmesini gerektiren sohbet son 10 dakikada kullanıldıysa küçültülmüyor.
+- Ekran kartı modelle meşgulken konuşma tanıma 50 saniyeye kadar uzayabiliyordu. Artık ekran kartı birkaç saniyede
+  yanıt vermezse işlemcideki konuşma tanıma motoru devreye giriyor, önce biten kullanılıyor ve sonraki bir dakika
+  konuşmalar işlemcide çevriliyor. Denemede ekran kartı meşgulken ilk cümle 60 yerine 19 saniyede, sonrakiler
+  5 saniyede anlaşıldı.
+- Uzun konuşmalarda canlı sohbet, sözün bitip bitmediğini anlamak için sesi daha seyrek yeniden çeviriyor; konuşma
+  tanıma kendi isteklerinin arkasında beklemiyor.
+
+**Geliştirme**
+
+- Sesli komut testleri: `node scripts/voicecmd_test.mjs`.
+- Yerel modele giden istekler izleniyor (`crates/feride-core/src/flights.rs`): otomatik bağlam değişikliği yalnızca
+  süren istek yokken yapılıyor; sesli tur başka bir isteği bekliyorsa `status` olayı `busy` bilgisini taşıyor. Yeni
+  RPC: `chat.stop_others`.
+- Orkestratör + uzman: `Core::expert` (ikinci `LlamaManager`, olayları `expert.status` / `expert.log`),
+  `Core::expert_llm`, `agent::run_expert`. Yeni RPC'ler: `expert.status`, `expert.stop`, `expert.suggest`;
+  `models.list` uzman bilgisini de döndürüyor.
+- Düşünme: `agent/thinking.rs` her tur için seviyeyi ve bütçeyi belirliyor. llama-server'a giden istekte
+  `chat_template_kwargs.enable_thinking` gidiyor; şablon destekliyorsa `reasoning_effort` de ekleniyor.
+  `thinking_budget_tokens` düşünme sınırını, `reasoning_budget_message` de bütçe dolunca yazılan cümleyi taşıyor.
+  Şablonun düşünme seviyeleri ve etiketleri GGUF'tan okunuyor (`feride.reasoning_efforts`, `feride.thinking_tags`).
+- MTP: llama-server `--spec-type draft-mtp`'yi destekliyorsa ve modelde MTP katmanı varsa kullanılıyor.
+- Yeni ayarlar: `agent.thinking_level`, `agent.thinking_budget`, `model.speculative`, `[expert]` (`mode`, `model`,
+  `level`, `idle_minutes`).
+
 ## v5.4.32 beta — "Hey Feride", Telegram'dan görev verme ve zamanlanmış görevler
 
 **"Hey Feride"**

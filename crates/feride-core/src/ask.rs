@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::Core;
@@ -80,10 +80,38 @@ pub async fn ask(core: &Arc<Core>, req: AskRequest, cancel: &CancellationToken) 
              küçük dosya verin; büyük işler için feride_gorev kullanın (ajan dosyaları parça parça okur)."
         );
     }
+    // Yerel model tek isteği sırayla işler: canlı sesli sohbet sürerken soru bekler (sesli sohbet öncelikli). İstek
+    // süren iş olarak kaydedilir; sesli sohbette "diğer işi durdur" denirse kesilir.
+    let cancel = &cancel.child_token();
+    let flight = if llm.is_local() {
+        let mut told = false;
+        while core.voice_reserved("") {
+            if !told {
+                status("sesli sohbet sürüyor; soru sesli sohbet bitince yanıtlanacak".into());
+                told = true;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = cancel.cancelled() => bail!("İptal edildi."),
+            }
+        }
+        Some(core.flights.begin(crate::flights::ASK, false, Some(cancel.clone())))
+    } else {
+        None
+    };
     let started = Instant::now();
-    let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking: req.thinking, anti_repeat: 0 };
-    let mut sink = |_d: Delta| {};
+    // "dusunme": sınırsız düşün; yoksa düşünmeden (şablon seviyesi ana sohbetinkiyle aynı).
+    let level = core.settings().agent.level();
+    let thinking = crate::llm::Thinking { level, budget: if req.thinking { -1 } else { 0 } };
+    let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking, anti_repeat: 0 };
+    // İlerleme kayda geçer: sesli soru beklerken kalan süre söylenebilsin.
+    let mut sink = |d: Delta| {
+        if let (Delta::Progress { pct, eta, .. }, Some(f)) = (&d, &flight) {
+            f.progress(*pct, *eta);
+        }
+    };
     let t = llm.complete(&messages, &opts, cancel, &mut sink).await.map_err(|e| anyhow!(e.to_string()))?;
+    drop(flight);
     let truncated = t.finish_reason.as_deref() == Some("length");
     let text = match (t.content.trim(), t.reasoning.trim()) {
         ("", "") => bail!("Model boş yanıt döndürdü."),

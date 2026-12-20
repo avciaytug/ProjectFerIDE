@@ -40,12 +40,18 @@ Windows, Linux ve macOS'ta aynı davranış.
   Tarayıcıda ajan şifre, kart ve doğrulama kodu yazamaz; ödeme, satın alma, gönderme gibi geri dönüşü olmayabilecek
   işlemler her modda onayınıza gelir.
 - **Model Merkezi:** bellek-farkında başlatma planı (GPU / GPU+RAM / MoE uzmanları RAM'de / CPU), Hugging Face'ten
-  devam ettirilebilir ve doğrulanmış indirme, görsel adaptörü (mmproj) eşleştirme.
+  devam ettirilebilir ve doğrulanmış indirme, görsel adaptörü (mmproj) eşleştirme. Kendi tahmin katmanı (MTP) olan
+  modeller bu katmanla daha hızlı çalışır (ör. Qwen3.8 27B saniyede 11 yerine 16-25 token).
+- **Orkestratör ve uzman model:** hızlı ana model (ör. Qwen4-35B-A3B, Gemma 4 26B-A4B) sohbeti, notları,
+  yapılacaklar listesini ve yönlendirmeyi yapar; derin kod, matematik, bilim ve siber güvenlik işlerini gerektiğinde
+  yüklenen güçlü bir uzman modele (ör. Huihui-Qwen3.8-27B) verir. Ayarlar → Model.
 - **Uzun görevler:** bağlam dolunca görev durmaz. "Otomatik" bağlam bellek yettikçe modelin sınırına kadar büyür
   (ör. 128K → 256K) ve yeni sohbette küçülür; büyüyemezse eski konuşma görevin ortasında da kısaltılır ya da modelin
   yazdığı bir çalışma özetiyle değiştirilir. Sohbet geçmişi silinmez.
 - **IDE:** gezgin, git durumu, CodeMirror düzenleyici, gerçek terminal, model günlüğü.
-- **Sohbet:** mesaj kutusunun altında düşünme aç/kapat ve model seçici; her yanıtta girdi/çıktı tokenları ve token/sn.
+- **Sohbet:** mesaj kutusunun altında düşünce seviyesi (En az → En yüksek; ayrıca düşünme bütçesi) ve model seçici;
+  "hızlı cevap ver", "derin düşün", "maksimum doğruluk" o yanıtın düşünme süresini değiştirir. Her yanıtta girdi/çıktı
+  tokenları, token/sn ve sesli okuma düğmesi.
 - **Canlı sesli sohbet (isteğe bağlı):** Gemini Live benzeri, araya girilebilen, tamamen yerel sesli konuşma
   (`Ctrl+Shift+V`). Whisper ile sesle yazma, Türkçe sesli yanıt (Feride — Ahenk Cep; erkek ses — Piper DFKI).
 
@@ -123,7 +129,7 @@ kendisiyle de yapılabilir: `feride install --yes --dir D:\FerIDE --data D:\FerI
    bir depo seçin → genellikle **Q4_K_M** dosyasını indirin → **Başlat**. FerIDE belleği ölçer ve modeli GPU'ya,
    GPU + RAM'e ya da işlemciye kendisi yerleştirir. Kabaca: 16 GB RAM → 4–8B modeller, 32 GB → 14B ya da 30B-A3B
    (MoE), 64 GB ve üstü → daha büyük modeller.
-3. Sağdaki panelden **Feride ile yazışın**. Mesaj kutusunun altından düşünmeyi açıp kapatabilir, model ve izin modu
+3. Sağdaki panelden **Feride ile yazışın**. Mesaj kutusunun altından düşünce seviyesini, modeli ve izin modunu
    seçebilirsiniz.
 4. **Sesli sohbet (isteğe bağlı):** Ayarlar → Ses → **Kur** (~4,4 GB; konuşma tanıma, Feride'nin sesi). Ardından
    mesaj kutusundaki **Canlı** düğmesi ya da `Ctrl+Shift+V`.

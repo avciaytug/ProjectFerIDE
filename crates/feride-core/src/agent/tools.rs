@@ -232,6 +232,26 @@ pub fn builtin_specs(explore: bool, can_spawn: bool, docs: bool) -> Vec<Value> {
     v
 }
 
+/// Orkestratör + uzman: zor işi uzman modele verme aracı (yalnızca uzman model varsa ana ajanda).
+pub fn expert_spec() -> Value {
+    spec(
+        "uzmana_danis",
+        "Zor bir işi uzman modele verir: derin kod mühendisliği (karmaşık hata ayıklama, mimari, algoritma, büyük \
+         değişiklik), ileri matematik, bilim ve siber güvenlik. Uzman ayrı, daha güçlü ama daha yavaş bir modeldir ve \
+         sohbeti görmez: görevi tek başına anlaşılır yaz, ilgili dosya yollarını ve beklenen sonucu belirt. Uzman dosyaları \
+         okuyup düzenleyebilir, komut çalıştırabilir; sonunda rapor döner. seviye uzmanın ne kadar düşüneceğidir: basit iş \
+         dusuk/orta, zor iş yuksek/cok_yuksek, kritik doğruluk en_yuksek.",
+        obj(
+            json!({
+                "gorev": {"type": "string", "description": "Uzmanın yapacağı iş: tek başına anlaşılır, dosya yolları ve beklenen sonuçla"},
+                "alan": {"type": "string", "enum": ["kod", "matematik", "bilim", "guvenlik", "genel"]},
+                "seviye": {"type": "string", "enum": ["dusuk", "orta", "yuksek", "cok_yuksek", "en_yuksek"]}
+            }),
+            &["gorev"],
+        ),
+    )
+}
+
 pub fn resolve_path(ctx: &ToolCtx, raw: &str) -> PathBuf {
     let raw = raw.trim().trim_matches('"');
     let p = crate::paths::expand_tilde(raw, &ctx.core.paths.home);
@@ -339,6 +359,7 @@ pub fn assess(ctx: &ToolCtx, name: &str, a: &Value) -> Assessment {
             }
         }
         "spawn_agent" => asm.summary = format!("Alt ajan: {}", truncate_end(s(a, "task"), 160)),
+        "uzmana_danis" => asm.summary = format!("Uzman: {}", truncate_end(s(a, "gorev"), 160)),
         "todo_write" => asm.summary = "Yapılacaklar listesi".into(),
         "remember" => asm.summary = format!("Hatırla: {}", truncate_end(s(a, "content"), 120)),
         "recall" => asm.summary = format!("Hafızada ara: {}", s(a, "query")),
@@ -587,6 +608,7 @@ pub async fn execute(ctx: &ToolCtx, name: &str, a: &Value) -> ToolResult {
         "read_document" => return read_document(ctx, a).await,
         "edit_document" => return edit_document(ctx, a).await,
         "spawn_agent" => return super::run_subagent(ctx, s(a, "task"), s(a, "mode") != "general").await,
+        "uzmana_danis" => return super::run_expert(ctx, s(a, "gorev"), s(a, "alan"), s(a, "seviye")).await,
         n if n.starts_with("mcp__") => {
             return match ctx.core.mcp.call(n, a.clone()).await {
                 Ok((text, is_err)) => {
@@ -806,7 +828,10 @@ fn own_process_kill(ctx: &ToolCtx, command: &str, cwd: &Path) -> Option<&'static
             }
         }
     }
-    super::permissions::kills_own_processes(&text, ctx.core.llama.server_pid(), ctx.core.llama.status().port, std::process::id())
+    // Ana model sunucusu da uzman model sunucusu da korunur (orkestratör + uzman).
+    let app = std::process::id();
+    super::permissions::kills_own_processes(&text, ctx.core.llama.server_pid(), ctx.core.llama.status().port, app)
+        .or_else(|| super::permissions::kills_own_processes(&text, ctx.core.expert.server_pid(), ctx.core.expert.status().port, app))
 }
 
 async fn run_command(ctx: &ToolCtx, a: &Value) -> ToolResult {
@@ -828,8 +853,9 @@ async fn run_command(ctx: &ToolCtx, a: &Value) -> ToolResult {
     }
     // FerIDE'yi ya da ajanın kendi model sunucusunu kapatacak komut çalıştırılmaz (konuşma kopardı).
     if let Some(why) = own_process_kill(ctx, command, &cwd) {
-        let pid = ctx.core.llama.server_pid();
-        let port = ctx.core.llama.status().port;
+        let server = if ctx.expert { &ctx.core.expert } else { &ctx.core.llama };
+        let pid = server.server_pid();
+        let port = server.status().port;
         return ToolResult::err(format!(
             "Bu komut çalıştırılmadı: {why}. Seni çalıştıran FerIDE model sunucusu da kapanır ve konuşma kopardı{}. \
              Başka bir llama-server'ı kapatman gerekiyorsa yalnızca onun PID'ini ver (Stop-Process -Id <PID> ya da \

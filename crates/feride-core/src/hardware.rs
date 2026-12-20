@@ -210,6 +210,10 @@ pub async fn llama_flags(paths: &Paths, server: &Path) -> BTreeSet<String> {
     if help.contains("'all'") {
         flags.insert("ngl-all".into());
     }
+    // `--spec-type draft-mtp`: modelin kendi MTP katmanıyla hızlandırma (b12478 ve sonrası).
+    if help.contains("draft-mtp") {
+        flags.insert("spec-mtp".into());
+    }
     if flags.len() > 20 {
         flags
     } else {

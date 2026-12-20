@@ -149,21 +149,63 @@ pub fn elide_browser(messages: &mut [Value]) {
     }
 }
 
+/// Sesli söylenen kullanıcı mesajının modele giden başı (bkz. sistem isteminin "SESLİ SOHBET" bölümü).
+pub const VOICE_MARK: &str = "[sesli] ";
+/// Görev sürerken gelen kullanıcı mesajının modele giden sonu.
+pub const STEER_NOTE: &str = "\n\n(Bunu görev sürerken yazdım; önceliklidir. Yaptığın işi buna göre değiştir, gerekirse durdur.)";
+
+/// Sohbet dosyasındaki bir kaydın modele giden biçimi. Dosyada yalnızca işaretler tutulur (`voice`: sesli söylendi,
+/// `steer`: görev sürerken geldi); modele hem görev sırasında hem sonraki turlarda bu işlevin kurduğu aynı metin gider.
+/// Böylece istem turdan tura yalnızca sonuna eklenerek büyür ve yerel sunucunun önbelleği (KV) geçerli kalır; metin
+/// değişseydi model sohbetin o noktadan sonrasını her turda baştan işlerdi. Arayüze özel alanlar atılır.
+pub fn model_message(m: &Value) -> Value {
+    let mut out = m.clone();
+    let (voice, steer) = (m["voice"] == true, m["steer"] == true);
+    if m["role"] == "user" && (voice || steer) {
+        let head = if voice { VOICE_MARK } else { "" };
+        let tail = if steer { STEER_NOTE } else { "" };
+        out["content"] = match &m["content"] {
+            Value::Array(parts) => {
+                let mut parts = parts.clone();
+                match parts.iter_mut().find(|p| p["type"] == "text") {
+                    Some(t) => t["text"] = json!(format!("{head}{}", t["text"].as_str().unwrap_or(""))),
+                    None if voice => parts.insert(0, json!({"type": "text", "text": head.trim_end()})),
+                    None => {}
+                }
+                if steer {
+                    parts.push(json!({"type": "text", "text": tail.trim_start()}));
+                }
+                Value::Array(parts)
+            }
+            c => json!(format!("{head}{}{tail}", content_text(c))),
+        };
+    }
+    if let Some(o) = out.as_object_mut() {
+        for k in ["reasoning", "usage", "voice", "auto", "steer"] {
+            o.remove(k);
+        }
+    }
+    out
+}
+
 /// Sohbet dosyasındaki kayıtlardan modele gidecek geçmiş: son `compaction` kaydının sakladığı mesajlar + ondan sonra
-/// eklenenler. Arayüze özel alanlar (düşünce, kullanım, ses ve otomatik mesaj işaretleri) ve notlar atılır.
+/// eklenenler, görev sırasında modele gittikleri biçimde ([`model_message`]; art arda kullanıcı mesajları [`push_user`]
+/// gibi birleştirilir). Notlar ve arayüze özel alanlar atılır.
 pub fn model_view(history: Vec<Value>) -> Vec<Value> {
     let start = history.iter().rposition(|m| m["role"] == "compaction" && m["messages"].is_array());
-    let mut out: Vec<Value> = match start {
+    let mut rows: Vec<Value> = match start {
         Some(j) => history[j]["messages"].as_array().cloned().unwrap_or_default(),
         None => vec![],
     };
     let skip = start.map(|j| j + 1).unwrap_or(0);
-    out.extend(history.into_iter().skip(skip).filter(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool"))));
-    for m in out.iter_mut() {
-        if let Some(o) = m.as_object_mut() {
-            for k in ["reasoning", "usage", "voice", "auto"] {
-                o.remove(k);
-            }
+    rows.extend(history.into_iter().skip(skip).filter(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool"))));
+    let mut out = Vec::with_capacity(rows.len());
+    for m in &rows {
+        let m = model_message(m);
+        if m["role"] == "user" {
+            push_user(&mut out, m);
+        } else {
+            out.push(m);
         }
     }
     answer_dangling_calls(out)
@@ -265,7 +307,8 @@ pub struct CompactInput<'a> {
     pub n_ctx: i64,
     /// Ana döngünün kullandığı araç tanımları (özet isteği aynı öneki gönderip sunucu önbelleğini kullanabilsin diye).
     pub tools: &'a [Value],
-    pub thinking: bool,
+    /// Ana döngünün düşünme ayarı: özet isteği aynı şablon seviyesini göndermeli (istem öneki aynı kalsın).
+    pub thinking: crate::llm::Thinking,
     /// Ajanın güncel yapılacaklar listesi (özete eklenir).
     pub todos: String,
     /// Sunucu bağlamın aşıldığını bildirdi: özet, sığmayan istemle değil ayrı bir istekle yazılır.
@@ -494,7 +537,7 @@ async fn generate(
                 chars += r.len();
                 thinking = true;
             }
-            Delta::Status(s) => {
+            Delta::Status(s) | Delta::Progress { text: s, .. } => {
                 on_status(s);
                 return;
             }
@@ -592,7 +635,9 @@ pub async fn compact(
         // talimat işlenir. Araçlar ve düşünme ayarı ana döngüyle aynı olmalı ki istem öneki değişmesin.
         let mut req = messages.clone();
         req.push(json!({"role": "user", "content": SUMMARY_INSTRUCTION}));
-        let opts = CompleteOptions { tools: inp.tools, temperature: 0.3, max_tokens: room.min(8192) as u32, thinking: inp.thinking, anti_repeat: 0 };
+        // Özet için uzun düşünmeye gerek yok: bütçe en fazla 2048 (düşünme kapalıysa kapalı kalır).
+        let thinking = crate::llm::Thinking { budget: if inp.thinking.thinks() { 2048 } else { 0 }, ..inp.thinking };
+        let opts = CompleteOptions { tools: inp.tools, temperature: 0.3, max_tokens: room.min(8192) as u32, thinking, anti_repeat: 0 };
         match generate(llm, &req, &opts, cancel, on_status).await {
             Ok(s) => summary = s,
             Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
@@ -607,7 +652,7 @@ pub async fn compact(
             json!({"role": "system", "content": SUMMARIZER_SYSTEM}),
             json!({"role": "user", "content": format!("{}\n\nÖzetlenecek oturum:\n\n{}", SUMMARY_INSTRUCTION, transcript(&messages[1..tail_start], max_chars.min(400_000)))}),
         ];
-        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens: 4096, thinking: false, anti_repeat: 0 };
+        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens: 4096, thinking: inp.thinking.quiet(), anti_repeat: 0 };
         match generate(llm, &req, &opts, cancel, on_status).await {
             Ok(s) => summary = s,
             Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
@@ -755,7 +800,7 @@ mod tests {
         let before = meter.tokens(&m, 0);
         assert!(before > n_ctx - out_reserve(n_ctx), "test sohbeti bağlamı aşmalı: {before}");
         let llm = LlmClient::new("http://127.0.0.1:9/v1", "yok", None);
-        let inp = CompactInput { n_ctx, tools: &[], thinking: false, todos: String::new(), overflow: false };
+        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: String::new(), overflow: false };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let r = rt.block_on(compact(&mut m, &inp, &meter, &llm, &CancellationToken::new(), &|_| {})).unwrap().unwrap();
         assert_eq!(r.kind, "trim", "{r:?}");
@@ -782,7 +827,7 @@ mod tests {
         let n_ctx = 131072;
         let meter = Meter::default();
         let llm = LlmClient::new("http://127.0.0.1:9/v1", "yok", None);
-        let inp = CompactInput { n_ctx, tools: &[], thinking: false, todos: "- [ ] Aşama 3".into(), overflow: false };
+        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: "- [ ] Aşama 3".into(), overflow: false };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let r = rt.block_on(compact(&mut m, &inp, &meter, &llm, &CancellationToken::new(), &|_| {})).unwrap().unwrap();
         assert_eq!(r.kind, "summary");
@@ -813,6 +858,63 @@ mod tests {
         m.push(json!({"role": "assistant", "content": "yanıt"}));
         push_user(&mut m, json!({"role": "user", "content": "sonraki"}));
         assert_eq!(m.len(), 4);
+    }
+
+    #[test]
+    fn marks_survive_into_later_turns() {
+        // Sesli mesaj işaretlenir, görev sürerken gelen mesaja not eklenir; dosyadaki metin değişmez.
+        let voice = json!({"role": "user", "content": "nasılsın", "voice": true});
+        assert_eq!(model_message(&voice), json!({"role": "user", "content": "[sesli] nasılsın"}));
+        let steer = json!({"role": "user", "content": "sadece büyükler", "steer": true});
+        assert_eq!(model_message(&steer)["content"], format!("sadece büyükler{STEER_NOTE}"));
+        let both = model_message(&json!({"role": "user", "content": "dur", "voice": true, "steer": true}));
+        assert_eq!(both["content"], format!("[sesli] dur{STEER_NOTE}"));
+        let img = model_message(&json!({"role": "user", "voice": true, "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}));
+        assert_eq!(img["content"][0], json!({"type": "text", "text": "[sesli]"}));
+        // Asistan ve araç mesajlarına işaret eklenmez; arayüz alanları atılır.
+        let a = model_message(&json!({"role": "assistant", "content": "x", "voice": true, "reasoning": "d"}));
+        assert_eq!(a, json!({"role": "assistant", "content": "x"}));
+    }
+
+    #[test]
+    fn later_turns_see_the_same_prompt_prefix() {
+        // Görev sırasında modele giden mesajlar, sonraki turda sohbet dosyasından kurulan geçmişin önekidir: aksi halde
+        // yerel sunucu sohbetin o noktadan sonrasını her turda baştan işler (yavaş modelde dakikalar).
+        let call = json!({"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}});
+        let mut file: Vec<Value> = vec![json!({"role": "user", "content": "selam"}), json!({"role": "assistant", "content": "merhaba"})];
+        // 1. tur sesli: kayıt dosyaya yazılır, modele model_message biçimi gider.
+        let mut live = model_view(file.clone());
+        let u = json!({"role": "user", "content": "dosyaya bak", "voice": true});
+        file.push(u.clone());
+        push_user(&mut live, model_message(&u));
+        let a = json!({"role": "assistant", "content": "", "tool_calls": [call]});
+        let t = json!({"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "içerik"});
+        for m in [&a, &t] {
+            file.push(m.clone());
+            live.push(m.clone());
+        }
+        // Görev sürerken iki ek talimat (biri sesli) gelir.
+        for s in [json!({"role": "user", "content": "kısa tut", "steer": true}), json!({"role": "user", "content": "acele et", "steer": true, "voice": true})] {
+            file.push(s.clone());
+            push_user(&mut live, model_message(&s));
+        }
+        let fin = json!({"role": "assistant", "content": "tamam", "reasoning": "düşündüm", "usage": {"tps": 7}});
+        file.push(fin.clone());
+        live.push(model_message(&fin));
+        // 2. tur: geçmiş dosyadan kurulur ve görev sırasında gidenle aynıdır.
+        let next = model_view(file.clone());
+        assert_eq!(next, live, "sonraki turun geçmişi görev sırasındakiyle aynı olmalı");
+        assert_eq!(next[2]["content"], "[sesli] dosyaya bak");
+        assert_eq!(next[5]["content"], format!("kısa tut{STEER_NOTE}\n\n[sesli] acele et{STEER_NOTE}"));
+        // Yanıtsız kalan tur (ör. durduruldu): sonraki mesaj görevde sondakine eklenir, dosyada ayrı kayıtlardır.
+        file.push(json!({"role": "user", "content": "yazılı soru"}));
+        let mut live = model_view(file.clone());
+        let u = json!({"role": "user", "content": "ikinci", "voice": true});
+        file.push(u.clone());
+        push_user(&mut live, model_message(&u));
+        let next = model_view(file);
+        assert_eq!(next, live);
+        assert_eq!(next.last().unwrap()["content"], "yazılı soru\n\n[sesli] ikinci");
     }
 
     #[test]

@@ -74,6 +74,15 @@ pub struct PlanInput<'a> {
     pub mmproj_bytes: i64,
     /// Kurulu llama-server'ın desteklediği seçenekler; boşsa güncel sürüm varsayılır.
     pub flags: &'a BTreeSet<String>,
+    /// Hızlandırma (MTP) açılacak: taslak bağlamı GPU'da ayrıca yer tutar (bkz. `mtp_bytes`).
+    pub mtp: bool,
+}
+
+/// MTP taslak bağlamının ek belleği: kelime dağarcığı genişliğinde bir toplu işlem çıktısı (vocab × 2048 × 4 bayt) ve
+/// küçük tamponlar. Ölçülen (Qwen 3.8 27B, 248K kelime, b12478 Vulkan): 16K ve 32K bağlamda ~2,5 GB.
+pub fn mtp_bytes(info: Option<&GgufInfo>) -> i64 {
+    let vocab = info.map(|i| i.vocab_size as i64).filter(|v| *v > 0).unwrap_or(152_064);
+    vocab * 2048 * 4 + 512 * MIB
 }
 
 /// Bir GPU yerleşimi adayı: bağlam, toplu işlem boyutu ve görsel adaptörün GPU'da olup olmadığı.
@@ -164,7 +173,7 @@ pub fn plan(inp: PlanInput) -> LaunchPlan {
 }
 
 fn place(inp: PlanInput) -> LaunchPlan {
-    let PlanInput { model_bytes, info, hw, mode, requested_ctx, mmproj_bytes, flags } = inp;
+    let PlanInput { model_bytes, info, hw, mode, requested_ctx, mmproj_bytes, flags, mtp } = inp;
     let has = |f: &str| flags.is_empty() || flags.contains(f);
     let no_mmap: Vec<String> = if has("--load-mode") {
         s(&["--load-mode", "none"])
@@ -234,6 +243,8 @@ fn place(inp: PlanInput) -> LaunchPlan {
         // masaüstü genellikle tümleşik GPU'da çalışır. 512 MiB – 2 GiB pay yeter.
         (512 * MIB).max((gpu_total as f64 * 0.06).round() as i64).min(2 * GIB)
     };
+    // MTP taslak bağlamı da GPU'da yer tutar; llama.cpp'nin `--fit`i onu hesaba katmaz: paya eklenir.
+    let reserve = reserve + if has_gpu && mtp { mtp_bytes(info) } else { 0 };
     let pay = if hw.unified_memory { "masaüstü payı" } else { "güvenlik payı" };
     let gpu_budget = if has_gpu { gpu_free - reserve } else { 0 };
     let is_vulkan = gpu.map(|g| g.is_vulkan()).unwrap_or(false);
@@ -742,6 +753,7 @@ mod tests {
             requested_ctx: req,
             mmproj_bytes: 0,
             flags,
+            mtp: false,
         })
     }
 
@@ -1053,7 +1065,7 @@ mod tests {
 
     fn pm(info: &GgufInfo, hw: &HardwareInfo, mode: ComputeMode, req: i64, mmproj: i64) -> LaunchPlan {
         let none = BTreeSet::new();
-        plan(PlanInput { model_bytes: info.weight_bytes as i64, info: Some(info), hw, mode, requested_ctx: req, mmproj_bytes: mmproj, flags: &none })
+        plan(PlanInput { model_bytes: info.weight_bytes as i64, info: Some(info), hw, mode, requested_ctx: req, mmproj_bytes: mmproj, flags: &none, mtp: false })
     }
 
     #[test]
@@ -1101,6 +1113,19 @@ mod tests {
         assert!(!r.can_start());
         let b = r.blocker.unwrap();
         assert!(b.contains("sığmıyor") && b.contains("bağlam önbelleği") && b.contains("güvenlik payı"), "{b}");
+    }
+
+    #[test]
+    fn mtp_draft_memory_is_kept_free() {
+        // MTP açılınca taslak bağlamının belleği (~2,5 GB, 248K kelimeli Qwen) paya eklenir; --fit onu bilmez.
+        let i = GgufInfo { vocab_size: 248_320, ..gemma4_iq2() };
+        let est = mtp_bytes(Some(&i));
+        assert!((2 * GIB..3 * GIB).contains(&est), "{est}");
+        let hw = rog_strix("CUDA0");
+        let none = BTreeSet::new();
+        let off = plan(PlanInput { model_bytes: i.weight_bytes as i64, info: Some(&i), hw: &hw, mode: ComputeMode::Auto, requested_ctx: 0, mmproj_bytes: 0, flags: &none, mtp: false });
+        let on = plan(PlanInput { model_bytes: i.weight_bytes as i64, info: Some(&i), hw: &hw, mode: ComputeMode::Auto, requested_ctx: 0, mmproj_bytes: 0, flags: &none, mtp: true });
+        assert!(on.ctx <= off.ctx, "MTP payı bağlamı büyütmemeli: {} > {}", on.ctx, off.ctx);
     }
 
     #[test]

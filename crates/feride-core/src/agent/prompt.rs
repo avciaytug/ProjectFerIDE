@@ -12,8 +12,10 @@ pub struct PromptInput<'a> {
     pub model_name: &'a str,
     pub subagent: bool,
     pub plan_mode: bool,
-    /// Canlı sesli sohbet: yanıt sesli okunacak.
-    pub voice: bool,
+    /// Hafıza bölümüne yalnızca bu ana (RFC 3339; oturumun başlangıcı) kadar kaydedilenler girer: sohbet sürerken
+    /// kaydedilen yeni bilgi sistem istemini değiştirip modelin tüm sohbeti baştan işlemesine yol açmasın (bu sohbette
+    /// söylenenler zaten geçmişte). `None`: hepsi.
+    pub memory_until: Option<&'a str>,
     /// Sohbeti FerIDE dışından başlatan kanal (ör. "telegram": kullanıcı telefondan yazıyor).
     pub origin: Option<&'a str>,
 }
@@ -109,13 +111,34 @@ pub fn build(inp: &PromptInput) -> String {
              İncele, araştır ve sonunda uygulanabilir, adım adım bir plan sun.\n\n",
         );
     }
-    if inp.voice {
-        p.push_str(
-            "# SESLİ SOHBET
-Kullanıcı seninle canlı sesli konuşuyor; mesajı konuşmadan yazıya çevrildi (küçük yazım              hataları olabilir) ve yanıtın sesli okunacak. Doğal konuşma diliyle, kısa yanıt ver (genelde 1-3 cümle).              Markdown başlığı, tablo, emoji ve uzun liste kullanma. Kod ya da uzun içerik gerekiyorsa dosyaya yaz veya              kısa bir kod bloğu göster; sesli olarak yalnızca ne yaptığını söyle. Bir işlem yapacaksan önce kısaca ne              yapacağını söyle. Sayıları ve kısaltmaları okunabilir yaz.
-
-",
-        );
+    if !inp.subagent {
+        // Her istekte bulunur (yalnızca sesli turlarda değil): sesli ve yazılı mesajlar arasında geçince sistem istemi
+        // değişseydi model tüm sohbeti baştan işlerdi (büyük modelde dakikalar sürer). Sesli mesajlar işaretlidir.
+        p.push_str(&format!(
+            "# SESLİ SOHBET\nKullanıcı seninle canlı sesli sohbette de konuşabilir. Başında \"{mark}\" olan kullanıcı \
+             mesajlarını sesli söyledi: konuşmadan yazıya çevrildi (küçük duyma hataları olabilir) ve bunlara verdiğin \
+             yanıt sesli okunur. Böyle bir mesaja doğal konuşma diliyle, kısa yanıt ver (genelde 1-3 cümle). Markdown \
+             başlığı, tablo, emoji ve uzun liste kullanma. Kod ya da uzun içerik gerekiyorsa dosyaya yaz veya kısa bir kod \
+             bloğu göster; sesli olarak yalnızca ne yaptığını söyle. Bir işlem yapacaksan önce kısaca ne yapacağını söyle. \
+             Sayıları ve kısaltmaları okunabilir yaz. İşaretsiz mesajlar yazılıdır; onlara her zamanki gibi yanıt ver. \
+             Yanıtlarında \"{mark}\" yazma. Canlı sohbeti sen açıp kapatamazsın: kullanıcı kapatmanı isterse kapattım \
+             deme; \"kapat\" ya da \"görüşürüz\" demesinin yeteceğini söyle.\n\n",
+            mark = super::context::VOICE_MARK.trim_end()
+        ));
+    }
+    if !inp.subagent {
+        if let Some(expert) = inp.core.expert_model() {
+            // Uzman seçimi önbellekli ve ayarlar değişmedikçe aynı: istem öneki her turda aynı kalır.
+            p.push_str(&format!(
+                "# ORKESTRATÖR VE UZMAN\nSen orkestratörsün: günlük sohbet, toplantı ve karar notları, kararları yapılacaklar \
+                 listesine (todo_write) dökmek ve işleri yönlendirmek sende. Derin kod mühendisliği (karmaşık hata ayıklama, \
+                 mimari, algoritma, büyük değişiklik), ileri matematik, bilim ve siber güvenlik gibi zor ve uzun işleri \
+                 uzmana_danis aracıyla uzman modele ({}) ver; görevi tek başına anlaşılır yaz ve seviye ile ne kadar \
+                 düşüneceğini seç. Basit soruları ve kısa işleri kendin yap; uzman daha yavaştır. Uzmanın raporunu \
+                 kullanıcıya kendi sözlerinle kısaca aktar.\n\n",
+                crate::gguf::base_name(&expert)
+            ));
+        }
     }
     if inp.origin == Some("telegram") && !inp.subagent {
         p.push_str(
@@ -138,9 +161,10 @@ Kullanıcı seninle canlı sesli konuşuyor; mesajı konuşmadan yazıya çevril
             p.push('\n');
         }
         if let Some(mem) = &inp.core.memory {
-            let prefs = mem.preferences(10);
-            // Arama, oturumun ilk mesajıyla yapılır (bkz. PromptInput::user_text): istem oturum boyunca sabit kalır.
-            let related = mem.search(inp.user_text, 6);
+            // Arama oturumun ilk mesajıyla yapılır (bkz. PromptInput::user_text) ve oturum başladıktan sonra kaydedilenler
+            // alınmaz (bkz. PromptInput::memory_until): istem oturum boyunca sabit kalır.
+            let prefs = mem.preferences_until(10, inp.memory_until);
+            let related = mem.search_until(inp.user_text, 6, inp.memory_until);
             if !prefs.is_empty() || !related.is_empty() {
                 p.push_str("# Hafıza (önceki konuşmalardan)\n");
                 for m in prefs.iter().chain(related.iter().filter(|r| !prefs.iter().any(|p| p.id == r.id))) {

@@ -436,6 +436,7 @@ pub fn step_summary(name: &str, args: &Value, ws: Option<&Path>) -> String {
         "fetch_url" => format!("sayfa oku {}", s("url")),
         "browser" => format!("tarayıcı {} {}", s("action"), s("url")),
         "spawn_agent" => format!("alt ajan: {}", s("task").lines().next().unwrap_or("")),
+        "uzmana_danis" => format!("uzman: {}", s("gorev").lines().next().unwrap_or("")),
         "todo_write" => "yapılacaklar listesi".to_string(),
         other => other.to_string(),
     };

@@ -120,6 +120,11 @@ impl MemoryStore {
 
     /// Tam metin arama; sorgudaki kelimeler VEYA ile birleştirilir (FTS sözdizimi kaçışlanır).
     pub fn search(&self, query: &str, limit: usize) -> Vec<Memory> {
+        self.search_until(query, limit, None)
+    }
+
+    /// [`Memory::search`] gibi; `until` (RFC 3339) verilirse yalnızca o ana kadar kaydedilenler.
+    pub fn search_until(&self, query: &str, limit: usize, until: Option<&str>) -> Vec<Memory> {
         let terms: Vec<String> = query
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| w.chars().count() >= 3)
@@ -133,11 +138,12 @@ impl MemoryStore {
         let c = self.conn.lock().unwrap();
         let Ok(mut st) = c.prepare(
             "SELECT m.id, m.kind, m.content, m.tags, m.created_at, m.use_count FROM memories_fts f
-             JOIN memories m ON m.id = f.rowid WHERE memories_fts MATCH ?1 ORDER BY bm25(memories_fts) LIMIT ?2",
+             JOIN memories m ON m.id = f.rowid WHERE memories_fts MATCH ?1 AND (?3 IS NULL OR m.created_at <= ?3)
+             ORDER BY bm25(memories_fts) LIMIT ?2",
         ) else {
             return vec![];
         };
-        let rows = st.query_map(params![q, limit as i64], row_to_memory);
+        let rows = st.query_map(params![q, limit as i64, until], row_to_memory);
         let v: Vec<Memory> = rows.map(|r| r.flatten().collect()).unwrap_or_default();
         for m in &v {
             let _ = c.execute("UPDATE memories SET use_count = use_count + 1 WHERE id = ?1", params![m.id]);
@@ -155,13 +161,19 @@ impl MemoryStore {
 
     /// Her istekte sistem talimatına eklenen kalıcı tercihler.
     pub fn preferences(&self, limit: usize) -> Vec<Memory> {
+        self.preferences_until(limit, None)
+    }
+
+    /// [`Memory::preferences`] gibi; `until` (RFC 3339) verilirse yalnızca o ana kadar kaydedilenler.
+    pub fn preferences_until(&self, limit: usize, until: Option<&str>) -> Vec<Memory> {
         let c = self.conn.lock().unwrap();
         let Ok(mut st) = c.prepare(
-            "SELECT id, kind, content, tags, created_at, use_count FROM memories WHERE kind = 'preference' ORDER BY id DESC LIMIT ?1",
+            "SELECT id, kind, content, tags, created_at, use_count FROM memories
+             WHERE kind = 'preference' AND (?2 IS NULL OR created_at <= ?2) ORDER BY id DESC LIMIT ?1",
         ) else {
             return vec![];
         };
-        st.query_map(params![limit as i64], row_to_memory).map(|r| r.flatten().collect()).unwrap_or_default()
+        st.query_map(params![limit as i64, until], row_to_memory).map(|r| r.flatten().collect()).unwrap_or_default()
     }
 
     pub fn delete(&self, id: i64) -> anyhow::Result<()> {
@@ -207,5 +219,31 @@ mod tests {
         assert!(m.search("rust", 5).is_empty());
         // FTS sözdizimi enjeksiyonu hata vermez.
         assert!(m.search("\"OR NEAR( * ", 5).is_empty());
+    }
+
+    #[test]
+    fn until_leaves_out_later_memories() {
+        // Sohbet sürerken kaydedilenler o sohbetin sistem istemine girmez (istem değişip sohbet baştan işlenmesin).
+        let dir = tempfile::tempdir().unwrap();
+        let m = MemoryStore::open(&dir.path().join("m.db")).unwrap();
+        m.add("preference", "Kullanıcı kısa yanıt istiyor", "").unwrap();
+        m.add("fact", "Kullanıcının kedisinin adı Pamuk", "").unwrap();
+        for (kind, content) in [("preference", "Kullanıcıya Aytuğ Bey diye hitap et"), ("fact", "Kedisi Pamuk üç yaşında")] {
+            m.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO memories(kind, content, tags, created_at) VALUES (?1, ?2, '', '2999-01-01T00:00:00+03:00')",
+                    params![kind, content],
+                )
+                .unwrap();
+        }
+        let until = Some("2998-12-31T23:59:59+03:00");
+        assert_eq!(m.preferences(10).len(), 2);
+        assert_eq!(m.preferences_until(10, until).len(), 1);
+        assert_eq!(m.search("Pamuk", 5).len(), 2);
+        let r = m.search_until("Pamuk", 5, until);
+        assert_eq!(r.len(), 1);
+        assert!(r[0].content.contains("adı Pamuk"));
     }
 }

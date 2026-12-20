@@ -7,6 +7,7 @@ pub mod config;
 pub mod core;
 pub mod deps;
 pub mod events;
+pub mod flights;
 pub mod fsops;
 pub mod gguf;
 pub mod hardware;
