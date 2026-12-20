@@ -236,8 +236,9 @@ pub fn builtin_specs(explore: bool, can_spawn: bool, docs: bool) -> Vec<Value> {
 pub fn expert_spec() -> Value {
     spec(
         "uzmana_danis",
-        "Zor bir işi uzman modele verir: derin kod mühendisliği (karmaşık hata ayıklama, mimari, algoritma, büyük \
-         değişiklik), ileri matematik, bilim ve siber güvenlik. Uzman ayrı, daha güçlü ama daha yavaş bir modeldir ve \
+        "Zor bir işi uzman modele verir: derin kod mühendisliği (karmaşık hata ayıklama, zor algoritma, büyük ve \
+         riskli değişiklik), yüksek doğruluk isteyen hesaplama ve matematik, bilimsel analiz, siber güvenlik. Kod mimarisi \
+         ve hızlı yazılım işleri sende kalır. Uzman ayrı, daha güçlü ama daha yavaş bir modeldir ve \
          sohbeti görmez: görevi tek başına anlaşılır yaz, ilgili dosya yollarını ve beklenen sonucu belirt. Uzman dosyaları \
          okuyup düzenleyebilir, komut çalıştırabilir; sonunda rapor döner. seviye uzmanın ne kadar düşüneceğidir: basit iş \
          dusuk/orta, zor iş yuksek/cok_yuksek, kritik doğruluk en_yuksek.",

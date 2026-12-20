@@ -5,9 +5,10 @@
 **Orkestratör ve uzman model**
 
 - FerIDE artık iki modeli birlikte kullanabiliyor. Hızlı ana model (orkestratör) günlük sohbeti, toplantı ve karar
-  notlarını, kararları yapılacaklar listesine dökmeyi ve işleri yönlendirmeyi yapıyor. Derin kod mühendisliği
-  (karmaşık hata ayıklama, mimari, algoritma, büyük değişiklik), ileri matematik, bilim ve siber güvenlik gibi zor
-  işleri yeni `uzmana_danis` aracıyla uzman modele veriyor. Uzman işi ayrı bir bağlamda yapıyor (dosya okuyup
+  notlarını, kararları yapılacaklar listesine dökmeyi, kod mimarisini, hızlı yazılım işlerini ve yönlendirmeyi
+  yapıyor. Derin kod mühendisliği (karmaşık hata ayıklama, zor algoritma, büyük ve riskli değişiklik), yüksek
+  doğruluk isteyen hesaplama ve matematik, bilimsel analiz ve siber güvenlik gibi zor işleri yeni `uzmana_danis`
+  aracıyla uzman modele veriyor. Uzman işi ayrı bir bağlamda yapıyor (dosya okuyup
   düzenleyebiliyor, komut çalıştırabiliyor) ve rapor döndürüyor; orkestratör sonucu size kendi sözleriyle aktarıyor.
 - Uzman yalnızca gerekince yükleniyor ve boşta kalınca kapanıyor (varsayılan 10 dakika). Ana modelin yanına
   sığıyorsa ikisi birlikte açık kalıyor. Sığmıyorsa ana model, uzman çalışırken geçici olarak kapatılıyor ve iş

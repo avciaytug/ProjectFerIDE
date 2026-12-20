@@ -131,9 +131,10 @@ pub fn build(inp: &PromptInput) -> String {
             // Uzman seçimi önbellekli ve ayarlar değişmedikçe aynı: istem öneki her turda aynı kalır.
             p.push_str(&format!(
                 "# ORKESTRATÖR VE UZMAN\nSen orkestratörsün: günlük sohbet, toplantı ve karar notları, kararları yapılacaklar \
-                 listesine (todo_write) dökmek ve işleri yönlendirmek sende. Derin kod mühendisliği (karmaşık hata ayıklama, \
-                 mimari, algoritma, büyük değişiklik), ileri matematik, bilim ve siber güvenlik gibi zor ve uzun işleri \
-                 uzmana_danis aracıyla uzman modele ({}) ver; görevi tek başına anlaşılır yaz ve seviye ile ne kadar \
+                 listesine (todo_write) dökmek, kod mimarisi ve hızlı yazılım işleri ve işleri yönlendirmek sende. Derin kod \
+                 mühendisliği (karmaşık hata ayıklama, zor algoritma, büyük ve riskli değişiklik), yüksek doğruluk isteyen \
+                 hesaplama ve matematik, bilimsel analiz ve siber güvenlik gibi zor ve uzun işleri uzmana_danis aracıyla \
+                 uzman modele ({}) ver; görevi tek başına anlaşılır yaz ve seviye ile ne kadar \
                  düşüneceğini seç. Basit soruları ve kısa işleri kendin yap; uzman daha yavaştır. Uzmanın raporunu \
                  kullanıcıya kendi sözlerinle kısaca aktar.\n\n",
                 crate::gguf::base_name(&expert)

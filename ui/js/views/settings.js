@@ -207,7 +207,7 @@ async function model(body) {
   orch.lastChild.remove();
   orch.append(...[
     h('div', { class: 'small muted', style: { marginBottom: '8px' } },
-      'Ana model (orkestratör) günlük sohbeti, toplantı ve karar notlarını, yapılacaklar listesini ve yönlendirmeyi yapar. Derin kod mühendisliği, matematik, bilim ve siber güvenlik gibi zor işleri uzman modele verir; uzman yalnızca gerekince yüklenir. '
+      'Ana model (orkestratör) günlük sohbeti, toplantı ve karar notlarını, yapılacaklar listesini, kod mimarisini ve yönlendirmeyi yapar. Derin kod mühendisliği, yüksek doğruluk isteyen hesaplama, bilim ve siber güvenlik gibi zor işleri uzman modele verir; uzman yalnızca gerekince yüklenir. '
       + 'En iyi düzen: orkestratör hızlı bir MoE model (ör. Qwen4-35B-A3B, Gemma 4 26B-A4B), uzman büyük yoğun bir model (ör. Huihui-Qwen3.8-27B).'),
     field('Orkestratör (ana model)', 'Model Merkezi\'nden ya da mesaj kutusunun altındaki model seçiciden değiştirilir.', h('div', { class: 'row' }, h('b', {}, mainName),
       h('button', { class: 'btn sm', onclick: () => import('./models.js').then((m) => m.open()) }, icon('cpu'), 'Model Merkezi'))),
