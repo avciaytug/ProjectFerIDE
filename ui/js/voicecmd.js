@@ -240,23 +240,31 @@ export function approvalAnswer(text) {
   return YES_CLEAR.test(w.join(' ')) || w.every((x) => YES_WORD.test(x) || YES_FILLER.test(x)) ? 'allow' : null;
 }
 
+const alike = (a, b) => a === b || (a.length >= 4 && b.length >= 4 && lev(a, b) <= (Math.min(a.length, b.length) >= 7 ? 2 : 1));
+
 /** Duyulan söz, az önce söylenenin (`said`) parçası mı: hoparlörden mikrofona kaçan kendi sesi (yankı)? */
 export function echoOf(heard, said) {
   const h = norm(heard).split(' ').filter(Boolean);
   const t = norm(said).split(' ').filter(Boolean);
   if (!h.length || !t.length) return false;
-  const same = (a, b) => a === b || (a.length >= 4 && b.length >= 4 && lev(a, b) <= (Math.min(a.length, b.length) >= 7 ? 2 : 1));
   // Kendi sesi araya girilmiş sayılınca susar: duyulan son sözcük yarım kalmış olabilir ("dinliyorum" → "din").
   const cut = (a, b) => a.length >= 3 && a.length <= 5 && b.length > a.length && a.slice(0, 3) === b.slice(0, 3);
   // En uzun ortak alt dizi (sözcük sırası korunur, araya giren yanlış duyulmuş sözcükler atlanır).
   let prev = new Array(t.length + 1).fill(0);
   h.forEach((x, i) => {
     const cur = [0];
-    const eq = (b) => same(x, b) || (i === h.length - 1 && cut(x, b));
+    const eq = (b) => alike(x, b) || (i === h.length - 1 && cut(x, b));
     for (let j = 1; j <= t.length; j++) cur[j] = eq(t[j - 1]) ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
     prev = cur;
   });
   return prev[t.length] >= Math.max(1, Math.ceil(h.length * 0.75));
+}
+
+/** Duyulan söz, söylenenin (`said`) son sözcükleri mi? İlk sözcüğün başı kesilmiş olabilir ("ağaç büyümüş" → "aç büyümüş"). */
+export function tailOf(heard, said) {
+  const h = norm(heard).split(' ').filter(Boolean);
+  const t = norm(said).split(' ').slice(-h.length);
+  return h.length > 0 && t.length === h.length && t.every((x, i) => alike(x, h[i]) || (i === 0 && x.endsWith(h[0])));
 }
 
 /** Kalan süre, seslendirmek için yuvarlanmış: 114 → "2 dakika", 75 → "1 buçuk dakika", 25 → "30 saniye". */

@@ -75,9 +75,11 @@ class Player {
     this.playing = it;
     it.rec = { at: T, end: 0, text: it.clip.text, clip: it.clip.keep, cut: false };
     sim.audio.push(it.rec);
+    const ms = 300 + it.clip.text.length * 55;
+    if (sim.echo) speak(it.clip.text, T + sim.echoLag, { who: 'feride', db: sim.echo, ms });
     it.start?.();
     this.onStart?.();
-    setTimeout(() => { if (this.playing !== it) return; it.rec.end = T; it.end?.(); this.next(); }, 300 + it.clip.text.length * 55);
+    setTimeout(() => { if (this.playing !== it) return; it.rec.end = T; it.end?.(); this.next(); }, ms);
   }
   stop() {
     this.gen++;
@@ -85,6 +87,7 @@ class Player {
     this.ducked = false;
     if (this.playing) { this.playing.rec.end = T; this.playing.rec.cut = true; }
     this.playing = null;
+    sim.track = sim.track.filter((s) => s.who !== 'feride');
   }
   duck(on) { if (on !== !!this.ducked) sim.ducks.push([Math.round(T), on]); this.ducked = on; }
   chime() { return 0; }
@@ -234,7 +237,7 @@ function reset(opt = {}) {
   sim = {
     track: [], log: [], audio: [], stt: [], toasts: [], answers: [], run: null, turn: 0, amends: 0, onFrame: null, muted: false, gpuBusy: false,
     sttMs: 120, ttsMs: 150, thinkMs: 600, tokenMs: 25, model: () => ({}), onlyMe: false, wake: false, probes: 0, ducks: [], mic: `mikrofon ${++mics}`,
-    introduced: [], introduceOk: true, enrolled: !!opt.onlyMe, ...opt,
+    introduced: [], introduceOk: true, enrolled: !!opt.onlyMe, echo: 0, echoLag: 60, ...opt,
   };
   Object.assign(S.settings.voice, { only_me: sim.onlyMe, wake_word: sim.wake });
 }
@@ -253,7 +256,9 @@ async function advance(ms) {
       await flush();
     }
     sim.track = sim.track.filter((s) => T < s.end);
-    const seg = sim.track.filter((s) => T >= s.at).sort((a, b) => b.db - a.db)[0];
+    // Hoparlörden kaçan ses, Feride'nin sesi kısılınca (bkz. duck) düşer.
+    const level = (s) => s.db - (s.who === 'feride' && sim.player.ducked ? 15 : 0);
+    const seg = sim.track.filter((s) => T >= s.at).map((s) => ({ ...s, db: level(s) })).sort((a, b) => b.db - a.db)[0];
     sim.onFrame?.(sim.muted ? { ...quiet, db: -100 } : seg ? voice(seg) : { ...quiet, ...sim.noise?.(T) });
     await flush();
   }
@@ -263,13 +268,14 @@ async function say(text, opt) {
   await advance(speak(text, T, opt) - T);
   return T;
 }
-/** Sözü zaman çizelgesine koyar; bittiği anı döndürür. */
-function speak(text, at, { who = 'ben', db = -28, speech = 0.95 } = {}) {
-  for (const t of text.split(' ')) {
-    const ms = 140 + 55 * t.replace(/\W/gu, '').length;
-    const w = { text: t, who, frames: Math.floor(ms / FRAME) };
-    sim.track.push({ at, end: at + ms, w, db, v: 0.85, who, speech });
-    at += ms + 45;
+/** Sözü zaman çizelgesine koyar (`ms` verilirse o süreye sığdırır); bittiği anı döndürür. */
+function speak(text, at, { who = 'ben', db = -28, speech = 0.95, ms = 0 } = {}) {
+  const words = text.split(' ').map((t) => ({ t, ms: 140 + 55 * t.replace(/\W/gu, '').length }));
+  const fit = ms ? ms / words.reduce((n, w) => n + w.ms + 45, 0) : 1;
+  for (const { t, ms: len } of words) {
+    const w = { text: t, who, frames: Math.floor((len * fit) / FRAME) };
+    sim.track.push({ at, end: at + len * fit, w, db, v: 0.85, who, speech });
+    at += (len + 45) * fit;
   }
   return at;
 }
@@ -440,6 +446,38 @@ await scenario('araya girme: araç çalışırken söylenen ek talimattır', asy
   await advance(7000);
   check(users().length === 1 && sim.log.some((m) => m.role === 'steer' && /spor/.test(m.text)), JSON.stringify(sim.log));
   check(sim.amends === 0, 'geri alma olmamalı');
+});
+await scenario('yankı: gecikmeli hoparlörden gelen kendi sesi mesaj olmaz, sözü yarım kalmaz', async () => {
+  const tale = 'Bir varmış bir yokmuş. Uzak bir ülkede küçük bir kız yaşarmış. Bir gün ormanda yaşlı bir adamla karşılaşmış. Ertesi sabah kocaman bir ağaç büyümüş.';
+  let i = 0;
+  for (const echoLag of [60, 180, 300]) {
+    for (const echo of [-50, -40, -34, -28]) {
+      await open({ onlyMe: ++i % 2 > 0 });
+      Object.assign(sim, { echoLag, model: (t) => ({ say: /masal/i.test(t) ? tale : 'Tamam.' }) });
+      await say('bana bir masal anlat', { db: -24 });
+      sim.echo = echo;
+      if (i % 3) for (let at = T + 200 * i; at < T + 18000;) at = bang(at, 200 + ((at * 7) % 500), { db: -36, speech: 0.3 }) + 500 + ((at * 13) % 900);
+      await advance(22000);
+      const said = answers().filter((x) => !x.cut).map((x) => x.text).join(' ');
+      const where = `${echo} dB, ${echoLag} ms`;
+      check(users().length === 1, `${where}: kendi sesi mesaj oldu ${JSON.stringify(users())}`);
+      check(tale.split(/(?<=\.) /).every((x) => said.includes(x)), `${where}: sözü yarım kaldı ${said}`);
+    }
+  }
+});
+await scenario('yankı: soru biter bitmez verilen kısa yanıt yankı sanılmaz', async () => {
+  for (const [ask, reply] of [['Kırmızı mı olsun, mavi mi?', 'mavi'], ['Alarmı sekize kuruyorum, olur mu?', 'olur']]) {
+    for (const gap of [0, 100, 250, 600]) {
+      await open({ echoLag: 100, model: (t) => ({ say: /alarm/i.test(t) ? ask : 'Tamam.' }) });
+      await say('bana bir alarm kur');
+      sim.echo = -46;
+      while (!answers().at(-1)?.end) await advance(FRAME);
+      await advance(gap);
+      await say(reply, { db: -24 });
+      await advance(4000);
+      check(low(users().at(-1)).includes(reply), `${gap} ms sonra "${reply}": ${JSON.stringify(users())}`);
+    }
+  }
 });
 await scenario('komutlar: dur ve sus hemen uygulanır, önceki mesaja eklenmez', async () => {
   await open({ thinkMs: 5000 });

@@ -11,7 +11,7 @@ import { S, renderStatusbar, saveSettings } from '../app.js';
 import { h, icon, toast, confirmBox, basename, store } from '../util.js';
 import { Mic, Player, encodeWav, joinClips, levelDb, voicing, bytesToB64 } from '../audio.js';
 import { Vad, loadNet } from '../vad.js';
-import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf, sentenceState, joinParts, addressee, notForHer } from '../voicecmd.js';
+import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf, tailOf, sentenceState, joinParts, addressee, notForHer } from '../voicecmd.js';
 import * as Chat from './chat.js';
 import * as Think from '../thinking.js';
 
@@ -122,6 +122,8 @@ const STRIKES = 2;
 const MISSED_MS = 120000;
 const EXPECT_MS = 20000;
 const QUIET_MS = 3500;
+/** Gecikmeli hoparlörden (Bluetooth, televizyon) gelen son sözcükleri, Feride sustuktan en çok bu kadar (ms) sonra biter. */
+const TAIL_MS = 500;
 // "Hey Feride" dinleyicisi açılamadıysa (mikrofon başka programda, bellek dolu…) yeniden denemeler (sn).
 const RETRY_S = [15, 30, 60, 120, 300];
 
@@ -313,7 +315,7 @@ function newState(mode, via) {
     work: null, soundAt: 0, spoke: false,
     missed: [], missedSaid: false, note: null, frameAt: 0, still: 0, watch: 0,
     // Seslendirme: söylenmekte olan cümleler, kesilince kalanlar, son söylenenler (yankı denetimi), gürültüyle kesilme sayısı.
-    saying: [], resume: [], said: [], cuts: 0, overPlay: false, uttApproval: null, clip: false,
+    saying: [], resume: [], said: [], cuts: 0, overPlay: false, playedAt: -1e9, uttApproval: null, clip: false,
     // Kim konuşuyor: süren söz başkasının mı, bu sözdeki denetimler, arkadaki konuşmanın ve kullanıcının düzeyi (dB), ekrandaki
     // yok sayılan sözler, art arda yok sayılanlar, ses ayırma duraklatıldı mı
     // (auto: kendisi, user: kullanıcı), Feride'nin sesi kısıldı mı.
@@ -717,6 +719,9 @@ function endSpeech(back = 0) {
     // Konuşmanın başladığı ve sustuğu an (gürültüde sessizlik ölçülemez: son insan sesine bakılır).
     startAt: L.startAt, endAt: performance.now() - back - Math.max(L.silenceMs, L.uttMs - L.lastVoicedMs - 150),
   };
+  // Konuşmanın duyulduğu son yer: ardından gelen gürültü sayılmaz.
+  const after = L.utt.length - 1 - L.utt.findLastIndex((f) => f.p >= CLEAR);
+  r.tail = performance.now() - back - after * L.frameMs - L.playedAt < TAIL_MS;
   L.inSpeech = false;
   L.foreign = false;
   L.wakeInside = false;
@@ -897,6 +902,7 @@ function activeFrame(f, db, ms) {
     return;
   }
   const playing = L.player.busy;
+  if (playing) L.playedAt = now;
   // Feride konuşmaya başlayınca süren belirsiz ses orada biter: kendi sesinin yankısı ona karışıp kullanıcının sözü sanılmasın.
   if (playing && L.inSpeech && !L.foreign && !talking()) endUtterance();
   // Feride konuşurken araya girmek için daha kararlı bir ses gerekir (hoparlör sesi mikrofona kaçabilir). Gürültü ya da
@@ -1251,10 +1257,10 @@ function runQueue() {
 function heard(u, r) {
   const me = L;
   const who = u.who || r.who;
-  const echo = !r.error && u.overPlay && isEcho(r.text);
+  const echo = !r.error && ((u.overPlay && isEcho(r.text)) || (u.tail && isTail(r.text)));
   if (r.error || echo || !meaningful(r.text, u.voicedMs)) {
     if (weak(u)) weakMiss();
-    if (echo) { if (!u.ducked) me.cuts = 2; } else if (!u.foreign && who !== 'other') missedSpeech(r.error, u);
+    if (echo) { if (u.overPlay && !u.ducked) me.cuts = 2; } else if (!u.foreign && who !== 'other') missedSpeech(r.error, u);
     nothingHeard();
     return;
   }
@@ -1305,6 +1311,16 @@ function isEcho(text) {
   if (!echoOf(text, said)) return false;
   // Kısa söz, Feride sorusunu bitirirken verilmiş bir yanıt olabilir ("mavi"); sözünün ortasındaysa yankıdır.
   return norm(text).split(' ').length >= 3 || L.resume.length > 0 || (L.ducked && L.saying.length > 0);
+}
+
+/**
+ * Duyulan söz Feride'nin az önceki cümlesinden mi (gecikmeli hoparlör)? Soru sorduysa yalnızca cümlenin sonu yankı sayılır:
+ * yanıtta sorunun sözcükleri geçebilir ("Yarın olur mu?" … "olur").
+ */
+function isTail(text) {
+  const last = L.said.at(-1);
+  if (!last || voiceCommand(text)) return false;
+  return last.end && /\?["'”’)\s]*$/.test(last.text) ? tailOf(text, last.text) : echoOf(text, last.text);
 }
 
 // ------------------------------------------------ kim konuşuyor?
@@ -2094,15 +2110,17 @@ function say(raw, answer = false) {
 /** Sesi sıraya koyar; ne söylendiği (yankı denetimi) ve ne kaldığı (gürültü keserse sürdürmek için) izlenir. */
 function play(b64, item, clip = false) {
   const me = L;
+  const said = { text: item.text, at: 0, end: 0, clip };
   return me.player.enqueue(b64, {
     start: () => {
       const now = performance.now();
       me.said = me.said.filter((x) => now - x.at < 20000);
-      me.said.push({ text: item.text, at: now, clip });
+      me.said.push(said);
+      said.at = now;
       me.clip = clip;
       if (item.answer && me.sent) me.sent.heardAt ||= now;
     },
-    end: () => { me.saying = me.saying.filter((x) => x !== item); if (!clip) me.herAt = performance.now(); },
+    end: () => { me.saying = me.saying.filter((x) => x !== item); said.end = performance.now(); if (!clip) me.herAt = said.end; },
   });
 }
 

@@ -1,5 +1,5 @@
 // Sesli komut ve "Hey Feride" ayrıştırıcısının testleri: node scripts/voicecmd_test.mjs
-import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf, sentenceState, joinParts, addressee, notForHer } from '../ui/js/voicecmd.js';
+import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf, tailOf, sentenceState, joinParts, addressee, notForHer } from '../ui/js/voicecmd.js';
 let fail = 0;
 const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.stringify(want); if (!ok) { fail++; console.log('HATA', name, '→', JSON.stringify(got), 'beklenen', JSON.stringify(want)); } };
 // uyandırma
@@ -167,6 +167,11 @@ eq('d4', spokenDuration(8), '10 saniye');
 eq('d5', spokenDuration(50), '1 dakika');
 eq('d6', spokenDuration(400), '6 buçuk dakika');
 // Kendi sesinin yarım kalan yankısı
+eq('yankı sonu 1', tailOf('Ağaç büyümüş.', 'Ertesi sabah kocaman bir ağaç büyümüş.'), true);
+eq('yankı sonu 2', tailOf('aç büyümüş', 'Ertesi sabah kocaman bir ağaç büyümüş.'), true);
+eq('yankı sonu 3', tailOf('Mavi.', 'Kırmızı mı olsun, mavi mi?'), false);
+eq('yankı sonu 4', tailOf('ağaç', 'Ertesi sabah kocaman bir ağaç büyümüş.'), false);
+eq('yankı sonu 5', tailOf('', 'Tamam.') || tailOf('Peki tamam.', 'Tamam.'), false);
 eq('yankı yarım 1', echoOf('Anlı.', 'Anladım.'), true);
 eq('yankı yarım 2', echoOf('Evet, din', 'Evet, dinliyorum.'), true);
 eq('yankı değil 1', echoOf('Anlat bana', 'Anladım.'), false);
