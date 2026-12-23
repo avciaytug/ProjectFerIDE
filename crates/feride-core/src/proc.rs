@@ -90,9 +90,30 @@ pub fn command(paths: &Paths, program: &str, args: &[String]) -> tokio::process:
 }
 
 #[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
 fn harden(cmd: &mut tokio::process::Command) {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// Alt süreç (ve onun başlattıkları) öbür programların gerisinde çalışır: açık oyunu yavaşlatmaz.
+#[cfg(windows)]
+pub fn background(cmd: &mut tokio::process::Command) {
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+}
+
+/// Alt süreç (ve onun başlattıkları) öbür programların gerisinde çalışır: açık oyunu yavaşlatmaz.
+#[cfg(unix)]
+pub fn background(cmd: &mut tokio::process::Command) {
+    // SAFETY: fork ile exec arasında yalnızca `nice` çağrılır.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::nice(5);
+            Ok(())
+        });
+    }
 }
 
 #[cfg(unix)]

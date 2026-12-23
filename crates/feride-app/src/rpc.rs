@@ -692,8 +692,8 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
         "voice.transcribe" => {
             let quality = p["quality"].as_str().map(String::from).unwrap_or_else(|| core.settings().voice.stt_quality);
             let mime = p["mime"].as_str().unwrap_or("audio/webm");
-            // speech (kullanıcının bitmiş sözü) | early (duraklamada erken çeviri) | check (konuşma sürerken ara denetim) |
-            // wake ("Hey Feride" denetimi)
+            // speech (kullanıcının bitmiş sözü) | word (Feride konuşurken kısa söz: "dur", "sus") | early (duraklamada erken
+            // çeviri) | check (konuşma sürerken ara denetim) | wake ("Hey Feride" denetimi)
             let purpose = feride_core::voice::Purpose::parse(p["purpose"].as_str().unwrap_or_default());
             // GPU, model sunucusuyla meşgul olduğu için gecikirse işlemci motoru ayrı görevde hazırlanır.
             let (c, q) = (Arc::clone(core), quality.clone());
@@ -704,7 +704,13 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             let audio = p_str(&p, "audio")?;
             let vad = p["vad"].as_bool().unwrap_or(true);
             let busy = core.flights.reading_long();
-            let t = core.voice.transcribe_with(audio, mime, vad, &quality, purpose, busy, &start_cpu).await?;
+            let mut t = core.voice.transcribe_with(audio, mime, vad, &quality, purpose, busy, &start_cpu).await?;
+            // Canlı sohbet (`purpose` verir) sürekli dinler: oyundaki ya da videodaki konuşma kullanıcının sözü değildir. Mikrofon
+            // düğmesiyle yazdırılan ve Telegram'dan gelen kayıtlarda böyle bir eleme yok.
+            if p["purpose"].is_string() && feride_core::voice::not_the_user(&t.text) {
+                tracing::info!("ortamdaki konuşma atlandı ({} karakter)", t.text.chars().count());
+                t.text.clear();
+            }
             // `info`: metnin yanında hangi motorla çevrildiği de döner.
             if p["info"] == true {
                 serde_json::to_value(t)?
