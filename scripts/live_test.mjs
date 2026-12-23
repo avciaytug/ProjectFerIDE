@@ -1,0 +1,381 @@
+// Canlı sohbetin akışını sanal saatle dener: mikrofon, konuşma tanıma, model ve hoparlör taklit edilir; ui/js/views/live.js
+// gerçektir. Dakikalarca süren konuşmalar saniyeler içinde denenir.
+//   node scripts/live_test.mjs [adında geçen sözcük] [--dok]
+import { readFileSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const only = process.argv.slice(2).find((a) => !a.startsWith('--'));
+const verbose = process.argv.includes('--dok');
+
+// ---------------------------------------------------------------- sanal saat
+const FRAME = 1024 / 48; // ms
+let T = 1000;
+let timers = [];
+let timerId = 1;
+const immediate = setImmediate;
+const flush = () => new Promise((r) => immediate(r));
+const addTimer = (fn, ms, every) => { timers.push({ id: ++timerId, at: T + Math.max(0, ms || 0), fn, every }); return timerId; };
+globalThis.setTimeout = (fn, ms) => addTimer(fn, ms, 0);
+globalThis.setInterval = (fn, ms) => addTimer(fn, ms, ms);
+globalThis.clearTimeout = globalThis.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
+Object.defineProperty(globalThis, 'performance', { value: { now: () => T }, configurable: true });
+const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+globalThis.requestAnimationFrame = () => 0;
+globalThis.cancelAnimationFrame = () => {};
+
+// ---------------------------------------------------------------- ekran taklidi
+class El {
+  constructor(tag, attrs = {}, kids = []) {
+    Object.assign(this, { tag, attrs, kids: [], text: '', dataset: {}, scrollTop: 0, scrollHeight: 0, style: { setProperty() {} } });
+    this.cls = new Set(String(attrs?.class || '').split(' ').filter(Boolean));
+    this.classList = { add: (c) => this.cls.add(c), remove: (c) => this.cls.delete(c), toggle: (c, on) => (on ?? !this.cls.has(c) ? this.cls.add(c) : this.cls.delete(c)), contains: (c) => this.cls.has(c) };
+    this.append(...kids);
+  }
+  append(...k) { for (const x of k.flat(9)) if (x != null && x !== false) { this.kids.push(x); if (x instanceof El) x.parent = this; } }
+  prepend(...k) { this.append(...k); }
+  replaceChildren(...k) { this.kids = []; this.append(...k); }
+  remove() { if (this.parent) this.parent.kids = this.parent.kids.filter((x) => x !== this); }
+  set textContent(t) { this.kids = [String(t)]; }
+  get textContent() { return this.kids.map((k) => (k instanceof El ? k.textContent : String(k))).join(''); }
+  set innerHTML(t) { this.kids = t ? [String(t)] : []; }
+  get innerHTML() { return this.textContent; }
+  all(f, out = []) { if (f(this)) out.push(this); for (const k of this.kids) if (k instanceof El) k.all(f, out); return out; }
+  addEventListener() {}
+}
+const panel = new El('div');
+globalThis.document = { addEventListener() {}, removeEventListener() {}, getElementById: () => panel, activeElement: null };
+globalThis.window = {};
+
+// ---------------------------------------------------------------- taklit parçalar
+let sim;
+const stored = {};
+class Mic {
+  constructor() { this.rate = 48000; }
+  async start(cb) { sim.onFrame = cb; }
+  setMuted(m) { sim.muted = m; }
+  stop() { sim.onFrame = null; }
+}
+class Player {
+  constructor() { this.queue = []; this.playing = null; this.gen = 0; sim.player = this; }
+  get busy() { return !!this.playing || this.queue.length > 0; }
+  async enqueue(clip, { start, end } = {}) {
+    const { gen } = this;
+    await wait(5);
+    if (gen !== this.gen) return;
+    this.queue.push({ clip, start, end });
+    if (!this.playing) this.next();
+  }
+  next() {
+    const it = this.queue.shift();
+    if (!it) { this.playing = null; this.onIdle?.(); return; }
+    this.playing = it;
+    it.rec = { at: T, end: 0, text: it.clip.text, clip: it.clip.keep, cut: false };
+    sim.audio.push(it.rec);
+    it.start?.();
+    this.onStart?.();
+    setTimeout(() => { if (this.playing !== it) return; it.rec.end = T; it.end?.(); this.next(); }, 300 + it.clip.text.length * 55);
+  }
+  stop() {
+    this.gen++;
+    this.queue = [];
+    if (this.playing) { this.playing.rec.end = T; this.playing.rec.cut = true; }
+    this.playing = null;
+  }
+  chime() { return 0; }
+  level() { return -20; }
+  close() { this.stop(); }
+}
+async function rpc(method, p) {
+  if (method === 'voice.status') return { installed: true };
+  if (method === 'voice.speak') { await wait(p.keep ? 1 : sim.ttsMs); return { text: p.text, keep: !!p.keep }; }
+  if (method === 'voice.transcribe') return transcribe(p);
+  if (method === 'voice.warmup') return { voices: { female: true } };
+  await wait(3);
+  return sim.rpc?.(method, p) ?? {};
+}
+async function transcribe({ audio, purpose }) {
+  sim.stt.push({ at: T, purpose, ms: Math.round(audio.length * FRAME) });
+  if ((purpose === 'early' || purpose === 'check') && sim.gpuBusy) { await wait(2); throw new Error('meşgul'); }
+  const seen = new Map();
+  for (const f of audio) if (f.w) seen.set(f.w, (seen.get(f.w) || 0) + 1);
+  const words = [...seen].filter(([w, n]) => n >= w.frames * 0.5).map(([w]) => w);
+  await wait(sim.sttMs + audio.length * FRAME * 0.02);
+  let text = words.map((w) => w.text).join(' ');
+  if (text) { text = text[0].toLocaleUpperCase('tr') + text.slice(1); if (!/[.!?,…]$/.test(text)) text += '.'; }
+  return { text, engine: 'gpu', ...sim.verdict?.(words, purpose) };
+}
+const Chat = {
+  currentId: () => 's1',
+  hasHistory: () => false,
+  isRunning: () => !!sim.run,
+  isSpeaking: () => false,
+  prepare() {},
+  newChat() { sim.log = []; },
+  stopRun() { endRun('cancelled'); },
+  async steerText(text) {
+    if (!sim.run) return false;
+    await wait(3);
+    if (!sim.run) return false;
+    sim.log.push({ role: 'steer', text });
+    sim.run.steer.push(text);
+    return true;
+  },
+  answerApproval(id, a, via) {
+    sim.answers.push({ id, a, via });
+    const { run } = sim;
+    if (run?.approval !== id) return;
+    run.approval = null;
+    emit({ kind: 'approval_resolved', id });
+    run.resume(a);
+  },
+  /** agent::withdraw ve start_with gibi: araç çalıştıysa mesaj geri alınmaz. */
+  async sendText(text, { amend = 0 } = {}) {
+    if (sim.run && !amend) return false;
+    await wait(4);
+    if (amend) {
+      if (amend !== sim.turn || sim.log.some((m) => m.turn === amend && m.role !== 'user' && m.role !== 'assistant')) return false;
+      if (sim.run) endRun('cancelled');
+      sim.log = sim.log.filter((m) => m.turn !== amend);
+      sim.turn--;
+      sim.amends++;
+    }
+    const turn = ++sim.turn;
+    sim.log.push({ role: 'user', text, turn });
+    startRun(text, turn);
+    return turn;
+  },
+};
+function emit(ev) { setTimeout(() => Live.onAgentEvent(ev), 1); }
+async function startRun(text, turn) {
+  const run = sim.run = { turn, steer: [], resume: null };
+  const live = () => sim.run === run;
+  emit({ kind: 'start' });
+  const plan = sim.model(text, run);
+  await wait(plan.think ?? sim.thinkMs);
+  if (plan.tool && live()) {
+    sim.log.push({ role: 'tool', text: plan.tool, turn });
+    emit({ kind: 'tool_start', id: 't', name: 'x', summary: plan.tool });
+    if (plan.approval && live()) {
+      run.approval = plan.approval;
+      emit({ kind: 'approval', id: plan.approval, reason: 'Deneme', summary: plan.tool });
+      const a = await new Promise((r) => { run.resume = r; });
+      if (!live()) return;
+      sim.log.push({ role: 'approval', text: a, turn });
+    }
+    await wait(plan.toolMs ?? 1500);
+    if (live()) emit({ kind: 'tool_end', id: 't', ok: true });
+  }
+  let say = plan.say ?? 'Tamam, bunu yapıyorum.';
+  for (;;) {
+    while (run.steer.length && live()) { emit({ kind: 'steer', text: run.steer.shift() }); say = 'Peki, öyle yapıyorum.'; }
+    if (!live()) return;
+    for (const w of say.split(/(?<= )/)) { await wait(sim.tokenMs); if (!live()) return; emit({ kind: 'content', text: w }); }
+    sim.log.push({ role: 'assistant', text: say, turn });
+    if (!run.steer.length) break;
+  }
+  endRun('completed');
+}
+function endRun(reason) {
+  const { run } = sim;
+  if (!run) return;
+  sim.run = null;
+  run.resume?.('stop');
+  emit({ kind: 'done', reason, unsent: run.steer });
+}
+globalThis.__sim = {
+  S: { settings: { voice: { voice: 'female', wake_word: false }, model: { selected: 'm' }, provider: { kind: 'local' } }, model: { state: 'ready', model_name: 'm' }, rpc: { call: rpc } },
+  renderStatusbar() {}, saveSettings: async () => {},
+  h: (tag, attrs, ...kids) => new El(tag, attrs || {}, kids), icon: () => null, basename: (p) => p, confirmBox: async () => true,
+  toast: (t) => sim.toasts.push(t), store: (k, v) => (v === undefined ? stored[k] : (stored[k] = v)),
+  Mic, Player, encodeWav: (frames) => frames.slice(), bytesToB64: (x) => x, levelDb: (f) => f.db, voicing: (f) => ({ v: f.v, st: null }),
+  Chat, Think: { currentLevel: () => 'medium', LEVELS: [['minimal'], ['medium']], levelPatch: () => ({}), levelLabel: (x) => x },
+};
+const src = readFileSync(path.join(root, 'ui/js/views/live.js'), 'utf8')
+  .replace(/^import \{([^}]*)\} from '([^']*)';/gm, (_, names, from) => (from.endsWith('/voicecmd.js')
+    ? `import {${names}} from '${pathToFileURL(path.join(root, 'ui/js/voicecmd.js')).href}';` : `const {${names}} = globalThis.__sim;`))
+  .replace(/^import \* as (\w+) from '[^']*';/gm, 'const $1 = globalThis.__sim.$1;');
+const Live = await import(`data:text/javascript;base64,${Buffer.from(src).toString('base64')}`);
+
+// ---------------------------------------------------------------- senaryo araçları
+function reset(opt = {}) {
+  sim = {
+    track: [], log: [], audio: [], stt: [], toasts: [], answers: [], run: null, turn: 0, amends: 0, onFrame: null, muted: false, gpuBusy: false,
+    sttMs: 120, ttsMs: 150, thinkMs: 600, tokenMs: 25, model: () => ({}), ...opt,
+  };
+}
+const quiet = { db: -70, v: 0, w: null };
+async function advance(ms) {
+  for (const end = T + ms; T < end;) {
+    T += FRAME;
+    for (;;) {
+      const due = timers.filter((t) => t.at <= T).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      if (due.every) due.at += due.every; else timers = timers.filter((t) => t !== due);
+      due.fn();
+      await flush();
+    }
+    const seg = sim.track.find((s) => T >= s.at && T < s.end);
+    sim.onFrame?.(sim.muted ? { db: -100, v: 0, w: null } : seg ? { db: seg.db, v: seg.v, w: seg.w } : sim.noise?.(T) || quiet);
+    await flush();
+  }
+}
+/** Kullanıcı (ya da `who`) şimdi konuşmaya başlar; söz bitene kadar ilerler. */
+async function say(text, { who = 'ben', db = -28 } = {}) {
+  let at = T;
+  for (const t of text.split(' ')) {
+    const ms = 140 + 55 * t.replace(/\W/gu, '').length;
+    const w = { text: t, who, frames: Math.floor(ms / FRAME) };
+    sim.track.push({ at, end: at + ms, w, db, v: 0.85, who });
+    at += ms + 45;
+  }
+  await advance(at - T);
+  return T;
+}
+async function open(opt) {
+  reset(opt);
+  Live.close();
+  Live.open();
+  await advance(400);
+}
+const users = () => sim.log.filter((m) => m.role === 'user').map((m) => m.text);
+const answers = () => sim.audio.filter((a) => !a.clip);
+const screen = () => panel.all((e) => e.cls.has('live')).map((e) => e.textContent).join(' ');
+
+let failed = 0;
+let ran = 0;
+const check = (ok, what) => { if (!ok) { failed++; console.log(`  HATA: ${what}`); } else if (verbose) console.log(`  tamam: ${what}`); };
+async function scenario(name, fn) {
+  if (only && !name.includes(only)) return;
+  ran++;
+  if (verbose) console.log(name);
+  const before = failed;
+  try { await fn(); } catch (e) { failed++; console.log(`  HATA: ${e.stack}`); }
+  Live.close();
+  await advance(100);
+  if (failed > before) console.log(`↑ ${name}\n  mesajlar ${JSON.stringify(sim.log)}\n  ses ${JSON.stringify(sim.audio.map((a) => [Math.round(a.at), a.text, a.cut]))}`);
+}
+
+// ---------------------------------------------------------------- söz sırası
+const HALVES = [
+  ['yarın sabah için', 'bana bir alarm kur'], ['bana bir hikâye anlat ama', 'çok uzun olmasın'], ['masaüstündeki dosyaları', 'tarihe göre sırala'],
+  ['ben şimdi şey', 'yarın Ankara\'ya gideceğim'], ['önce dosyayı açıp', 'içindeki hataları düzelt'], ['bu projenin toplam maliyeti', 'ne kadar olur'],
+  ['geçen hafta yazdığımız raporun', 'son halini göster'], ['eve gelince', 'bana süt almamı hatırlat'],
+];
+await scenario('duraklama: yarım cümle tek mesaj olur, arada yanıt başlamaz', async () => {
+  for (const gap of [1000, 1500, 2000]) {
+    for (const [a, b] of HALVES) {
+      await open();
+      await say(a);
+      const from = T;
+      await advance(gap);
+      const early = answers().filter((x) => x.at >= from).length;
+      await say(b);
+      await advance(4000);
+      check(users().length === 1 && users()[0].toLowerCase().includes(b.split(' ')[0].toLowerCase()), `${gap} ms, "${a} … ${b}" → ${JSON.stringify(users())}`);
+      check(early === 0, `${gap} ms, "${a}": arada yanıt başlamamalı`);
+      check(answers().length > 0, `${gap} ms, "${a}": yanıt seslendirilmeli`);
+    }
+  }
+});
+await scenario('duraklama: bitmiş görünen söz sürerse yine tek mesaj olur', async () => {
+  for (const gap of [1000, 1400]) {
+    await open();
+    await say('bana bir hikâye anlat');
+    await advance(gap);
+    await say('içinde kedi de olsun');
+    await advance(4000);
+    check(users().length === 1 && /kedi/.test(users()[0]) && /hikâye/.test(users()[0]), `${gap} ms → ${JSON.stringify(users())}`);
+    check(sim.log.length === 2, `geçmişte tek mesaj ve tek yanıt kalmalı: ${JSON.stringify(sim.log)}`);
+  }
+});
+await scenario('duraklama: üç parça', async () => {
+  await open({ thinkMs: 1500 });
+  await say('bana bir hikâye anlat');
+  await advance(1300);
+  await say('içinde kedi olsun');
+  await advance(1300);
+  await say('kısa olsun');
+  await advance(5000);
+  check(users().length === 1 && /hikâye.*kedi.*kısa/i.test(users()[0]), JSON.stringify(users()));
+});
+await scenario('duraklama: bitmiş cümleye gecikmeden yanıt verilir', async () => {
+  for (const t of ['yarın hava nasıl olacak?', 'bana bir fıkra anlat', 'evet', 'saat kaç', 'masaüstündeki raporu oku']) {
+    await open();
+    const end = await say(t);
+    await advance(4000);
+    const first = answers()[0]?.at - end;
+    check(first < 800 + 600 + 150 + 250, `"${t}": yanıt ${Math.round(first)} ms sonra`);
+  }
+  // Yüklemsiz söz: yanıt en çok MAYBE_MS bekletilir.
+  await open();
+  const end = await say('İstanbul hava durumu');
+  await advance(4000);
+  check(answers()[0].at - end < 2400, `yüklemsiz söz: ${Math.round(answers()[0].at - end)} ms`);
+});
+await scenario('duraklama: yarım cümle hiç tamamlanmazsa yine gönderilir', async () => {
+  await open();
+  const end = await say('yarın sabah için');
+  await advance(6000);
+  check(users().length === 1 && answers()[0].at - end < 4000, JSON.stringify(users()));
+});
+await scenario('duraklama: aradaki tıkırtılar cümleyi bölmez', async () => {
+  await open({ noise: (t) => (Math.floor(t / 400) % 2 && t % 400 < 60 ? { db: -40, v: 0.1, w: null } : null) });
+  await say('yarın sabah için');
+  await advance(1500);
+  await say('alarm kur');
+  await advance(6000);
+  check(users().length === 1, JSON.stringify(users()));
+});
+await scenario('duraklama: ekran kartı meşgulken (erken çeviri yok) de tek mesaj', async () => {
+  for (const gap of [1000, 1500, 2000]) {
+    await open({ gpuBusy: true, sttMs: 300 });
+    await say('yarın sabah için');
+    await advance(gap);
+    await say('bana bir alarm kur');
+    await advance(5000);
+    check(users().length === 1, `${gap} ms → ${JSON.stringify(users())}`);
+  }
+});
+await scenario('araya girme: yanıt duyulduktan sonra söylenen yeni mesajdır', async () => {
+  await open({ model: () => ({ say: 'Bir varmış bir yokmuş. Evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş.' }) });
+  await say('bana bir masal anlat');
+  await advance(5500);
+  check(answers().length > 0 && !answers()[0].cut, 'yanıt okunuyor');
+  await say('dinozorlu bir masal istiyorum');
+  await advance(4000);
+  check(users().length === 2, JSON.stringify(users()));
+});
+await scenario('araya girme: araç çalışırken söylenen ek talimattır', async () => {
+  await open({ model: () => ({ tool: 'internette ara', toolMs: 4000 }) });
+  await say('bugünkü haberleri araştır');
+  await advance(2200);
+  await say('yalnızca spor haberleri olsun');
+  await advance(7000);
+  check(users().length === 1 && sim.log.some((m) => m.role === 'steer' && /spor/.test(m.text)), JSON.stringify(sim.log));
+  check(sim.amends === 0, 'geri alma olmamalı');
+});
+await scenario('komutlar: dur ve sus hemen uygulanır, önceki mesaja eklenmez', async () => {
+  await open({ thinkMs: 5000 });
+  await say('bana bir masal anlat');
+  await advance(1500);
+  await say('dur');
+  await advance(1600);
+  check(!sim.run && users().length === 1, `durmalı: ${JSON.stringify(sim.log)}`);
+  await say('saat kaç');
+  await advance(7000);
+  check(users().length === 2 && users()[1] === 'Saat kaç.', `komuttan sonraki söz ayrı mesajdır: ${JSON.stringify(users())}`);
+});
+await scenario('onay: evet beklemeden izin verir', async () => {
+  await open({ model: () => ({ tool: 'dosyayı sil', approval: 'o1', toolMs: 300 }) });
+  await say('eski dosyayı sil');
+  await advance(6000);
+  const end = await say('evet');
+  await advance(1200);
+  check(sim.answers[0]?.a === 'allow' && T - end < 1300, JSON.stringify(sim.answers));
+  await advance(3000);
+});
+
+console.log(failed ? `${failed} hata` : `hepsi geçti (${ran} senaryo)`);
+process.exit(failed ? 1 : 0);

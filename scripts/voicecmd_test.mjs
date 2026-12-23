@@ -1,5 +1,5 @@
 // Sesli komut ve "Hey Feride" ayrıştırıcısının testleri: node scripts/voicecmd_test.mjs
-import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf } from '../ui/js/voicecmd.js';
+import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf, sentenceState, joinParts } from '../ui/js/voicecmd.js';
 let fail = 0;
 const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.stringify(want); if (!ok) { fail++; console.log('HATA', name, '→', JSON.stringify(got), 'beklenen', JSON.stringify(want)); } };
 // uyandırma
@@ -171,5 +171,22 @@ eq('yankı yarım 1', echoOf('Anlı.', 'Anladım.'), true);
 eq('yankı yarım 2', echoOf('Evet, din', 'Evet, dinliyorum.'), true);
 eq('yankı değil 1', echoOf('Anlat bana', 'Anladım.'), false);
 eq('yankı değil 2', echoOf('Evet, dinle beni', 'Evet, dinliyorum.'), false);
+// Söz bitti mi: bitmiş cümleye hemen yanıt verilir, yarım kalanda beklenir
+for (const t of ['Yarın İstanbul\'da hava nasıl olacak?', 'Bana bir fıkra anlat.', 'Saat kaç', 'Bugün günlerden ne', 'Masaüstündeki rapor dosyasını oku.',
+  'Bana yarın için bir liste yap.', 'Dün başladığımız işe devam edelim.', 'Bir hikaye anlat bana.', 'Bir daha söyle.', 'Bu dosyayı sil.', 'Sesi biraz aç.',
+  'Teşekkür ederim.', 'Evet.', 'Hayır.', 'Tamam.', 'Dur.', 'Sus.', 'Evet, izin veriyorum.', 'Olur.', 'Peki, devam et.', 'Yok, gerek yok.', 'Feride.', 'İyi geceler.',
+  'Kahve nasıl yapılır', 'Euro kaç lira', 'Sana bir şey soracağım.', 'Hayır, öbürü.', 'Emin değilim.', 'Bana kendini tanıt.', 'Beş dakika sonra hatırlat.',
+  'Söyle bana yarın havayı.', 'Bu benim.', 'Ben de.', 'Bu kadar.', 'Diğer işi durdur.', '']) eq(`bitti ${t}`, sentenceState(t), 'done');
+for (const t of ['Yarın sabah için', 'Yarın sabah için.', 'Ben şimdi şey', 'Ama', 'Bir de', 'Bana bir', 'Masaüstündeki dosyaları.', 'Şu projedeki hataları', 'Yarın Ankara\'da',
+  'İstanbul\'dan Ankara\'ya', 'Önce dosyayı açıp', 'Eve gelince', 'Bunu yaparken', 'Eğer hava güzel olursa', 'Bana şunu söyle,', 'Annemle babam için', 'Hani geçen gün konuştuğumuz',
+  'Düşünüyorum da', 'Diyorum ki', 'Yani', 'Bir dakika, ııı', 'Sana sormak istediğim', 'Dün akşam izlediğimiz filmdeki', 'Bilgisayarı açtığımda', 'Oraya gitmeden',
+  'Bana bir hikâye anlat ama', 'Hava güzelse gidelim çünkü', 'Dosyayı aç ve', 'Sabah kalktım, sonra...']) eq(`yarım ${t}`, sentenceState(t), 'open');
+for (const t of ['Bu projenin toplam maliyeti', 'Geçen hafta yazdığımız raporun', 'Hava durumu']) eq(`belirsiz söz ${t}`, sentenceState(t), 'maybe');
+// Feride soru sorduysa kısa parça tam yanıttır
+for (const t of ['Yarın için', 'Ankara\'da', 'Bir', 'Mavi olanı', 'Akşama doğru']) eq(`yanıt ${t}`, sentenceState(t, { asked: true }), 'done');
+for (const t of ['Şey', 'Mavi ama', 'Yani']) eq(`yarım yanıt ${t}`, sentenceState(t, { asked: true }), 'open');
+eq('parça 1', joinParts('Yarın sabah için.', 'Bana alarm kur.'), 'Yarın sabah için Bana alarm kur.');
+eq('parça 2', joinParts('Bana bir hikâye anlat.', 'Ama kısa olsun.'), 'Bana bir hikâye anlat. Ama kısa olsun.');
+eq('parça 3', joinParts('Bugün hava…', 'nasıl?'), 'Bugün hava nasıl?');
 console.log(fail ? `${fail} hata` : 'hepsi geçti');
 process.exit(fail ? 1 : 0);

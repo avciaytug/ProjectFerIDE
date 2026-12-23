@@ -234,6 +234,46 @@ impl Sessions {
             .ok_or_else(|| anyhow::anyhow!("görsel bulunamadı"))
     }
 
+    /// Son kullanıcı mesajı ve ona verilen yanıt geçmişten çıkarılabilir mi? Araç çalıştıysa, görev sürerken talimat
+    /// verildiyse ya da bağlam sıkıştırıldıysa çıkarılamaz: yapılan iş geri alınamaz. Dönüş: mesajın kaydı, dosyadaki yeri ve
+    /// ondan başlayarak mesaj sayısı.
+    fn last_plain_turn(bytes: &[u8]) -> Option<(Value, usize, usize)> {
+        let rows = rows(bytes);
+        let i = rows.iter().rposition(|r| serde_json::from_slice::<Head>(r).is_ok_and(|h| h.starts_turn()))?;
+        let mut count = 1;
+        for r in &rows[i + 1..] {
+            let m = parse_row(r)?;
+            match m["role"].as_str() {
+                Some("note") => {}
+                Some("assistant") if m["tool_calls"].is_null() => count += 1,
+                _ => return None,
+            }
+        }
+        Some((parse_row(rows[i])?, rows[i].as_ptr() as usize - bytes.as_ptr() as usize, count))
+    }
+
+    /// Bkz. [`Sessions::withdraw_last`].
+    pub fn can_withdraw(&self, id: &str) -> anyhow::Result<bool> {
+        Ok(Self::last_plain_turn(&self.raw(id)?).is_some())
+    }
+
+    /// Sohbetin son kullanıcı mesajını ve ona verilen yanıtı geçmişten çıkarır (canlı sohbet: kullanıcı, yanıtı duymadan
+    /// sözünü sürdürdü; iki parça tek mesaj olacak). Dönüş: çıkarılan mesaj; çıkarılamıyorsa `None` ve geçmiş aynen kalır.
+    pub fn withdraw_last(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let (msg, count) = {
+            let d = self.dir(id)?;
+            let _g = self.lock.lock().unwrap();
+            let Some((msg, at, count)) = Self::last_plain_turn(&self.raw(id)?) else { return Ok(None) };
+            std::fs::OpenOptions::new().write(true).open(d.join("messages.jsonl"))?.set_len(at as u64)?;
+            (msg, count)
+        };
+        self.touch(id, |m| {
+            m.turns = m.turns.saturating_sub(1);
+            m.message_count = m.message_count.saturating_sub(count);
+        })?;
+        Ok(Some(msg))
+    }
+
     /// Mesaj listesini baştan yazar (bağlam sıkıştırma, düzenleme sonrası).
     pub fn rewrite(&self, id: &str, msgs: &[Value]) -> anyhow::Result<()> {
         let d = self.dir(id)?;
@@ -463,6 +503,45 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "eski");
         assert!(!newf.exists());
         assert!(s.checkpoints(&m.id).is_empty());
+    }
+
+    #[test]
+    fn withdraws_only_a_turn_without_side_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Sessions::new(dir.path().join("sessions"));
+        let id = s.create(None, None).unwrap().id;
+        let add = |m: Value| s.append(&id, &m).unwrap();
+        assert!(s.withdraw_last(&id).unwrap().is_none(), "boş sohbet");
+        add(json!({"role": "user", "content": "ilk soru"}));
+        add(json!({"role": "assistant", "content": "ilk yanıt"}));
+        add(json!({"role": "user", "content": "yarın sabah için", "voice": true, "info": "Bugün salı."}));
+        s.touch(&id, |m| (m.turns, m.message_count) = (2, 3)).unwrap();
+        let m = s.withdraw_last(&id).unwrap().unwrap();
+        assert_eq!((m["content"].as_str(), m["info"].as_str()), (Some("yarın sabah için"), Some("Bugün salı.")));
+        assert_eq!(s.messages(&id).unwrap().len(), 2);
+        let meta = s.meta(&id).unwrap();
+        assert_eq!((meta.turns, meta.message_count), (1, 2));
+        // Yanıtı yazılmış ama duyulmamış mesaj da çıkar; sonraki kayıt doğru yere eklenir.
+        add(json!({"role": "user", "content": "yarın sabah için"}));
+        add(json!({"role": "assistant", "content": "Ne yapayım?", "reasoning": "…"}));
+        assert!(s.can_withdraw(&id).unwrap());
+        assert!(s.withdraw_last(&id).unwrap().is_some());
+        add(json!({"role": "user", "content": "yarın sabah için alarm kur"}));
+        assert_eq!(s.messages(&id).unwrap()[2]["content"], "yarın sabah için alarm kur");
+        // Araç çalıştı, talimat verildi ya da bağlam sıkıştırıldı: dokunulmaz. Not kaydı engel değildir.
+        for (extra, ok) in [
+            (json!({"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]}), false),
+            (json!({"role": "user", "content": "dur", "steer": true}), false),
+            (json!({"role": "compaction", "messages": []}), false),
+            (json!({"role": "note", "text": "Bağlam küçültüldü."}), true),
+        ] {
+            let id = s.create(None, None).unwrap().id;
+            s.append(&id, &json!({"role": "user", "content": "masaüstündeki dosyaları"})).unwrap();
+            s.append(&id, &extra).unwrap();
+            assert_eq!(s.can_withdraw(&id).unwrap(), ok, "{extra}");
+            assert_eq!(s.withdraw_last(&id).unwrap().is_some(), ok);
+            assert_eq!(s.messages(&id).unwrap().len(), if ok { 0 } else { 2 });
+        }
     }
 
     #[test]

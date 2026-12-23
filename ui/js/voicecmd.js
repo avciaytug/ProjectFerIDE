@@ -259,3 +259,85 @@ export function spokenDuration(secs) {
   const m = Math.floor(halves / 2);
   return halves % 2 ? `${m} buçuk dakika` : `${m} dakika`;
 }
+
+// ---------------------------------------------------------------- söz bitti mi?
+// Türkçede cümle çoğunlukla çekimli bir eylemle biter. Söz bir bağlaçla, "şey" gibi bir dolguyla, zarf-fiille ("gidip",
+// "gelince") ya da yüklemi hiç söylenmemiş bir tümleçle ("masaüstündeki dosyayı") duruyorsa kullanıcı düşünüyordur.
+const setOf = (s) => new Set(s.split(/\s+/).filter(Boolean));
+// Bunlarla biten söz her durumda yarımdır.
+const OPEN_HARD = setOf(`ve veya yahut veyahut ile ama amma fakat ancak lakin cunku zira yani sey seyi mesela ornegin hatta ayrica
+  ustelik eger sayet hem diye ise iken e ee eee eeee i ii iii a aa aaa ih hm hmm mm mmm ah hani oysa halbuki neyse dolayisiyla yoksa`);
+// Bunlarla biten söz, öncesinde yüklem ya da soru sözcüğü yoksa yarımdır ("yarın sabah için", "saat beşe kadar").
+const OPEN_SOFT = setOf(`icin gibi kadar gore dolayi ragmen dair iliskin hakkinda ilgili olarak sonra once zaman en daha cok pek hangi
+  her bazi butun tum kendi bu su o benim senin onun bizim sizin onlarin itibaren boyunca beri karsi dogru uzere yerine disinda icinde`);
+const QUESTION = setOf(`ne neden niye nicin nasil nerede nereye nereden neresi kim kimin kime kimi kimler kimdir kac kacta kaci kacinci
+  hangi hangisi mi mu misin musun miyim muyum miyiz muyuz misiniz musunuz midir mudur neler nedir neymis neydi naber`);
+const PREDICATE = setOf(`var yok degil lazim gerek gerekli sart mumkun olur olmaz tamam evet hayir peki lutfen merhaba selam gunaydin
+  tesekkurler tesekkur sagol eyvallah iyiyim ister istemez yeter yeterli`);
+// Çekimli eylemler; adlarla karışan birkaç sözcük aşağıda ayrılır.
+const FINITE = /((iyor|uyor)(um|sun|uz|sunuz|lar)?|[ae]c(ak|ek|ag|eg)(im|um|iz|uz|sin|sun|siniz|sunuz|lar|ler)?|m[iu]s(im|um|sin|sun|iz|uz|siniz|sunuz|lar|ler|t[iu].*)?|(d|[fstkchp]t)[iu](m|n|k|niz|nuz|lar|ler)?|m[ae]li(yim|sin|yiz|siniz|lar|ler)?|[aeiu]r(im|um|sin|sun|iz|uz|siniz|sunuz)|m[ae]z(sin|siniz|lar|ler)?|m[ae]m|m[ae]y[iu]z|[ae]bilir.*|([ae]y|[ae]l)im|s[iu]n(lar|ler)?|[dt][iu]r(lar|ler)?|..s[ae]n[ae])$/;
+const NOT_FINITE = setOf(`simdi kendi yedi kedi hadi haydi alti parti adi cadi ordu kutu ciddi maddi ebedi icin gun dun cun butun uzun
+  yarin sorun kadin altin gelecek icecek yiyecek giyecek tum yari ait kart kurt sokak bugun`);
+// Sık kullanılan emirler (ek almadan): "Söyle bana yarın havayı" gibi devrik cümlelerde yüklem baştadır.
+const IMPERATIVE = setOf(`ac kapat soyle anlat oku goster bul ara cal baslat gonder ekle sil hatirlat kur al ver et yap git gel dur sus
+  hesapla cevir ozetle listele kaydet indir oynat tekrarla acikla karsilastir oner duzelt duzenle olustur hazirla incele arastir
+  yukle paylas sor say sec gec don bekle dinle konus temizle tasi kopyala yapistir buyut kucult artir azalt birak ol unut getir gotur
+  koy tut cikar cik gir kal yaz bak dene devam unutma yapma etme acma alma verme gitme gelme soyleme silme kapatma ogret ogren
+  bitir tamamla topla cikart ayarla degis kontrol guncelle calis yenile isle tani tanit izle kaldir sustur kes kis yak sondur dusun
+  dusunme anlatsana soylesene uyar uyandir hatirla cevapla yanitla ilerle atla tikla bas oyna doldur sakla birlestir ayir uzat kisalt
+  sadelestir iyilestir gelistir yedekle coz bagla esle durdur baglan gorustur toparla`);
+const GERUND_NOUN = setOf(`grup tip ekip takip sahip galip garip tertip rakip nasip talip klip ayip kayip kulup mektup uslup gurup merak
+  barak gerek yurek borek kurek direk erken dusunce ince yemek ekmek parmak irmak kaymak cakmak basamak emek demek`);
+// Zarf-fiiller ve ad-fiiller: "gidip", "bakarak", "gelince", "yaparken", "geldikçe", "yapmadan", "geldiğinde", "olursa".
+const GERUND = /(.[iu]p|[ae]r[ae]k|[iu]nc[ae]|(r|z|yor|mis|mus|cak|cek|var|yok)ken|[dt][iu]kc[ae]|m[ae]d[ae]n|[dt][iu]g[iu](m|n|m[iu]z|n[iu]z|lar[iu]n|ler[iu]n)?d[ae])$/;
+const CONDITION = /(r|z|yor|mis|mus|[dt][iu]y|cak|cek|var|degil)s[ae](m|n|k|niz|lar|ler)?$/;
+// Yüklemi söylenmemiş tümleçler: "yapmak", "istediğim", "dosyayı", "fiyatını", "masasına", "Ankara'da", "projenin".
+const OBJECT = /(m[ae]k|[dt][iu]g[iu](m|n|m[iu]z|n[iu]z|lar|ler)?[iuae]?|[aeiu]y[iu]|[iu]n[iu]|l[ae]r[iu]|[iu]n[ae]|l[ae]r[ae]|[aeiu]y[ae]|[dt][ae]|[dt][ae]n|[dt][ae]ki|n[iu]n)$/;
+const NOT_OBJECT = setOf(`iyi dayi kuyu buyu koyu duyu uyu yeni mini dini cini yine anne nine makine hazine ruya hikaye turkiye zaten
+  neden birden aniden yeniden beden maden vatan burada orada surada nerede nereden da de hala tane saniye tarafta normalde aslinda
+  galiba herhalde onda bende sende evde disarida iceride yukarida asagida`);
+
+/**
+ * Duran söz bitmiş mi? 'done': bitmiş; 'open': belirgin biçimde yarım; 'maybe': yüklem duyulmadı, ikisi de olabilir ("hava
+ * durumu" ya da "bu projenin toplam maliyeti…"). `asked`: Feride az önce soru sordu; "yarın için" gibi kısa bir parça o
+ * zaman tam yanıttır. 2824 gönüllü cümlesinde ölçüldü: bitmişlerin %2'si 'open', %10'u 'maybe'; rastgele yerden kesilmiş
+ * cümlelerin %40'ı 'open', %45'i 'maybe'.
+ */
+export function sentenceState(text, { asked = false } = {}) {
+  const raw = String(text || '').trim();
+  const w = norm(raw.replace(/['’]/g, '')).split(' ').filter(Boolean);
+  if (!w.length) return 'done';
+  if (/\?["'”’)\s]*$/.test(raw) || voiceCommand(raw) || approvalAnswer(raw)) return 'done';
+  const last = w[w.length - 1];
+  const prev = w[w.length - 2] || '';
+  const before = w.slice(0, -1);
+  if (/(\.\.\.|…|[,;:–-])["'”’)\s]*$/.test(raw)) return 'open';
+  if (OPEN_HARD.has(last)) return 'open';
+  if (last === 'bir') return /^(on|yirmi|otuz|kirk|elli|altmis|yetmis|seksen|doksan|yuz|bin)$/.test(prev) || (asked && w.length === 1) ? 'done' : 'open';
+  if (last === 'ki') return /^(de[dr]|di[yn]|oyle$|demek$|madem$|gor|duy|bil|var$)/.test(prev) ? 'open' : 'done';
+  if (last === 'da' || last === 'de') {
+    if (/^(ya|bir|hem|sonra|ayrica|ustune|yanina|arkasindan)$/.test(prev) || isPredicate(prev)) return 'open'; // "biliyorum da"
+    return w.length <= 2 || before.some(isPredicate) ? 'done' : 'open';
+  }
+  if (asked && w.length <= 3) return 'done';
+  if (GERUND.test(last) && !GERUND_NOUN.has(last) && last.length >= 4) return 'open';
+  if (before.some(isPredicate)) return 'done';
+  if (OPEN_SOFT.has(last)) {
+    if (/^(benim|senin|onun|bizim|sizin|bu|su|o)$/.test(last) && /^(bu|su|o|evet|hayir|iste)$/.test(prev)) return 'done';
+    return /^(bu|su|o) kadar$|^bir daha$/.test(`${prev} ${last}`) ? 'done' : 'open';
+  }
+  if (CONDITION.test(last)) return 'open';
+  if (w.length < 2 || isPredicate(last) || /!["'”’)\s]*$/.test(raw) || /^(iyi|hayirli) (geceler|aksamlar|gunler|sabahlar)$/.test(w.join(' '))) return 'done';
+  return OBJECT.test(last) && !NOT_OBJECT.has(last) && !GERUND_NOUN.has(last) ? 'open' : 'maybe';
+}
+
+/** Duraklayarak söylenen iki parçayı birleştirir: yarım kalan parçanın sonuna konuşma tanımanın koyduğu nokta atılır. */
+export function joinParts(a, b) {
+  const first = sentenceState(a) === 'done' ? a : a.replace(/[\s.…]+$/, '');
+  return `${first} ${b}`.trim();
+}
+
+function isPredicate(x) {
+  if (QUESTION.has(x) || PREDICATE.has(x) || IMPERATIVE.has(x) || x.startsWith('degil')) return true;
+  return x.length >= 4 && !NOT_FINITE.has(x) && FINITE.test(x);
+}

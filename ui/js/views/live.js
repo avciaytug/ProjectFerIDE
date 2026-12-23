@@ -8,7 +8,7 @@
 import { S, renderStatusbar, saveSettings } from '../app.js';
 import { h, icon, toast, confirmBox, basename, store } from '../util.js';
 import { Mic, Player, encodeWav, levelDb, voicing, bytesToB64 } from '../audio.js';
-import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf } from '../voicecmd.js';
+import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf, sentenceState, joinParts } from '../voicecmd.js';
 import * as Chat from './chat.js';
 import * as Think from '../thinking.js';
 
@@ -74,9 +74,20 @@ const STILL_MS = 20000;
 const LONG_MS = 45000;
 // Sesli soru başka bir sohbetin süren işini bekliyorsa (yerel model aynı anda tek iş yapar) bu kadar sonra söylenir.
 const BUSY_NOTICE_MS = 2500;
-// Söylenen yazıya döküldüğünde kullanıcı yeniden konuşmaya başlamışsa metin en çok bu kadar bekletilir: duraklayarak
-// söylenen iki parça tek mesaj olur.
+// Söz bitti mi? Bitmiş cümleye END_MS sessizlikten sonra yanıt verilir. Yarım cümlede ("yarın sabah için…", bkz.
+// sentenceState) kullanıcı düşünüyordur: OPEN_MS beklenir. Yüklemi duyulmayan sözde ikisi de olabilir: yanıt hazırlanır ama
+// MAYBE_MS dolmadan seslendirilmez.
+const END_MS = 800;
+const OPEN_MS = 2400;
+const MAYBE_MS = 2200;
+// Yanıtını duymadan sözünü sürdüren kullanıcının iki parçası tek mesaj olur (bkz. continuesLast): aradaki en uzun süre ve
+// yanıtın en çok ne kadarı duyulmuş olabileceği. Bundan sonra söylenen, yanıta verilmiş bir karşılıktır.
+const JOIN_GAP_MS = 8000;
+const HEARD_MS = 1000;
+// Söylenen yazıya döküldüğünde kullanıcı yeniden konuşmaya başlamışsa metin en çok bu kadar bekletilir (yarım cümle daha
+// uzun): duraklayarak söylenen parçalar gönderilmeden birleşir.
 const HOLD_MS = 2500;
+const HOLD_OPEN_MS = 8000;
 // "Seni duydum ama anlayamadım" en çok bu sıklıkta sesli söylenir (ekranda her zaman görünür).
 const MISSED_SAY_MS = 60000;
 // "Hey Feride" dinleyicisi açılamadıysa (mikrofon başka programda, bellek dolu…) yeniden denemeler (sn).
@@ -129,6 +140,7 @@ export function summon() {
   if (L?.mode === 'active') {
     if (L.player.busy || L.pendingTts) {
       stopSpeaking(false);
+      L.sent = null;
       if (Chat.isRunning()) L.hush = 'run';
       L.player.chime('ok');
       setState(L.agentDone ? 'listening' : 'thinking');
@@ -211,10 +223,12 @@ function newState(mode, via) {
     ttsChain: Promise.resolve(), agentDone: true, approval: null, bargeIn: store('live.bargein') !== false,
     lastActivity: performance.now(), quietUntil: 0, greetUntil: 0, checking: false, queued: null, seg: null,
     spec: null, hush: false, warm: false, closeAfterSpeech: false, ignoreRun: false, waitingSend: false, holdMs: 0, workSub: '',
-    hist: new Float32Array(HIST_FRAMES), histN: 0, wakeInside: false, uttId: 0, stab: false, stabAt: 0, stabKey: null,
+    hist: new Float32Array(HIST_FRAMES), histN: 0, wakeInside: false, uttId: 0, stab: false, stabAt: 0, stabKey: null, stabN: 0,
     vst: null, voiced: false, soft: false, voicedMs: 0, softMs: 0, lastVoicedMs: 0, preV: [], waitAt: 0, waitSaid: false, prog: null,
     // Yazıya çevirme: süren iş sayısı, sonuçların sırası, gönderim sırası, bekletilen metin; `sess` her canlı sohbette artar.
-    sttPending: 0, stt: Promise.resolve(), sends: Promise.resolve(), held: null, sess: 0,
+    sttPending: 0, sttAt: 0, stt: Promise.resolve(), sends: Promise.resolve(), held: null, sess: 0,
+    // Son gönderilen sesli mesaj (bkz. continuesLast), yanıtın en erken seslendirileceği an ve onu bekleyen cümle.
+    sent: null, amending: false, speakAt: 0, gate: null, startAt: 0,
     // Feride konuşurken söylenmekte olan kısa söz ve onun çevrilmesi (bkz. shortWord).
     word: null, wordBusy: false,
     // Süren araç işi ({at, told}), son sesin bittiği an ve bu turda bir şey söylendi mi (bkz. waitNotice).
@@ -343,7 +357,7 @@ function activate({ via = 'wake', command = '' } = {}) {
   renderStatusbar();
   if (command) {
     L.player.chime('ok');
-    handleText(command);
+    handleText(command, { endAt: performance.now() - WAKE_END_MS });
     return;
   }
   greet();
@@ -352,6 +366,7 @@ function activate({ via = 'wake', command = '' } = {}) {
 function enterActive() {
   L.sess++;
   L.held = null;
+  L.sent = null;
   L.missed = 0;
   L.note = null;
   L.resume = [];
@@ -382,7 +397,7 @@ function toStandby(bye) {
   Object.assign(L, {
     el: null, onKey: null, mode: 'standby', via: 'wake', approval: null, hush: false, spec: null, seg: null,
     closeAfterSpeech: false, inSpeech: false, utt: [], uttMs: 0, silenceMs: 0, loudMs: 0, wakeInside: false,
-    waitAt: 0, prog: null, held: null, work: null, word: null,
+    waitAt: 0, prog: null, held: null, sent: null, work: null, word: null,
   });
   if (L.muted) { L.muted = false; L.mic.setMuted(false); }
   setState(L.warm ? 'standby' : 'preparing');
@@ -484,6 +499,7 @@ function tick() {
 function onFrame(f) {
   if (!L) return;
   L.frameAt = performance.now();
+  if (L.gate && L.frameAt >= L.speakAt) { L.gate(); L.gate = null; }
   const db = levelDb(f);
   L.micDb = db;
   const ms = L.frameMs;
@@ -526,15 +542,20 @@ function trackSpeech(f, db, ms) {
   if (L.soft) L.softMs += ms;
   // Sessizlik: gürültü tabanına yakın ya da konuşmanın tepe düzeyinin çok altında.
   const quiet = Math.max(L.floor + 6, Math.min(L.peakDb - 24, L.floor + 14));
-  if (db > quiet) { L.silenceMs = 0; L.spec = null; } else L.silenceMs += ms;
+  if (db <= quiet) { L.silenceMs += ms; return; }
+  L.silenceMs = 0;
+  if (L.spec?.shown) setSub('');
+  L.spec = null;
 }
 
 function beginSpeech() {
   L.inSpeech = true;
   L.uttId++;
+  L.startAt = performance.now() - L.loudMs;
   L.overPlay = L.player.busy; // Feride konuşurken başladı: kendi sesinin yankısı olabilir
   L.uttApproval = L.approval?.id || null; // hangi onay sorusuna yanıt (sorudan önce başlayan söz yanıt sayılmaz)
   L.stabKey = null;
+  L.stabN = 0;
   L.stabAt = 0;
   // Konuşmanın başlangıcı (algılanana kadar geçen süre) da konuşmadır: "Dur" gibi tek heceli komutlar kısa sayılıp atılmasın.
   L.holdMs = L.loudMs;
@@ -553,6 +574,8 @@ function endSpeech() {
   const r = {
     frames: L.utt, speechMs: L.uttMs - L.preMs - L.silenceMs + (L.holdMs || 0), spec: L.spec, voicedMs: L.voicedMs, softMs: L.softMs,
     inside: L.wakeInside, overPlay: L.overPlay, approval: L.uttApproval,
+    // Konuşmanın başladığı ve sustuğu an (gürültüde sessizlik ölçülemez: son insan sesine bakılır).
+    startAt: L.startAt, endAt: performance.now() - Math.max(L.silenceMs, L.uttMs - L.lastVoicedMs - 150),
   };
   L.inSpeech = false;
   L.wakeInside = false;
@@ -567,7 +590,7 @@ function endSpeech() {
 /**
  * Yazıya çevirir. `purpose`: speech (bitmiş söz), early (kısa duraklamada erken çeviri; yalnızca boştaki ekran kartında),
  * check (konuşma sürerken ara denetim), wake ("Hey Feride" denetimi). Ekran kartı meşgulse early ve check atlanıp hata
- * verir: üst üste binen işler asıl sözün çevrilmesini geciktirmesin.
+ * verir: üst üste binen işler asıl sözün çevrilmesini geciktirmesin. Dönüş: {text, engine}.
  */
 async function transcribe(frames, purpose = 'speech') {
   const wav = encodeWav(frames, L.mic.rate);
@@ -577,7 +600,7 @@ async function transcribe(frames, purpose = 'speech') {
     // Konuşma tarayıcıda zaten ayrıldı: sunucudaki ikinci VAD kapalı (kaydı bütünüyle atabiliyordu).
     const r = await S.rpc.call('voice.transcribe', { audio: bytesToB64(wav), mime: 'audio/wav', vad: false, purpose, info: true });
     me.sttRough = r.engine === 'cpu-fast'; // küçük modelle, kabaca çevrildi
-    return r.text;
+    return r;
   } finally {
     // Son çevirinin süresi: ekran kartı model sunucusuyla meşgulken uzar; uzun konuşmadaki ara denetimler seyrekleşir.
     me.sttMs = performance.now() - t0;
@@ -643,7 +666,7 @@ function nextQueued(me) {
 function windowCheck(frames, seg, from) {
   const me = L;
   me.checking = true;
-  transcribe(frames, 'wake').catch(() => '').then((t) => {
+  transcribe(frames, 'wake').then((r) => r.text, () => '').then((t) => {
     me.checking = false;
     if (L !== me || me.mode !== 'standby') return;
     const cmd = meaningful(t) ? findWake(t) : null;
@@ -671,7 +694,7 @@ async function runCheck(frames, anywhere = false) {
   me.checking = true;
   let cmd = null;
   try {
-    let text = (await transcribe(frames, 'wake')) || '';
+    let { text } = await transcribe(frames, 'wake');
     // "Hey" ile "Feride" arasında duraksandıysa ikisi ayrı parçalara düşer.
     if (performance.now() < me.greetUntil) text = `hey ${text}`;
     if (meaningful(text)) cmd = anywhere ? findWake(text) : matchWake(text);
@@ -692,7 +715,7 @@ async function fullCheck(frames) {
   const me = L;
   me.checking = true;
   let text = '';
-  try { text = (await transcribe(frames)) || ''; } catch { /* */ }
+  try { ({ text } = await transcribe(frames)); } catch { /* */ }
   me.checking = false;
   if (L !== me || me.mode !== 'standby') return;
   activate({ via: 'wake', command: findWake(text) || '' });
@@ -701,7 +724,7 @@ async function fullCheck(frames) {
 // ------------------------------------------------ canlı sohbet
 function activeFrame(f, db, ms) {
   const now = performance.now();
-  if (L.held && now - L.held.at > HOLD_MS) sendHeld();
+  if (heldReady()) sendHeld();
   // Söylenen yazıya çevrilirken de dinlenir: hemen ardından söylenen söz kaybolmaz.
   if (L.muted || L.state === 'preparing') return;
   // Uyandırmayla/kısayolla açılan sohbet bir süre konuşulmazsa beklemeye döner.
@@ -734,26 +757,47 @@ function activeFrame(f, db, ms) {
   }
   trackSpeech(f, db, ms);
   const speechMs = L.uttMs - L.preMs - L.silenceMs + (L.holdMs || 0);
-  // Kısa bir duraksamada konuşma şimdiden yazıya çevrilir; sessizlik sürerse bu sonuç kullanılır (~0,5 sn kazanç).
-  if (!L.spec && L.silenceMs >= 350 && speechMs >= MIN_SPEECH_MS && L.softMs >= MIN_HUMAN_MS) {
-    L.spec = { p: transcribe(L.utt.slice(), 'early').catch(() => null) };
-  }
+  // Kısa bir duraksamada konuşma şimdiden yazıya çevrilir; sessizlik sürerse bu sonuç kullanılır (~0,5 sn kazanç). Metin,
+  // cümlenin bitip bitmediğini de gösterir.
+  if (!L.spec && L.silenceMs >= 350 && speechMs >= MIN_SPEECH_MS && L.softMs >= MIN_HUMAN_MS) L.spec = early();
+  const limit = endLimit();
+  if (L.spec?.state === 'open' && L.silenceMs >= END_MS && !L.spec.shown) { L.spec.shown = true; setSub('Seni bekliyorum, devam et.'); }
   // Gürültülü ortamda ses düzeyi düşmez, konuşmanın bittiği sessizlikten anlaşılamaz: insan sesinin kesilmesi de
   // bitiş sayılır. İnsan sesi hiç yoksa (uğultu, tıkırtı, hışırtı) kayıt Whisper'a gönderilmeden atılır.
   if (L.uttMs >= 1500 && L.softMs < MIN_HUMAN_MS) { discardUtterance(); return; }
-  if (L.voicedMs >= 100 && L.uttMs - L.lastVoicedMs >= 900) { endUtterance(); return; }
+  if (L.voicedMs >= 100 && L.uttMs - L.lastVoicedMs >= limit + 100) { endUtterance(); return; }
   // Arkada müzik varken insan sesi de kesilmeyebilir: uzun konuşmada metin ara ara çıkarılır; iki denetimde aynıysa
   // konuşma bitmiş sayılır, ikisinde de anlamlı söz yoksa ses atılır.
   // Her denetim konuşmanın tamamını yeniden çevirir: çeviri yavaşken (ekran kartı meşgul) sıklığı azalır, yoksa
   // istekler konuşma tanımada birikir ve söylenenler dakikalarca geç yazıya döker.
   if (!L.stab && L.uttMs >= (L.wakeInside ? 2000 : 4000) && now - L.stabAt >= Math.max(1500, 2 * (L.sttMs || 0))) stabilityCheck();
-  if (L.silenceMs >= 800) endUtterance();
+  if (L.silenceMs >= limit) endUtterance();
   else if (L.uttMs >= 30000) {
     // 30 sn kesintisiz ses: çoğunlukla müzik ya da TV. Sohbet sürerken anlamlı söz duyulduysa kullanıcı uzun konuşuyordur;
     // söylediği atılmaz.
     if (L.stabKey && now - L.lastActivity < 45000) endUtterance();
     else { note('Uzun süredir kesintisiz ses var (müzik ya da televizyon olabilir). Seni dinliyorum.'); discardUtterance(); }
   }
+}
+
+/** Konuşma sürerken yapılan çeviri. `state`: metne göre cümlenin durumu (bkz. sentenceState); çeviri sürerken boştur. */
+function early() {
+  const spec = { p: null, state: '', shown: false };
+  const asked = justAsked();
+  spec.p = transcribe(L.utt.slice(), 'early').catch(() => null).then((r) => {
+    spec.state = r ? sentenceState(r.text, { asked }) : 'none';
+    return r;
+  });
+  return spec;
+}
+
+/** Sözün bitmiş sayılması için gereken sessizlik. Erken çeviri sürüyorsa sonucu beklenir: o metin nasılsa gerekecek. */
+const endLimit = () => (L.spec && (!L.spec.state || L.spec.state === 'open') ? OPEN_MS : END_MS);
+
+/** Feride az önce soru sordu mu? Kısa bir yanıt ("yarın için") o zaman tam cümledir. */
+function justAsked() {
+  const s = L.said[L.said.length - 1];
+  return !!s && !s.clip && performance.now() - s.at < 20000 && /\?["'”’)\s]*$/.test(s.text);
 }
 
 /** Feride konuşurken söylenen kısa söz: sözü kesilmeden yazıya çevrilir; "dur" ya da "sus" ise hemen susar. */
@@ -774,7 +818,7 @@ function shortWord(f, loud, ms) {
   const me = L;
   const { gen, sess } = me;
   me.wordBusy = true;
-  transcribe(w.frames).catch(() => '').then((text) => {
+  transcribe(w.frames).then((r) => r.text, () => '').then((text) => {
     me.wordBusy = false;
     if (L !== me || me.mode !== 'active' || me.sess !== sess || me.gen !== gen || me.inSpeech) return;
     if (!['stop', 'hush'].includes(voiceCommand(text)?.kind)) return;
@@ -797,18 +841,21 @@ function stabilityCheck() {
   const id = me.uttId;
   me.stab = true;
   me.stabAt = performance.now();
-  transcribe(me.utt.slice(), 'check').then((t) => (t || '').trim(), () => null).then((text) => {
+  transcribe(me.utt.slice(), 'check').catch(() => null).then((r) => {
     me.stab = false;
     if (L !== me || me.mode !== 'active' || !me.inSpeech || me.uttId !== id) return;
-    if (text === null) return; // denetim yapılamadı (ekran kartı meşgul): "söz yok" sayılmaz, konuşma atılmaz
-    const key = meaningful(text, me.voicedMs) ? norm(text) : '';
+    if (!r) return; // denetim yapılamadı (ekran kartı meşgul): "söz yok" sayılmaz, konuşma atılmaz
+    const key = meaningful(r.text, me.voicedMs) ? norm(r.text) : '';
     if (key && key === me.stabKey) {
-      me.spec = { p: Promise.resolve(text) }; // son metin kullanılır, yeniden çevrilmez
+      const state = sentenceState(r.text, { asked: justAsked() });
+      if (state === 'open' && ++me.stabN < 2) return; // yarım cümle: kullanıcı düşünüyor olabilir, bir denetim daha
+      me.spec = { p: Promise.resolve(r), state }; // son metin kullanılır, yeniden çevrilmez
       endUtterance();
       return;
     }
     if (!key && me.stabKey === '') { discardUtterance(); return; }
     me.stabKey = key;
+    me.stabN = 0;
   });
 }
 
@@ -834,9 +881,10 @@ function endUtterance() {
   if (u.speechMs < MIN_SPEECH_MS || u.softMs < MIN_HUMAN_MS) { nothingHeard(); return; }
   const sess = me.sess;
   const job = (u.spec ? u.spec.p : Promise.resolve(null))
-    .then((t) => (t === null ? transcribe(u.frames) : t))
-    .then((t) => ({ text: (t || '').trim() }), (error) => ({ error }));
+    .then((r) => r || transcribe(u.frames))
+    .then((r) => ({ ...r, text: (r.text || '').trim() }), (error) => ({ error }));
   me.sttPending++;
+  me.sttAt = performance.now();
   settle();
   me.stt = me.stt.then(() => job).then((r) => {
     me.sttPending--;
@@ -853,15 +901,15 @@ function endUtterance() {
     me.note = null;
     me.lastActivity = performance.now();
     if (u.approval && me.approval?.id === u.approval) voiceApproval(r.text);
-    else handleText(r.text, u.inside);
+    else handleText(r.text, u);
   }).catch((e) => console.error(e));
 }
 
 /** Söz çıkmadı: bekletilen metin varsa gönderilir, Feride'nin yarım kalan sözü sürer, ekran önceki duruma döner. */
 function nothingHeard() {
   if (!L.inSpeech && !L.sttPending) {
-    if (L.held) { sendHeld(); return; }
-    resumeSpeaking();
+    if (heldReady()) { sendHeld(); return; }
+    if (!L.held) resumeSpeaking();
   }
   settle();
 }
@@ -873,7 +921,7 @@ function resumeSpeaking() {
   if (L.hush === 'speech') L.hush = false;
   if (L.hush) return; // "sus" dendi ya da yeni talimat verildi: eski yanıt okunmaz
   if (rest.length) L.cuts++;
-  for (const t of rest) say(t);
+  for (const t of rest) say(t, true);
   if (L.text) pumpSentences(L.agentDone);
 }
 
@@ -913,11 +961,14 @@ function missedSpeech(error, speechMs, voicedMs) {
   say(text);
 }
 
-/** Yazıya dökülen söz: seslenme atılır, sesli komutsa hemen uygulanır, değilse ajana gider. */
-function handleText(raw, inside = false) {
+/**
+ * Yazıya dökülen söz: seslenme atılır, sesli komutsa hemen uygulanır, değilse ajana gider. `u`: sözün başladığı ve bittiği
+ * an (`startAt`, `endAt`), seslenmenin sözün ortasında olabileceği (`inside`).
+ */
+function handleText(raw, u = {}) {
   if (!L) return;
   // "Hey Feride, …" diye başlayan cümlede seslenme atılır (müzik/TV sürerken uyandıysa seslenmeden öncesi de).
-  const w = inside ? findWake(raw) : matchWake(raw);
+  const w = u.inside ? findWake(raw) : matchWake(raw);
   let text = w === null ? raw : w;
   const cmd = text ? voiceCommand(text) : null;
   const ends = cmd && ['stop', 'hush', 'bye'].includes(cmd.kind);
@@ -935,36 +986,69 @@ function handleText(raw, inside = false) {
     L.you.textContent = text;
     runCommand(cmd).catch((e) => console.error(e)).finally(() => {
       if (!L || L.mode !== 'active' || L.inSpeech || L.sttPending) return;
-      if (L.held) sendHeld(); else resumeSpeaking();
+      if (heldReady()) sendHeld(); else if (!L.held) resumeSpeaking();
     });
     return;
   }
-  const at = L.held?.at ?? performance.now();
-  text = [L.held?.text, text].filter(Boolean).join(' ');
-  L.held = { text, at };
+  const now = performance.now();
+  const prev = L.held;
+  if (prev) text = text ? joinParts(prev.text, text) : prev.text;
+  const state = sentenceState(text, { asked: justAsked() });
+  const endAt = u.endAt ?? now;
+  L.held = { text, state, at: prev?.at ?? now, startAt: prev?.startAt ?? u.startAt ?? now, endAt, until: state === 'open' ? endAt + OPEN_MS : 0 };
   L.you.textContent = text;
-  // Kullanıcı sözünü sürdürüyor ya da ardından söylediği henüz çevriliyor: parçalar birleşsin diye kısa bir süre beklenir.
-  if (L.inSpeech || L.sttPending) { settle(); return; }
-  sendHeld();
+  if (heldReady()) sendHeld(); else settle();
+}
+
+/**
+ * Bekletilen metin gönderilebilir mi? Yarım cümlenin devamı biraz beklenir. Kullanıcı sözünü sürdürüyorsa ya da ardından
+ * söylediği henüz çevriliyorsa da beklenir: parçalar birleşsin.
+ */
+function heldReady() {
+  const m = L.held;
+  if (!m) return false;
+  const now = performance.now();
+  const cap = m.state === 'open' ? HOLD_OPEN_MS : HOLD_MS;
+  if (L.sttPending) return now - Math.max(m.at, L.sttAt) > cap;
+  return now >= (L.inSpeech ? m.at + cap : m.until);
 }
 
 /** Bekletilen metni gönderir. */
 function sendHeld() {
-  const { text } = L.held;
+  const m = L.held;
   L.held = null;
   if (!L.inSpeech && !L.approval) setState('thinking');
-  queueSend(text);
+  queueSend(m);
 }
 
 /** Gönderimler sırayla yapılır: aynı sohbette iki istek çakışmasın. */
-function queueSend(text) {
+function queueSend(m) {
   const me = L;
   const sess = me.sess;
-  me.sends = me.sends.then(() => (L === me && me.mode === 'active' && me.sess === sess ? deliver(text) : null)).catch((e) => console.error(e));
+  me.sends = me.sends.then(() => (L === me && me.mode === 'active' && me.sess === sess ? deliver(m) : null)).catch((e) => console.error(e));
 }
 
-async function deliver(text) {
+/**
+ * Bu söz, yanıtı henüz duyulmamış son mesajın devamı mı? Feride "bitti" sanıp yanıta hazırlanırken kullanıcı sözünü
+ * sürdürmüştür. Araç çalışmaya başladıysa değildir: yaptığı geri alınamaz, söz ek talimat olur.
+ */
+function continuesLast({ startAt }) {
+  const s = L.sent;
+  if (!s?.turn || s.tool || s.session !== Chat.currentId() || !startAt) return false;
+  return startAt - s.endAt < JOIN_GAP_MS && (!s.heardAt || startAt - s.heardAt < HEARD_MS);
+}
+
+async function deliver(m) {
+  const { text } = m;
   L.cuts = 0;
+  if (continuesLast(m)) {
+    // İki parça tek mesaj olur; ilk parçaya hazırlanan yanıt hiç verilmemiş sayılır.
+    const { sent } = L;
+    const all = { ...m, text: joinParts(sent.text, text), startAt: sent.startAt };
+    L.you.textContent = all.text;
+    if (await sendText(all, sent.turn)) return;
+    if (!L || L.mode !== 'active') return;
+  }
   if (Chat.isRunning() && !L.ignoreRun) {
     // Görev sürüyor: durdurmadan ek talimat olarak ver (Skydive gibi çalışırken yönlendirme).
     if (await Chat.steerText(text)) {
@@ -980,11 +1064,12 @@ async function deliver(text) {
     }
     if (!L || L.mode !== 'active') return;
   }
-  L.her.textContent = '';
-  await sendText(text);
+  await sendText(m);
 }
 
-async function sendText(text) {
+/** `amend`: yerine geçilecek son mesajın tur numarası (bkz. continuesLast). Dönüş: gönderildi mi. */
+async function sendText({ text, state, startAt = 0, endAt = performance.now() }, amend = 0) {
+  L.her.textContent = '';
   L.gen++;
   L.text = '';
   L.inCode = false;
@@ -997,16 +1082,20 @@ async function sendText(text) {
     ? 'Derin düşünüyor; yanıt biraz gecikebilir.' : '';
   settle();
   if (L.state === 'thinking') setSub(L.workSub);
-  // Sözü kesilen tur kapanana kadar bekle (aynı sohbette tek görev çalışır).
-  L.waitingSend = true;
-  for (let i = 0; i < 50 && Chat.isRunning(); i++) await new Promise((r) => setTimeout(r, 100));
-  if (!L) return;
-  L.ignoreRun = false;
-  L.waitingSend = false;
+  if (amend) {
+    L.ignoreRun = L.amending = Chat.isRunning(); // geri alınan turun kalan olayları yok sayılır
+  } else {
+    // Sözü kesilen tur kapanana kadar bekle (aynı sohbette tek görev çalışır).
+    L.waitingSend = true;
+    for (let i = 0; i < 50 && Chat.isRunning(); i++) await new Promise((r) => setTimeout(r, 100));
+    if (!L) return false;
+    L.ignoreRun = false;
+    L.waitingSend = false;
+  }
   if (!modelChosen()) {
     L.agentDone = true;
     say('Henüz bir model seçilmedi. Model Merkezi\'nden bir model seç ya da "modeller neler" diye sor.');
-    return;
+    return true;
   }
   L.waitAt = L.soundAt = performance.now();
   L.waitSaid = false;
@@ -1014,8 +1103,21 @@ async function sendText(text) {
   L.work = null;
   L.busy = null;
   L.busySaid = false;
-  const ok = await Chat.sendText(text, { voice: true });
-  if (!ok && L) { L.agentDone = true; L.waitAt = 0; if (L.mode === 'active') settle(); }
+  L.speakAt = state === 'maybe' ? endAt + MAYBE_MS : 0;
+  const sent = L.sent = { text, startAt, endAt, turn: 0, session: null, tool: false, heardAt: 0 };
+  const turn = await Chat.sendText(text, { voice: true, amend });
+  if (!L) return !!turn;
+  if (turn) {
+    sent.turn = turn;
+    sent.session = Chat.currentId();
+    return true;
+  }
+  L.sent = null;
+  L.waitAt = 0;
+  L.ignoreRun = L.amending = false;
+  L.agentDone = !Chat.isRunning();
+  if (L.mode === 'active') settle();
+  return false;
 }
 
 /** Yanıt gecikiyor: bir kez, nedenine göre sesli bilgi (yanıtın ilk sözcüğü ya da onay gelince beklenmez). */
@@ -1084,6 +1186,7 @@ export function onModelStatus(st, prev) {
 // ---------------------------------------------------------------- sesli komutlar
 async function runCommand(cmd) {
   const running = Chat.isRunning();
+  L.sent = null; // komuttan sonra söylenen, önceki mesajın devamı değildir
   switch (cmd.kind) {
     case 'stop':
       if (running) { stopSpeaking(true); L.agentDone = true; say('Durdurdum.'); } else { stopSpeaking(false); playClip('ok'); }
@@ -1201,9 +1304,15 @@ export function onAgentEvent(ev) {
   if (ev.kind === 'content' || ev.kind === 'tool_start' || ev.kind === 'approval' || ev.kind === 'done') { L.waitAt = 0; L.prog = null; }
   // Sözü kesilen turun geç gelen parçaları seslendirilmez.
   if (L.ignoreRun) {
-    if (ev.kind === 'done') { L.ignoreRun = false; L.agentDone = !L.waitingSend; maybeListen(); }
+    if (ev.kind === 'done') {
+      L.ignoreRun = false;
+      L.agentDone = !L.waitingSend && !L.amending;
+      L.amending = false;
+      maybeListen();
+    }
     return;
   }
+  if (L.sent && (ev.kind === 'tool_start' || ev.kind === 'approval')) L.sent.tool = true;
   switch (ev.kind) {
     case 'start':
       L.agentDone = false;
@@ -1261,7 +1370,7 @@ export function onAgentEvent(ev) {
       hideApproval();
       if (ev.error) say('Bir hata oluştu, ayrıntılar sohbette.');
       // Ek talimat görev biterken geldiyse ajana ulaşmadı: yeni mesaj olarak gönderilir.
-      if (ev.unsent?.length) { queueSend(ev.unsent.join('\n')); break; }
+      if (ev.unsent?.length) { queueSend({ text: ev.unsent.join('\n') }); break; }
       maybeListen();
       break;
     default:
@@ -1283,8 +1392,8 @@ function pumpSentences(final) {
       const before = L.text.slice(0, fence);
       L.text = L.text.slice(fence + 3);
       L.inCode = true;
-      if (before.trim()) say(before);
-      if (!L.codeSaid) { L.codeSaid = true; say('Kodu ekranda gösteriyorum.'); }
+      if (before.trim()) say(before, true);
+      if (!L.codeSaid) { L.codeSaid = true; say('Kodu ekranda gösteriyorum.', true); }
       continue;
     }
     // Kısa ilk parça hızlı başlasın; sonrakiler doğal cümle grupları halinde.
@@ -1301,13 +1410,13 @@ function pumpSentences(final) {
         // Sonda yarım kalmış ``` ihtimali yok sayılır.
         const rest = L.text.replace(/`+$/, '');
         L.text = '';
-        if (rest.trim()) say(rest);
+        if (rest.trim()) say(rest, true);
       }
       return;
     }
     const sentence = L.text.slice(0, cut);
     L.text = L.text.slice(cut);
-    say(sentence);
+    say(sentence, true);
   }
 }
 
@@ -1326,13 +1435,14 @@ function speechText(t) {
     .trim();
 }
 
-function say(raw) {
+/** Cümleyi seslendirir. `answer`: ajanın yanıtından (kısa bildirim değil). */
+function say(raw, answer = false) {
   if (!L) return;
   const text = speechText(raw);
   if (!text || !/[\p{L}\p{N}]/u.test(text)) return;
   const me = L;
   const gen = L.gen;
-  const item = { text };
+  const item = { text, answer };
   L.spoke = true;
   L.saying.push(item);
   L.pendingTts++;
@@ -1341,6 +1451,8 @@ function say(raw) {
     if (L !== me || gen !== me.gen) return;
     try {
       const b64 = await S.rpc.call('voice.speak', { text });
+      // Söz bitmemiş olabilir (bkz. MAYBE_MS). Zamanlayıcı yerine ses çerçeveleri sayılır: pencere arkadayken yavaşlamazlar.
+      if (L === me && performance.now() < me.speakAt) await new Promise((r) => { me.gate = r; });
       if (L === me && gen === me.gen) await play(b64, item);
     } catch (e) {
       me.saying = me.saying.filter((x) => x !== item);
@@ -1360,8 +1472,9 @@ function play(b64, item, clip = false) {
     start: () => {
       const now = performance.now();
       me.said = me.said.filter((x) => now - x.at < 20000);
-      me.said.push({ text: item.text, at: now });
+      me.said.push({ text: item.text, at: now, clip });
       me.clip = clip;
+      if (item.answer && me.sent) me.sent.heardAt ||= now;
     },
     end: () => { me.saying = me.saying.filter((x) => x !== item); },
   });
@@ -1405,6 +1518,9 @@ function maybeListen() {
 
 function stopSpeaking(stopAgent) {
   L.gen++;
+  L.speakAt = 0; // bekletilen cümle varsa atılır (bkz. MAYBE_MS)
+  L.gate?.();
+  L.gate = null;
   L.pendingTts = 0;
   L.text = '';
   L.saying = [];
@@ -1421,6 +1537,7 @@ function interrupt() {
     L.agentDone = true;
     L.hush = false;
     L.held = null;
+    L.sent = null;
     setState('listening');
   } else if (L.muted) {
     toggleMute();

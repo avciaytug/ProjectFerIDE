@@ -57,6 +57,8 @@ pub struct Run {
     pub reported: Mutex<HashSet<String>>,
     /// Görev sürerken kullanıcının yazdıkları (yönlendirme): bir sonraki adımda modele öncelikli olarak verilir.
     pub steer: Mutex<Vec<String>>,
+    /// Tur bitti ve `done` olayı yayınlandı.
+    pub ended: CancellationToken,
 }
 
 /// Bitmiş bir turun sonucu. Yalnızca bellekte tutulur (MCP raporu ajanın neden durduğunu buradan söyler).
@@ -84,6 +86,8 @@ pub struct StartOptions {
     pub workspace: Option<PathBuf>,
     /// Yeni oturumu başlatan istemci (ör. "claude-code").
     pub origin: Option<String>,
+    /// Geri alınan mesajdan bu mesaja taşınan FerIDE bilgisi (bkz. [`withdraw`]).
+    pub info: Option<String>,
 }
 
 /// Bir kullanıcı turunun (tüm model adımlarının) toplam token kullanımı.
@@ -226,6 +230,7 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
         pending: Mutex::new(vec![]),
         reported: Mutex::new(HashSet::new()),
         steer: Mutex::new(vec![]),
+        ended: CancellationToken::new(),
     });
     {
         let mut runs = core.runs.lock().unwrap();
@@ -239,9 +244,9 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
     }
     let core2 = Arc::clone(core);
     let sid = session_id.clone();
-    let (text, images) = (o.text, o.images);
+    let (text, images, info) = (o.text, o.images, o.info);
     tokio::spawn(async move {
-        let res = run_turn(&core2, &run, text, images, turn).await;
+        let res = run_turn(&core2, &run, text, images, info, turn).await;
         let (reason, error) = match res {
             Ok(r) => (r, None),
             Err(e) => ("error".to_string(), Some(e.to_string())),
@@ -266,8 +271,41 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
         emit(&core2, &sid, "done", json!({
             "reason": reason, "error": error, "seconds": seconds, "usage": usage, "voice": run.voice, "unsent": unsent
         }));
+        run.ended.cancel();
     });
     Ok((session_id, turn))
+}
+
+/// Son mesajı geri alma isteğinin sonucu (bkz. [`withdraw`]).
+#[derive(Debug, PartialEq)]
+pub enum Withdraw {
+    /// Mesaj ve varsa yanıtı geçmişten çıktı. İçindeki, FerIDE'nin o mesaja eklediği bilgi.
+    Gone(Option<String>),
+    /// Geri alınmadı; sohbette süren görev yok.
+    Kept,
+    /// Geri alınmadı; görev sürüyor.
+    Busy,
+}
+
+/// Kullanıcının `turn` numaralı son mesajını geri alır: canlı sohbette sözünü, yanıtını duymadan sürdürdü; iki parça tek mesaj
+/// olarak yeniden gönderilecek. Süren tur durdurulur ve bu işlev, turun `done` olayı yayınlandıktan sonra döner. Araç
+/// çalıştıysa ne tur durdurulur ne geçmiş değişir: yapılan iş geri alınamaz, söz ek talimat olarak verilebilir.
+pub async fn withdraw(core: &Core, session_id: &str, turn: u32) -> anyhow::Result<Withdraw> {
+    let last = core.sessions.meta(session_id)?.turns == turn;
+    let run = core.runs.lock().unwrap().get(session_id).cloned();
+    if let Some(run) = run {
+        if !last || !core.sessions.can_withdraw(session_id)? {
+            return Ok(Withdraw::Busy);
+        }
+        stop(core, session_id);
+        if tokio::time::timeout(std::time::Duration::from_secs(8), run.ended.cancelled()).await.is_err() {
+            anyhow::bail!("Önceki yanıt durdurulamadı.");
+        }
+    }
+    Ok(match last.then(|| core.sessions.withdraw_last(session_id)).transpose()?.flatten() {
+        Some(m) => Withdraw::Gone(m["info"].as_str().map(String::from)),
+        None => Withdraw::Kept,
+    })
 }
 
 /// Sohbette yanıt bekleyen onay kartları (yalnızca ajan çalışıyorsa).
@@ -336,7 +374,7 @@ fn user_message(text: &str, images: &[String]) -> Value {
     json!({"role": "user", "content": parts})
 }
 
-async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<String>, turn: u32) -> anyhow::Result<String> {
+async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<String>, carried: Option<String>, turn: u32) -> anyhow::Result<String> {
     let sid = run.session_id.clone();
     let settings = core.settings();
     let meta = core.sessions.meta(&sid)?;
@@ -358,7 +396,8 @@ async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<St
     }
     // İlgili hafıza kayıtları sistem istemine değil ilk mesaja girer: istem kullanıcı yazmadan önce okunabilsin.
     let related = title_needed.then(|| prompt::related_memories(core, &text, Some(&meta.created_at))).flatten();
-    let info: Vec<String> = news.into_iter().chain(related).collect();
+    // Geri alınan mesajın bilgisi yenisine geçer; ilk mesajda gerek yok, hafıza kayıtları yeni metne göre bulunur.
+    let info: Vec<String> = carried.filter(|_| !title_needed).into_iter().chain(news).chain(related).collect();
     if !info.is_empty() {
         saved_umsg["info"] = json!(info.join("\n\n"));
     }
@@ -1643,6 +1682,7 @@ mod loop_tests {
                 pending: Mutex::new(vec![]),
                 reported: Mutex::new(HashSet::new()),
                 steer: Mutex::new(vec![]),
+                ended: CancellationToken::new(),
             }),
             thinking: crate::llm::Thinking::none(),
             expert: false,
@@ -1662,6 +1702,7 @@ mod loop_tests {
             pending: Mutex::new(vec![]),
             reported: Mutex::new(HashSet::new()),
             steer: Mutex::new(vec![]),
+            ended: CancellationToken::new(),
         })
     }
 

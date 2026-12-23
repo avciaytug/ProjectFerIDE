@@ -490,6 +490,16 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
                 .map(str::trim)
                 .filter(|o| !o.is_empty() && o.len() <= 40 && o.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
                 .map(String::from);
+            // Canlı sohbet: kullanıcı, yanıtını henüz duymadığı mesajını (tur `amend`) sürdürdü. Eski mesaj geri alınır; `text`
+            // iki parçanın birleşimidir. O turda araç çalıştıysa mesaj gönderilmez (`busy`): söz ek talimat olur.
+            let (mut amended, mut info) = (false, None);
+            if let (Some(s), Some(t)) = (p["session"].as_str(), p["amend"].as_u64()) {
+                match agent::withdraw(core, s, t as u32).await? {
+                    agent::Withdraw::Busy => return Ok(json!({"session": s, "busy": true})),
+                    agent::Withdraw::Kept => {}
+                    agent::Withdraw::Gone(i) => (amended, info) = (true, i),
+                }
+            }
             let (sid, turn) = agent::start_with(
                 core,
                 agent::StartOptions {
@@ -500,9 +510,10 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
                     typed: origin.is_none(),
                     workspace,
                     origin,
+                    info,
                 },
             )?;
-            json!({"session": sid, "turn": turn})
+            json!({"session": sid, "turn": turn, "amended": amended})
         }
         // Kısa görev raporu (MCP köprüsü): `wait_secs` > 0 ise tur bitene, yeni bir onay isteği çıkana ya da süre
         // dolana kadar bekler. Dönüş: rapor, istemciye gidecek metin ve beklemenin neden bittiği.

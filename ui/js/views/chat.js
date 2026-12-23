@@ -31,6 +31,7 @@ let earlierEl = null;
 let earlierBusy = false;
 let loadSeq = 0; // sohbet değişince artar: geç gelen eski yanıtlar yok sayılır
 let stale = false; // olay kaçırıldı: tur bitince sohbet yeniden yüklenir
+let amending = false; // geri alınan turun son olayı (`done`) bekleniyor (bkz. amendLast)
 
 export const currentId = () => session;
 /** Açık sohbette daha önce konuşuldu mu (yeni sohbette modelin işleyeceği bir geçmiş yok)? */
@@ -372,6 +373,7 @@ function renderEmpty() {
 export function newChat() {
   if (running) { toast('Önce çalışan görevi durdurun ya da bitmesini bekleyin.', 'warn'); }
   loadSeq++;
+  amending = false;
   live = null;
   session = null;
   meta = null;
@@ -401,6 +403,7 @@ export async function load(id) {
   meta = data.meta;
   checkpoints = data.checkpoints || [];
   stale = false;
+  amending = false;
   titleEl.textContent = meta.title;
   msgsEl.innerHTML = '';
   live = null;
@@ -722,6 +725,11 @@ export function onAgentEvent(ev) {
   if (ev.kind === 'prewarm') { Live.onAgentEvent(ev); return; }
   if (ev.kind === 'todos' && ev.session === session) renderTodos(ev.todos);
   if (ev.session !== session) { otherSessionEvent(ev); return; }
+  if (amending) {
+    if (ev.kind === 'done') { amending = false; live?.block.el.remove(); live = null; }
+    Live.onAgentEvent(ev);
+    return;
+  }
   if (!live && ev.kind !== 'done') live = newLiveBlock();
   handleEvent(ev);
   Live.onAgentEvent(ev);
@@ -964,10 +972,43 @@ async function steer(text) {
   }
 }
 
-/** Canlı sesli sohbetten gelen metni gönderir. */
-export async function sendText(text, { voice = false } = {}) {
+/**
+ * Canlı sesli sohbetten gelen metni gönderir. `amend`: metin, bu numaralı son turun mesajının yerine geçer. Dönüş: başlayan
+ * turun numarası; gönderilemediyse `false`.
+ */
+export async function sendText(text, { voice = false, amend = 0 } = {}) {
+  if (amend) return amendLast(text, amend);
   if (running) return false;
   return submit(text, [], voice);
+}
+
+/** Kullanıcı, yanıtını duymadan sesli mesajını sürdürdü: mesaj ve hazırlanan yanıt yerini iki parçanın birleşimine bırakır. */
+async function amendLast(text, turn) {
+  const old = [...msgsEl.querySelectorAll('.msg.user')].reverse().find((b) => Number(b.dataset.turn) === turn);
+  if (!session || !old) return false;
+  const was = running;
+  const sid = session;
+  amending = running;
+  setRunning(true);
+  let r;
+  try { r = await S.rpc.call('chat.send', { session, text, images: [], voice: true, amend: turn }); } catch (e) { toast(e.message, 'err'); }
+  if (session !== sid) return r?.turn || false; // bu arada başka bir sohbet açıldı
+  if (!r || r.busy) { // araç çalışmaya başlamış: söz ek talimat olarak verilir
+    const going = was && amending;
+    amending = false;
+    setRunning(going);
+    if (going) stale = true; else if (was) reloadCurrent(); // bu arada gelen olaylar ekrana işlenmedi
+    return false;
+  }
+  if (amending) live = null; // eski turun bloğu; yenisi `start` olayıyla açılır
+  const bubble = userBubble({ content: text, voice: true }, r.turn);
+  if (r.amended) {
+    old.replaceWith(bubble);
+    for (let n = bubble.nextElementSibling; n;) { const next = n.nextElementSibling; if (n !== live?.block.el) n.remove(); n = next; }
+  } else if (live) live.block.el.before(bubble);
+  else msgsEl.append(bubble);
+  scrollBottom(true);
+  return r.turn;
 }
 
 async function submit(text, images, voice) {
@@ -989,7 +1030,7 @@ async function submit(text, images, voice) {
     const r = await S.rpc.call('chat.send', { session, text, images, voice });
     bubble.dataset.turn = r.turn;
     if (!session) { session = r.session; store('session', session); Sessions.refresh(); }
-    return true;
+    return r.turn;
   } catch (e) {
     setRunning(false);
     if (live) { live.status.remove(); live.block.body.append(h('div', { class: 'error-box' }, e.message)); live = null; }
