@@ -274,7 +274,7 @@ async function say(text, opt) {
   return T;
 }
 /** Sözü zaman çizelgesine koyar (`ms` verilirse o süreye sığdırır); bittiği anı döndürür. */
-function speak(text, at, { who = 'ben', db = -28, speech = 0.95, ms = 0, turkish = 0.99 } = {}) {
+function speak(text, at, { who = 'ben', db = -28, speech = 0.995, ms = 0, turkish = 0.99 } = {}) {
   const words = text.split(' ').map((t) => ({ t, ms: 140 + 55 * t.replace(/\W/gu, '').length }));
   const fit = ms ? ms / words.reduce((n, w) => n + w.ms + 45, 0) : 1;
   for (const { t, ms: len } of words) {
@@ -656,6 +656,17 @@ await scenario('ortam: kalabalıktan gelen "evet" izin vermez, Feride yeniden so
     check(sim.answers[0]?.a === 'allow', JSON.stringify(sim.answers));
     await advance(3000);
   }
+});
+await scenario('ortam: uğultuyla aynı kayıtta çevrilen gerçek söz elenmez', async () => {
+  await open({ sttMs: 4000, gpuBusy: true });
+  await say('merhaba feride nasılsın');
+  await advance(900);
+  await say('şarkı söylüyor bunlar', CROWD);
+  await advance(900);
+  await say('yarın hava nasıl olacak');
+  await advance(15000);
+  check(sim.stt.at(-1).ms > 3000 && !sim.stt.at(-1).language, `birlikte çevrilmeli: ${JSON.stringify(sim.stt)}`);
+  check(/hava nasıl olacak/.test(users().at(-1)) && !skips().length, JSON.stringify([users(), skips().map((x) => x.textContent)]));
 });
 await scenario('ortam: "dur" kalabalıkta da geçerlidir', async () => {
   await open({ model: () => ({ say: 'Bir varmış bir yokmuş, evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş. Dinleyen uyurmuş.' }) });

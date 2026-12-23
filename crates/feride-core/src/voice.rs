@@ -1079,11 +1079,12 @@ fn foreign(text: &str) -> bool {
 
 /// Sürekli dinleyen canlı sohbette kullanıcının sözü sayılmayan kayıt: Türkçe olmayan konuşma, bütünüyle bir video vedası ya da
 /// kalabalık uğultusundan ve yaratık seslerinden uydurulmuş bir söz. Uydurulan söz Türkçedir ("Tamam, bu ne?"), kayıt değildir:
-/// olasılığı 23 oyun sesinde en çok 0,02 çıktı; uzaktan ya da gürültüde söylenen cümlelerde ise 0,9'dan büyüktü. Tek sözcükte
-/// ("Dur", "Evet") bu ölçü zayıftır (en az 0,01), sınır bu yüzden daha düşüktür.
+/// olasılığı 23 oyun sesinde en çok 0,02 çıktı; uzaktan ya da gürültüde söylenen cümlelerde ise 0,9'dan büyüktü. Bir iki
+/// sözcükte ("Dur", "Evet") bu ölçü zayıftır (en az 0,01), sınır bu yüzden daha düşüktür; tek harf ("O.") sözcük sayılmaz.
 pub fn not_the_user(t: &Transcript) -> bool {
     let words = plain_words(&t.text);
-    let limit = if words.split(' ').count() < 3 { 0.005 } else { 0.05 };
+    let short = words.chars().count() > 1 && words.split(' ').count() < 3;
+    let limit = if short { 0.005 } else { 0.05 };
     foreign(&t.text) || FAREWELL.is_match(&words) || (!words.is_empty() && t.turkish.is_some_and(|p| p < limit))
 }
 
@@ -1448,7 +1449,7 @@ mod tests {
 
     #[test]
     fn words_invented_from_a_crowd() {
-        for (t, p) in [("-Tamam, bu ne? -Tamam, bu ne?", 0.0), ("Evet.", 0.001), ("Şarkı söylüyor.", 0.0), ("Bir hatla ayette.", 0.03)] {
+        for (t, p) in [("-Tamam, bu ne? -Tamam, bu ne?", 0.0), ("Evet.", 0.001), ("Şarkı söylüyor.", 0.0), ("Bir hatla ayette.", 0.03), ("O.", 0.01)] {
             assert!(not_the_user(&heard(t, Some(p))), "{t}");
             assert!(!not_the_user(&heard(t, None)), "{t}"); // dil denetlenmediyse söz sayılır
         }

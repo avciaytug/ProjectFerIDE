@@ -645,12 +645,16 @@ function speechChance(f, db) {
 /** Çerçevelerin en yüksek konuşma olasılığı ve insan sesine benzerliği `min`i aşanların süresi. */
 const chanceOf = (frames) => frames.reduce((m, f) => Math.max(m, f.p), 0);
 /**
- * Ne kadar net bir konuşma (0..1)? Kalabalık uğultusu ve yaratık sesleri de konuşmaya benzer ama ondan pek emin olunmaz:
- * ölçülen oyun seslerinde (150 çalış) en çok 0,75; yakından söylenen sözlerin %94'ünde bunun üstünde.
+ * Ne kadar net bir konuşma? Konuşma parçalarının olasılıkları logaritmik ölçekte ortalanır: 0,9 ile 0,999 ayrılsın. Kalabalık
+ * uğultusu ve yaratık sesleri de konuşmaya benzer ama ondan bu kadar emin olunmaz: 238 oyun sesinde en çok 3,1 çıktı,
+ * yakından söylenen sözlerin %95'inde MURKY'nin üstünde.
  */
-const clarity = (frames) => { const n = (min) => frames.filter((f) => f.p >= min).length; return n(0.9) / (n(CLEAR) || 1); };
-const MURKY = 0.75;
-const SURE_CLARITY = 0.85; // izin sorulurken
+const clarity = (frames) => {
+  const speech = frames.filter((f) => f.p >= CLEAR);
+  return speech.reduce((s, f) => s + Math.min(6, Math.log(f.p / (1 - f.p))), 0) / (speech.length || 1);
+};
+const MURKY = 3.6;
+const SURE_CLARITY = 4.3; // izin sorulurken
 const voicedIn = (frames, min, chance = 0) => frames.filter((f) => f.v > min && f.p >= chance).length * L.frameMs;
 
 function trackSpeech(f, db, ms) {
@@ -745,17 +749,18 @@ function endSpeech(back = 0) {
  * kartı meşgulse early ve check atlanıp hata verir: üst üste binen işler asıl sözün çevrilmesini geciktirmesin. Dönüş:
  * {text, engine, who, ambient, turkish}; `who` (me | unsure | other) yalnızca kullanıcı sesini tanıttıysa vardır ve yazıya
  * çevirmenin yanında belirlenir (speaker.rs); zaten biliniyorsa istenmez. `ambient`: ortamdan geldiği anlaşılan metin (yabancı
- * dildeki konuşma, kalabalık uğultusundan uydurulan söz); `text` o zaman boştur. Net konuşmaya benzemeyen kaydın Türkçe olup
- * olmadığına da bakılır (`turkish`: olasılığı); bu, çeviriyi biraz uzattığı için net sözde yapılmaz.
+ * dildeki konuşma, kalabalık uğultusundan uydurulan söz); `text` o zaman boştur. Net konuşmaya benzemeyen (`clear`, bkz.
+ * clarity) kaydın Türkçe olup olmadığına da bakılır (`turkish`: olasılığı); bu, çeviriyi biraz uzattığı için net sözde
+ * yapılmaz.
  */
-async function transcribe(frames, purpose = 'speech', who = true) {
+async function transcribe(frames, purpose = 'speech', who = true, clear = clarity(frames)) {
   const wav = encodeWav(frames, L.mic.rate);
   const me = L;
   const t0 = performance.now();
   me.running++;
   try {
     // Konuşma tarayıcıda zaten ayrıldı: sunucudaki ikinci VAD kapalı (kaydı bütünüyle atabiliyordu).
-    const language = (purpose === 'speech' || purpose === 'early') && clarity(frames) < (me.approval ? SURE_CLARITY : MURKY);
+    const language = (purpose === 'speech' || purpose === 'early') && clear < (me.approval ? SURE_CLARITY : MURKY);
     const r = await S.rpc.call('voice.transcribe', { audio: bytesToB64(wav), mime: 'audio/wav', vad: false, purpose, who, language, info: true });
     me.sttRough = r.engine === 'cpu-fast'; // küçük modelle, kabaca çevrildi
     return r;
@@ -1253,7 +1258,9 @@ function runQueue() {
   const { sess } = me;
   const u = merged(batch);
   (u.spec ? u.spec.p : Promise.resolve(null))
-    .then((r) => r || transcribe(u.clips ? joinClips(u.clips, me.mic.rate, GAP_MS) : u.frames, 'speech', !u.who))
+    // Birlikte çevrilenlerin biri netse kayıt söz sayılır: yanındaki uğultu, kullanıcının sözünü eletmesin.
+    .then((r) => r || (u.clips ? transcribe(joinClips(u.clips, me.mic.rate, GAP_MS), 'speech', !u.who, Math.max(...u.clips.map(clarity)))
+      : transcribe(u.frames, 'speech', !u.who)))
     .then(async (r) => ({ ...r, text: (await stopWord(u, r.text || '')) || (r.text || '').trim() }))
     .catch((error) => ({ error }))
     .then((r) => {
