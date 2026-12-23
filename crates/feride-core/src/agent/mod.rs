@@ -54,6 +54,7 @@ impl From<String> for Steer {
 
 pub struct Run {
     pub session_id: String,
+    pub turn: u32,
     pub cancel: CancellationToken,
     pub approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalAnswer>>>,
     pub started: Instant,
@@ -71,6 +72,8 @@ pub struct Run {
     pub reported: Mutex<HashSet<String>>,
     /// Görev sürerken kullanıcının yazdıkları (yönlendirme): bir sonraki adımda modele öncelikli olarak verilir.
     pub steer: Mutex<Vec<Steer>>,
+    /// Turu başlatan mesaj sohbete yazıldı.
+    pub saved: CancellationToken,
     /// Tur bitti ve `done` olayı yayınlandı.
     pub ended: CancellationToken,
 }
@@ -238,6 +241,7 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
     let turn = core.sessions.meta(&session_id).map(|m| m.turns + 1).unwrap_or(1);
     let run = Arc::new(Run {
         session_id: session_id.clone(),
+        turn,
         cancel: CancellationToken::new(),
         approvals: Mutex::new(HashMap::new()),
         started: Instant::now(),
@@ -247,6 +251,7 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
         pending: Mutex::new(vec![]),
         reported: Mutex::new(HashSet::new()),
         steer: Mutex::new(vec![]),
+        saved: CancellationToken::new(),
         ended: CancellationToken::new(),
     });
     {
@@ -275,21 +280,23 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
             sid.clone(),
             Outcome { turn, reason: reason.clone(), error: error.clone(), seconds, steps: usage.steps },
         );
-        core2.runs.lock().unwrap().remove(&sid);
         core2.flights.run_ended(&sid);
         if run.voice {
             // Kullanıcı yanıtı dinleyip yeni sorusunu sorarken model bir süre daha sesli sohbete ayrılır.
             core2.flights.voice_run_ended(&sid);
         }
+        let usage = if usage.steps > 0 { serde_json::to_value(&usage).ok() } else { None };
+        // Liste kilitliyken: biten göreve artık talimat eklenemez, `done` olayından önce de bu sohbette yeni tur başlayamaz.
+        let mut runs = core2.runs.lock().unwrap();
         // Görev biterken yazılıp ajana ulaşamayan ek talimatlar arayüze geri verilir.
         let unsent = std::mem::take(&mut *run.steer.lock().unwrap());
         let unsent_aside = !unsent.is_empty() && unsent.iter().all(|s| s.aside);
         let unsent: Vec<String> = unsent.into_iter().map(|s| s.text).collect();
-        let usage = if usage.steps > 0 { serde_json::to_value(&usage).ok() } else { None };
         emit(&core2, &sid, "done", json!({
             "reason": reason, "error": error, "seconds": seconds, "usage": usage, "voice": run.voice, "unsent": unsent,
             "unsent_aside": unsent_aside
         }));
+        runs.remove(&sid);
         run.ended.cancel();
     });
     Ok((session_id, turn))
@@ -310,17 +317,25 @@ pub enum Withdraw {
 /// olarak yeniden gönderilecek. Süren tur durdurulur ve bu işlev, turun `done` olayı yayınlandıktan sonra döner. Araç
 /// çalıştıysa ne tur durdurulur ne geçmiş değişir: yapılan iş geri alınamaz, söz ek talimat olarak verilebilir.
 pub async fn withdraw(core: &Core, session_id: &str, turn: u32) -> anyhow::Result<Withdraw> {
-    let last = core.sessions.meta(session_id)?.turns == turn;
+    let limit = std::time::Duration::from_secs(8);
     let run = core.runs.lock().unwrap().get(session_id).cloned();
     if let Some(run) = run {
-        if !last || !core.sessions.can_withdraw(session_id)? {
+        // Az önce gönderilen mesaj sohbete henüz yazılmamış olabilir.
+        let saved = async {
+            tokio::select! {
+                _ = run.saved.cancelled() => {}
+                _ = run.ended.cancelled() => {}
+            }
+        };
+        if run.turn != turn || tokio::time::timeout(limit, saved).await.is_err() || !core.sessions.can_withdraw(session_id)? {
             return Ok(Withdraw::Busy);
         }
         stop(core, session_id);
-        if tokio::time::timeout(std::time::Duration::from_secs(8), run.ended.cancelled()).await.is_err() {
+        if tokio::time::timeout(limit, run.ended.cancelled()).await.is_err() {
             anyhow::bail!("Önceki yanıt durdurulamadı.");
         }
     }
+    let last = core.sessions.meta(session_id)?.turns == turn;
     Ok(match last.then(|| core.sessions.withdraw_last(session_id)).transpose()?.flatten() {
         Some(m) => Withdraw::Gone(m["info"].as_str().map(String::from)),
         None => Withdraw::Kept,
@@ -457,6 +472,7 @@ async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, said: Said, turn: u32) -> an
             m.title = crate::util::truncate_end(text.lines().next().unwrap_or("Yeni sohbet").trim(), 60);
         }
     })?;
+    run.saved.cancel();
     // origin: turu başlatan istemci (ör. "claude-code"); arayüz başka sohbetteyse kullanıcıya haber verir.
     emit(core, &sid, "start", json!({"turn": turn, "title_needed": title_needed, "origin": meta.origin}));
 
@@ -1723,6 +1739,7 @@ mod loop_tests {
             vision: false,
             run: Arc::new(Run {
                 session_id: "deneme".into(),
+                turn: 1,
                 cancel: CancellationToken::new(),
                 approvals: Mutex::new(HashMap::new()),
                 started: Instant::now(),
@@ -1732,6 +1749,7 @@ mod loop_tests {
                 pending: Mutex::new(vec![]),
                 reported: Mutex::new(HashSet::new()),
                 steer: Mutex::new(vec![]),
+                saved: CancellationToken::new(),
                 ended: CancellationToken::new(),
             }),
             thinking: crate::llm::Thinking::none(),
@@ -1743,6 +1761,7 @@ mod loop_tests {
     fn voice_run(session: &str) -> Arc<Run> {
         Arc::new(Run {
             session_id: session.into(),
+            turn: 1,
             cancel: CancellationToken::new(),
             approvals: Mutex::new(HashMap::new()),
             started: Instant::now(),
@@ -1752,8 +1771,34 @@ mod loop_tests {
             pending: Mutex::new(vec![]),
             reported: Mutex::new(HashSet::new()),
             steer: Mutex::new(vec![]),
+            saved: CancellationToken::new(),
             ended: CancellationToken::new(),
         })
+    }
+
+    #[tokio::test]
+    async fn a_message_is_taken_back_even_before_it_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_ctx(dir.path()).core;
+        let id = core.sessions.create(None, None).unwrap().id;
+        let run = voice_run(&id);
+        core.runs.lock().unwrap().insert(id.clone(), run.clone());
+        // Başka bir turun mesajı istenirse süren göreve dokunulmaz.
+        assert_eq!(withdraw(&core, &id, 7).await.unwrap(), Withdraw::Busy);
+        assert!(!run.cancel.is_cancelled());
+        let (c, sid) = (Arc::clone(&core), id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            c.sessions.append(&sid, &json!({"role": "user", "content": "yarın sabah için", "voice": true})).unwrap();
+            c.sessions.touch(&sid, |m| (m.turns, m.message_count) = (1, 1)).unwrap();
+            run.saved.cancel();
+            run.cancel.cancelled().await;
+            c.runs.lock().unwrap().remove(&sid);
+            run.ended.cancel();
+        });
+        assert_eq!(withdraw(&core, &id, 1).await.unwrap(), Withdraw::Gone(None));
+        assert!(core.sessions.messages(&id).unwrap().is_empty());
+        assert_eq!(withdraw(&core, &id, 1).await.unwrap(), Withdraw::Kept);
     }
 
     #[tokio::test]
