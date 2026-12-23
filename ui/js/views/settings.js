@@ -403,11 +403,40 @@ async function voice(body) {
     field('"Hey Feride" ile uyandırma', 'FerIDE açıkken (küçültülmüş olsa da) mikrofon dinlemede kalır. "Hey Feride" deyince Feride hemen "Evet, dinliyorum" der ve sizi dinler; '
       + 'bir süre konuşmazsanız yeniden beklemeye geçer. Ses bilgisayarınızdan çıkmaz, kaydedilmez. Konuşma tanıma motoru açık kalır (~1 GB ekran belleği).',
       check(!!v.wake_word, (x) => saveSettings({ voice: { wake_word: x } }), 'Etkin')),
+    ...ownVoice(v, st.speaker),
     field('Her yerden çağırma', hotkeyNote(v), check(v.summon_hotkey !== false, (x) => saveSettings({ voice: { summon_hotkey: x } }), 'Etkin')),
     h('div', { class: 'small muted', style: { margin: '2px 0 10px' } },
       'Canlı sohbette görev sürerken konuşursanız söyledikleriniz görevi durdurmadan ajana ek talimat olarak gider. Hemen uygulanan sesli komutlar: '
       + '"dur", "sus", "yeni sohbet", "hangi modeli kullanıyorsun", "modeller neler", "Gemma modeline geç", "düşünmeyi aç / kapat", "düşünce seviyesini yüksek yap", "görüşürüz".'),
     field('Dene', null, h('button', { class: 'btn sm', disabled: !st.installed, onclick: () => import('./chat.js').then((c) => c.speak('Merhaba, ben Feride. Sesim düzgün geliyor mu?')) }, icon('volume'), 'Örnek cümle'))));
+}
+
+/** Ses ayırma: canlı sohbette yalnızca sesini tanıtan kişi dinlenir. */
+function ownVoice(v, sp) {
+  if (!sp) return [];
+  const introduce = async () => { await (await import('./live.js')).introduce(); if (el?.isConnected && tab === 'voice') render(); };
+  const forget = async () => {
+    if (!(await confirmBox('Ses izini sil', 'Feride bu cihazda sesini unutacak ve canlı sohbette herkesi dinleyecek. İstediğin zaman yeniden tanıtabilirsin.', 'Sil', true))) return;
+    try {
+      await S.rpc.call('voice.forget');
+      await saveSettings({ voice: { only_me: false } });
+    } catch (e) { toast(e.message, 'err'); return; }
+    (await import('./live.js')).speakerChanged({ enrolled: false });
+    render();
+  };
+  const about = 'FerIDE\'yi bu cihazda kullanan kişinin sesi tanınır; canlı sohbette televizyon, sokak sesi ya da odadaki başka biri mesaja dönüşmez, izni de '
+    + 'yalnızca o verebilir. Başkasının sözü ekranda görünür ve tek tıkla gönderilebilir. Ses kaydı saklanmaz; ses izi yalnızca bu cihazda, şifreli durur.';
+  if (!sp.enrolled) return [field('Yalnızca beni dinle', about, h('button', { class: 'btn sm', onclick: introduce }, icon('mic'), 'Sesimi tanıt'))];
+  return [
+    field('Yalnızca beni dinle', about, h('div', { class: 'col', style: { gap: '6px' } },
+      check(v.only_me, (x) => saveSettings({ voice: { only_me: x } }).then(render), 'Etkin'),
+      h('div', { class: 'row', style: { gap: '6px' } },
+        h('span', { class: 'small muted' }, `Sesin tanıtıldı (${relTime(sp.at)})`),
+        h('button', { class: 'btn sm', onclick: introduce }, 'Yeniden tanıt'),
+        h('button', { class: 'btn sm', onclick: forget }, icon('trash'), 'Ses izini sil')))),
+    v.only_me ? field('Başkasıyla konuşurken sus', 'Odadaki birine seslendiğinde ya da onunla konuştuğunda Feride bunun kendisine söylenmediğini anlamaya çalışır ve susar. '
+      + 'Emin değilse yanıt verir; adını söylersen her zaman seni dinler.', check(v.addressee !== false, (x) => saveSettings({ voice: { addressee: x } }), 'Etkin')) : null,
+  ];
 }
 
 /** Her yerden çağırma kısayolunun açıklaması; kayıtlı kısayol masaüstü uygulamasından sonradan okunur. */

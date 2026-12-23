@@ -160,14 +160,15 @@ export function toast(text, kind = '', ms = 4200, onclick = null) {
   setTimeout(() => t.remove(), ms);
 }
 
-export function modal({ title, body, actions = [], wide = false, onClose }) {
+/** `sticky`: pencerenin dışına tıklanınca kapanmaz. */
+export function modal({ title, body, actions = [], wide = false, sticky = false, onClose }) {
   const back = h('div', { class: 'modal-back' });
   const m = h('div', { class: 'modal', style: wide ? { width: 'min(860px, 94vw)' } : {} });
   const close = (v) => { back.remove(); onClose?.(v); };
   const foot = h('div', { class: 'mf' }, actions.map((a) => h('button', { class: `btn ${a.cls || ''}`, onclick: () => { const r = a.run?.(); if (r !== false) close(a.value); } }, a.label)));
   m.append(h('div', { class: 'mh' }, title), h('div', { class: 'mb' }, body), foot);
   back.append(m);
-  back.addEventListener('mousedown', (e) => { if (e.target === back) close(undefined); });
+  back.addEventListener('mousedown', (e) => { if (e.target === back && !sticky) close(undefined); });
   document.body.append(back);
   const first = m.querySelector('input,textarea,select');
   first?.focus();

@@ -121,6 +121,10 @@ let clips = { key: '' };
 let clipsBusy = null;
 /** Kullanıcının sesinin tanındığı son mikrofon. */
 let ownerMic = null;
+/** Bu cihazda tanıtılan ses ({ enrolled }); ses ayırma bu bilgisayarda çalışmıyorsa null. */
+let speaker = null;
+/** Ses tanıtma penceresi açık: mikrofon ona bırakılır. */
+let held = false;
 
 /** Canlı sohbet ekranı açık mı (bekleme kipi sayılmaz). */
 export const isActive = () => !!L && L.mode === 'active';
@@ -136,10 +140,44 @@ export const wakeErrorText = () => wakeError;
 
 /** Canlı sohbeti açar (düğme, Ctrl+Shift+V ya da her yerden çağırma kısayolu). */
 export async function open({ via = 'manual' } = {}) {
-  if (L?.mode === 'active') return;
+  if (L?.mode === 'active' || held) return;
+  if (via === 'manual' && !store('live.introduced') && await ready(true)) {
+    // İlk açılış: sesini tanıtması bir kez önerilir.
+    store('live.introduced', true);
+    if (speaker && !speaker.enrolled) await introduce(true);
+    if (L?.mode === 'active') return;
+  }
   if (L?.mode === 'standby') { activate({ via }); return; } // ses motorları hâlâ yükleniyorsa da: ilk söz bekletilir
   if (!(await ready(true))) return;
   await boot('active', via);
+}
+
+/** Ses tanıtma penceresini açar; canlı sohbet o sırada kapalıdır. Dönüş: ses tanıtıldı mı. */
+export async function introduce(first = false) {
+  if (held) return false;
+  held = true;
+  if (L) teardown();
+  try {
+    const done = await (await import('./enroll.js')).open({ first });
+    if (done) speakerChanged({ enrolled: true });
+    return done;
+  } finally {
+    held = false;
+    syncStandby();
+  }
+}
+
+/** Canlı sohbetten ses tanıtma: pencere kapanınca sohbet yeniden açılır. */
+async function introduceAndReturn() {
+  await introduce();
+  open();
+}
+
+/** Tanıtılan ses değişti ya da silindi. */
+export function speakerChanged(sp) {
+  speaker = sp;
+  ownerMic = null;
+  if (L) showGuard();
 }
 
 /** Kapatır; "Hey Feride" açıksa mikrofon bekleme kipinde kalır. */
@@ -170,7 +208,7 @@ export function summon() {
 export function syncStandby() {
   if (syncing) { syncing.again = true; return syncing.p; }
   const run = async () => {
-    if (!S.settings?.voice?.wake_word) {
+    if (!S.settings?.voice?.wake_word || held) {
       wakeError = '';
       if (L?.mode === 'standby') teardown();
       renderStatusbar();
@@ -207,6 +245,7 @@ async function ready(interactive) {
     if (interactive) toast(e.message, 'err'); else wakeError = e.message;
     return false;
   }
+  speaker = st.speaker || null;
   if (!st.installed) {
     if (!interactive) { wakeError = 'Ses paketi kurulu değil (Ayarlar > Ses > Kur).'; return false; }
     window.ipc?.postMessage('show');
@@ -438,7 +477,7 @@ function buildUi() {
   const you = h('div', { class: 'live-you' });
   const her = h('div', { class: 'live-her' });
   const skipBox = h('div', { class: 'live-skips' });
-  const guard = h('button', { class: 'live-guard tiny hidden', onclick: togglePaused });
+  const guard = h('button', { class: 'live-guard tiny hidden', onclick: guardClick });
   const approvalBox = h('div', { class: 'live-approval hidden' });
   const muteBtn = h('button', { class: 'live-btn', title: 'Mikrofonu kapat/aç (M)', onclick: toggleMute }, icon('mic'));
   const stopBtn = h('button', { class: 'live-btn', title: 'Sözünü kes (Boşluk)', onclick: interrupt }, icon('stop'));
@@ -479,11 +518,12 @@ function setState(s) {
   L.state = s;
   if (!L.el) { if (prev !== s) renderStatusbar(); return; } // bekleme kipinde ekran yok
   L.el.dataset.state = L.muted && (s === 'listening' || s === 'hearing') ? 'muted' : s;
-  L.label.textContent = L.muted && s === 'listening' ? STATE_LABEL.muted : STATE_LABEL[s] || s;
+  L.label.textContent = L.muted && s === 'listening' ? STATE_LABEL.muted
+    : s === 'hearing' && guarding() && !L.probe.mine ? 'Duyuyorum…' : STATE_LABEL[s] || s; // kim olduğu henüz belli değil
   if (s === 'listening') setSub(idleSub());
   if (s === 'thinking' && prev !== 'thinking') setSub(L.workSub || '');
   if (s === 'hearing' || s === 'transcribing') setSub('');
-  if (s === 'approval') setSub(S.settings?.voice?.only_me ? '"Evet, izin veriyorum" ya da "hayır" de, veya aşağıdan seç.' : '"Evet" ya da "hayır" de, veya aşağıdan seç.');
+  if (s === 'approval') setSub(separating() ? '"Evet, izin veriyorum" ya da "hayır" de, veya aşağıdan seç.' : '"Evet" ya da "hayır" de, veya aşağıdan seç.');
   if (s === 'speaking') setSub(L.bargeIn ? 'Araya girmek için konuşmaya başla ya da küreye dokun.' : 'Susturmak için küreye dokun.');
 }
 
@@ -1052,7 +1092,8 @@ function isEcho(text) {
 // başkasının konuşması Feride'nin sözünü kesmesin, yanıtını bekletmesin, kullanıcının sözüne karışmasın.
 
 /** Yalnızca kullanıcı mı dinleniyor? */
-const guarding = () => !!S.settings?.voice?.only_me && !L.paused;
+const separating = () => !!(S.settings?.voice?.only_me && speaker?.enrolled);
+const guarding = () => separating() && !L.paused;
 /** Kullanıcı ya da henüz kim olduğu anlaşılmayan biri mi konuşuyor? */
 const talking = () => L.inSpeech && !L.foreign;
 /** Kullanıcı, arkadaki konuşmadan belirgin biçimde yüksek sesle mi konuşuyor? */
@@ -1182,13 +1223,23 @@ function dropSkip(item) {
   L.skips = L.skips.filter((x) => x !== item);
 }
 
-/** Üstteki düğme: kim dinleniyor? */
+/** Üstteki düğme: kim dinleniyor? Ses tanıtılmadıysa tanıtmayı önerir. */
 function showGuard() {
   if (!L.guard) return;
-  L.guard.classList.toggle('hidden', !S.settings?.voice?.only_me);
-  L.guard.classList.toggle('off', L.paused);
-  L.guard.textContent = L.paused ? 'Herkesi dinliyor' : 'Yalnızca seni dinliyor';
-  L.guard.title = L.paused ? 'Yeniden yalnızca seni dinlesin' : 'Bu sohbette herkesi dinlesin (izinleri yine yalnızca sen verebilirsin)';
+  const on = guarding();
+  L.guard.classList.toggle('hidden', !speaker);
+  L.guard.classList.toggle('off', !on);
+  L.guard.textContent = on ? 'Yalnızca seni dinliyor' : speaker?.enrolled ? 'Herkesi dinliyor' : 'Sesini tanıt';
+  L.guard.title = on ? 'Bu sohbette herkesi dinlesin (izinleri yine yalnızca sen verebilirsin)'
+    : speaker?.enrolled ? 'Yalnızca seni dinlesin' : 'Feride sesini tanısın; televizyon ya da başkaları konuşunca karışmasın';
+  if (L.state === 'listening') setState('listening');
+}
+
+function guardClick() {
+  if (!L) return;
+  if (!speaker?.enrolled) introduceAndReturn();
+  else if (guarding()) togglePaused();
+  else listenOnlyMe(false);
 }
 
 function togglePaused() {
@@ -1555,8 +1606,11 @@ async function runCommand(cmd, who = '') {
       handleText(skip.text, { sure: true });
       break;
     }
+    case 'enroll':
+      if (speaker) introduceAndReturn();
+      break;
     case 'listen':
-      if (cmd.only) await listenOnlyMe();
+      if (cmd.only) await listenOnlyMe(true);
       else if (!guarding()) say('Zaten herkesi dinliyorum.');
       else if (who !== 'me') say('Sesini tanıyamadım; bunu yalnızca sen isteyebilirsin. Ekranın üstündeki düğmeyi de kullanabilirsin.');
       else { togglePaused(); say('Tamam, bu sohbette herkesi dinliyorum.'); }
@@ -1575,18 +1629,15 @@ async function runCommand(cmd, who = '') {
   }
 }
 
-/** "Yalnızca beni dinle": ses tanıtıldıysa ayarı açar ya da duraklatmayı kaldırır. */
-async function listenOnlyMe() {
-  if (!S.settings?.voice?.only_me) {
-    const st = await S.rpc.call('voice.status').catch(() => null);
-    if (!L) return;
-    if (!st?.speaker?.enrolled) { say('Önce sesini tanımam gerek. Ayarlar\'da Ses bölümünü açıp "Sesimi tanıt" düğmesine bas.'); return; }
-    await saveSettings({ voice: { only_me: true } });
-    if (!L) return;
-  }
+/** "Yalnızca beni dinle": ayarı açar ya da duraklatmayı kaldırır; ses tanıtılmadıysa tanıtma penceresini açar. */
+async function listenOnlyMe(aloud) {
+  if (!speaker?.enrolled) { if (speaker) introduceAndReturn(); else say('Bu bilgisayarda sesleri ayıramıyorum.'); return; }
+  if (!S.settings.voice.only_me) await saveSettings({ voice: { only_me: true } });
+  if (!L) return;
   L.paused = false;
+  L.strikes = 0;
   showGuard();
-  say('Tamam, yalnızca seni dinliyorum.');
+  if (aloud) say('Tamam, yalnızca seni dinliyorum.');
 }
 
 /** "gemma-4-26B-A4B-it-Q4_K_M.gguf" → "gemma 4 26B A4B" (okunabilir). */

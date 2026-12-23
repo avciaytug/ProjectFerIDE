@@ -51,7 +51,7 @@ globalThis.window = {};
 
 // ---------------------------------------------------------------- taklit parçalar
 let sim;
-const stored = {};
+const stored = { 'live.introduced': true };
 class Mic {
   constructor() { this.rate = 48000; }
   async start(cb) { sim.onFrame = cb; }
@@ -92,7 +92,7 @@ class Player {
   close() { this.stop(); }
 }
 async function rpc(method, p) {
-  if (method === 'voice.status') return { installed: true };
+  if (method === 'voice.status') return { installed: true, speaker: { enrolled: sim.enrolled } };
   if (method === 'voice.speak') { await wait(p.keep ? 1 : sim.ttsMs); return { text: p.text, keep: !!p.keep }; }
   if (method === 'voice.transcribe') return transcribe(p);
   if (method === 'voice.who') { sim.probes++; await wait(100); return { who: speaker(p.audio, true) }; }
@@ -109,7 +109,7 @@ async function transcribe({ audio, purpose }) {
   await wait(sim.sttMs + audio.length * FRAME * 0.02);
   let text = words.map((w) => w.text).join(' ');
   if (text) { text = text[0].toLocaleUpperCase('tr') + text.slice(1); if (!/[.!?,…]$/.test(text)) text += '.'; }
-  return { text, engine: 'gpu', ...(S.settings.voice.only_me && { who: speaker(audio, false) }) };
+  return { text, engine: 'gpu', ...(S.settings.voice.only_me && sim.enrolled && { who: speaker(audio, false) }) };
 }
 /** Ses ayırmanın taklidi: kısa kayıtta emin olamaz; uzun kayıtta kullanıcının sesi bir yerde yeterince duyulduysa tanır. */
 function speaker(audio, probe) {
@@ -209,6 +209,7 @@ globalThis.__sim = {
   h: (tag, attrs, ...kids) => new El(tag, attrs || {}, kids), icon: () => null, basename: (p) => p, confirmBox: async () => true,
   toast: (t) => sim.toasts.push(t), store: (k, v) => (v === undefined ? stored[k] : (stored[k] = v)),
   Mic, Player, encodeWav: (frames) => frames.slice(), bytesToB64: (x) => x, levelDb: (f) => f.db, voicing: (f) => ({ v: f.v, st: null }),
+  introduce: async (opt) => { sim.introduced.push(opt); await wait(30000); return sim.introduceOk && (sim.enrolled = S.settings.voice.only_me = true); },
   Chat, Think: { currentLevel: () => 'medium', LEVELS: [['minimal'], ['medium']], levelPatch: () => ({}), levelLabel: (x) => x },
 };
 const src = readFileSync(path.join(root, 'ui/js/views/live.js'), 'utf8')
@@ -216,15 +217,18 @@ const src = readFileSync(path.join(root, 'ui/js/views/live.js'), 'utf8')
     ? `import {${names}} from '${pathToFileURL(path.join(root, 'ui/js/voicecmd.js')).href}';` : `const {${names}} = globalThis.__sim;`))
   .replace(/^import \* as (\w+) from '[^']*';/gm, 'const $1 = globalThis.__sim.$1;');
 const dir = mkdtempSync(path.join(tmpdir(), 'feride-canli-'));
-writeFileSync(path.join(dir, 'live.mjs'), src);
-const Live = await import(pathToFileURL(path.join(dir, 'live.mjs')).href);
-rmSync(dir, { recursive: true });
+writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+writeFileSync(path.join(dir, 'enroll.js'), 'export const open = globalThis.__sim.introduce;');
+writeFileSync(path.join(dir, 'live.js'), src);
+const Live = await import(pathToFileURL(path.join(dir, 'live.js')).href);
+process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
 
 // ---------------------------------------------------------------- senaryo araçları
 function reset(opt = {}) {
   sim = {
     track: [], log: [], audio: [], stt: [], toasts: [], answers: [], run: null, turn: 0, amends: 0, onFrame: null, muted: false, gpuBusy: false,
-    sttMs: 120, ttsMs: 150, thinkMs: 600, tokenMs: 25, model: () => ({}), onlyMe: false, wake: false, probes: 0, ducks: [], mic: `mikrofon ${++mics}`, ...opt,
+    sttMs: 120, ttsMs: 150, thinkMs: 600, tokenMs: 25, model: () => ({}), onlyMe: false, wake: false, probes: 0, ducks: [], mic: `mikrofon ${++mics}`,
+    introduced: [], introduceOk: true, enrolled: !!opt.onlyMe, ...opt,
   };
   Object.assign(S.settings.voice, { only_me: sim.onlyMe, wake_word: sim.wake });
 }
@@ -587,6 +591,56 @@ await scenario('başkası: "Hey Feride" herkese yanıt verir, isteği yalnızca 
     Live.syncStandby();
     await advance(200);
   }
+});
+
+// ---------------------------------------------------------------- ses tanıtma
+await scenario('tanıtma: canlı sohbet ilk açılışta bir kez önerir, sonra açılır', async () => {
+  for (const ok of [true, false]) {
+    stored['live.introduced'] = undefined;
+    reset({ introduceOk: ok });
+    Live.open();
+    await advance(1000);
+    check(sim.introduced.length === 1 && sim.introduced[0].first === true && !sim.onFrame, 'önerilmeli; mikrofon pencereye bırakılmalı');
+    await advance(31000);
+    check(!!sim.onFrame && guard() === (ok ? 'Yalnızca seni dinliyor' : 'Sesini tanıt'), `sohbet açılmalı: ${guard()}`);
+    await say('bana bir fıkra anlat lütfen');
+    await advance(4000);
+    check(users().length === 1, JSON.stringify(users()));
+    Live.close();
+    await advance(200);
+    Live.open();
+    await advance(1000);
+    check(sim.introduced.length === 1 && !!sim.onFrame, 'ikinci kez önerilmemeli');
+    Live.close();
+  }
+});
+await scenario('tanıtma: sesle istenince pencere açılır, bitince sohbet sürer', async () => {
+  for (const t of ['sesimi tanı', 'yalnızca beni dinle']) {
+    await open({ enrolled: false });
+    await say(t);
+    await advance(2000);
+    check(sim.introduced.length === 1 && !sim.onFrame, `"${t}": ${JSON.stringify(sim.introduced)}`);
+    await advance(31000);
+    check(!!sim.onFrame && guard() === 'Yalnızca seni dinliyor', guard());
+  }
+});
+await scenario('dinleme: "herkesi dinle" yalnızca kullanıcıdan kabul edilir, "yalnızca beni dinle" geri döndürür', async () => {
+  await open({ onlyMe: true });
+  await say('artık herkesi dinle lütfen', { who: 'misafir' });
+  await advance(4000);
+  check(guard() === 'Yalnızca seni dinliyor' && users().length === 0, `${guard()} ${JSON.stringify(users())}`);
+  await say('feride artık herkesi dinle lütfen');
+  await advance(4000);
+  check(guard() === 'Herkesi dinliyor', guard());
+  await say('merhaba ben de buradayım nasılsınız', { who: 'misafir' });
+  await advance(4000);
+  check(users().length === 1 && guard() === 'Herkesi dinliyor', `misafir dinlenmeli: ${JSON.stringify(users())}`);
+  await say('peki yarın hava nasıl olacak acaba');
+  await advance(4000);
+  check(users().length === 2 && guard() === 'Herkesi dinliyor', 'kullanıcının kapattığını kullanıcının sesi geri açmamalı');
+  await say('feride artık yalnızca beni dinle');
+  await advance(4000);
+  check(guard() === 'Yalnızca seni dinliyor' && users().length === 2, guard());
 });
 
 // ---------------------------------------------------------------- odadakilerle konuşma
