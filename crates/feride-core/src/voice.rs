@@ -94,6 +94,14 @@ const TURKISH: &[&str] = &[
     "filmi", "dizi", "diziyi", "oyun", "oyunu", "sesi", "videoyu", "sayfa", "dosya", "ekran", "bilgisayar", "bak", "gir", "sil",
     "kur", "dur", "sus", "iptal", "yeter", "da", "de", "dan", "den", "nin", "nun", "yi", "yu", "ye", "ya", "yla", "yle",
 ];
+/// Tek başına da söylenen sözcükler (yanıtlar, sorular, seslenmeler, sayılar, günler), aksansız. Bkz. `not_the_user`.
+const SHORT_ANSWERS: &str = "evet hayir tamam olur olmaz peki dur sus yeter iptal bekle merhaba selam gunaydin hey feride alo efendim \
+    devam et basla kapat ac oku anlat tekrarla gonder sil gec ileri geri neden niye nicin nasil nerede nereye ne kim kac hangisi zaman \
+    var yok mi mu simdi sonra once bugun yarin dun sabah ogle oglen aksam gece hafta sonu pazartesi sali carsamba persembe cuma \
+    cumartesi pazar bir iki uc dort bes alti yedi sekiz dokuz on yirmi otuz kirk elli altmis yetmis seksen doksan yuz bin ilki \
+    birinci birincisi ikinci ikincisi ucuncu ucuncusu ikisi de hepsi hicbiri istanbul ankara izmir kirmizi mavi yesil sari beyaz \
+    siyah guzel harika super dogru yanlis anladim anlamadim bilmiyorum duymadim tesekkur tesekkurler ederim sag ol sagol lutfen \
+    fark etmez farketmez istiyorum istemiyorum isterim istemem ses sesi muzik muzigi isik isigi daha az cok biraz buyuk kucuk";
 
 use crate::paths::Paths;
 use crate::proc::KillHandle;
@@ -1080,11 +1088,12 @@ fn foreign(text: &str) -> bool {
 /// Sürekli dinleyen canlı sohbette kullanıcının sözü sayılmayan kayıt: Türkçe olmayan konuşma, bütünüyle bir video vedası ya da
 /// kalabalık uğultusundan ve yaratık seslerinden uydurulmuş bir söz. Uydurulan söz Türkçedir ("Tamam, bu ne?"), kayıt değildir:
 /// olasılığı 23 oyun sesinde en çok 0,02 çıktı; uzaktan ya da gürültüde söylenen cümlelerde ise 0,9'dan büyüktü. Bir iki
-/// sözcükte ("Dur", "Evet") bu ölçü zayıftır (en az 0,01), sınır bu yüzden daha düşüktür; tek harf ("O.") sözcük sayılmaz.
+/// sözcükte bu ölçü zayıftır (uzaktan "Merhaba" 0,007, "Evet" 0,013); tek başına da söylenen sözcüklerde sınır bu yüzden daha
+/// düşüktür. "Hırmızı." ve "O." gibi uydurmalar bunlardan değildir.
 pub fn not_the_user(t: &Transcript) -> bool {
     let words = plain_words(&t.text);
-    let short = words.chars().count() > 1 && words.split(' ').count() < 3;
-    let limit = if short { 0.005 } else { 0.05 };
+    let answer = |w: &str| w.parse::<u32>().is_ok() || SHORT_ANSWERS.split_whitespace().any(|a| a == w);
+    let limit = if words.split(' ').count() < 3 && words.split(' ').all(answer) { 0.005 } else { 0.05 };
     foreign(&t.text) || FAREWELL.is_match(&words) || (!words.is_empty() && t.turkish.is_some_and(|p| p < limit))
 }
 
@@ -1449,9 +1458,19 @@ mod tests {
 
     #[test]
     fn words_invented_from_a_crowd() {
-        for (t, p) in [("-Tamam, bu ne? -Tamam, bu ne?", 0.0), ("Evet.", 0.001), ("Şarkı söylüyor.", 0.0), ("Bir hatla ayette.", 0.03), ("O.", 0.01)] {
+        for (t, p) in [
+            ("-Tamam, bu ne? -Tamam, bu ne?", 0.0),
+            ("Evet.", 0.001),
+            ("Şarkı söylüyor.", 0.0),
+            ("Bir hatla ayette.", 0.03),
+            ("O.", 0.01),
+            ("Hırmızı.", 0.02),
+        ] {
             assert!(not_the_user(&heard(t, Some(p))), "{t}");
             assert!(!not_the_user(&heard(t, None)), "{t}"); // dil denetlenmediyse söz sayılır
+        }
+        for (t, p) in [("Merhaba.", 0.007), ("Salı.", 0.02), ("İkisi de.", 0.01), ("15", 0.01), ("Işığı kapat.", 0.02), ("Kırmızı.", 0.02)] {
+            assert!(!not_the_user(&heard(t, Some(p))), "{t}");
         }
         for (t, p) in [("Evet.", 0.015), ("Dur!", 0.011), ("Yarın hava nasıl olacak?", 0.93), ("", 0.0)] {
             assert!(!not_the_user(&heard(t, Some(p))), "{t}");
