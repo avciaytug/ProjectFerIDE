@@ -195,6 +195,11 @@ export function voiceCommand(text) {
   if (/^(tamam )?(su+s+( su+s+)*|sessiz ol|sesini kes|kes sesini|biraz sus|sus artik|konusma)( lutfen)?$/.test(s)) return { kind: 'hush' };
   if (isBye(s)) return { kind: 'bye' };
   if (/^(yeni (bir )?sohbet( ac| baslat| olustur)?|sohbeti sifirla|yeni konusma( baslat| ac)?)$/.test(s)) return { kind: 'new_chat' };
+  // Kimin dinleneceği ve "sana söyledim": Feride'nin yok saydığı son söz gönderilir.
+  if (/^(feride )?(artik |bundan sonra |simdi )?(yalnizca|sadece|yalniz|bir tek) beni dinle( lutfen)?$/.test(s)) return { kind: 'listen', only: true };
+  if (/^(feride )?(artik |bundan sonra |simdi )?(herkesi|hepimizi|bizi) dinle( lutfen)?$/.test(s)) return { kind: 'listen', only: false };
+  if (/^(feride )?(benim )?sesimi (yeniden |tekrar |bir daha )?(tani|taniman lazim|tanit|ogren|kaydet)( lutfen)?$/.test(s)) return { kind: 'enroll' };
+  if (/^(feride )?(ben )?(onu |bunu )?(sana|seninle) (ben )?(soyluyorum|soyledim|diyorum|dedim|konusuyorum|konustum|sordum|soruyorum)( feride| ben)?$/.test(s)) return { kind: 'meant' };
   if (/^(dusunme(yi)?|dusunme modunu|dusunerek calismayi) (ac|etkinlestir)$/.test(s)) return { kind: 'thinking', on: true };
   if (/^(dusunme(yi)?|dusunme modunu|dusunerek calismayi) (kapat|kapa)$/.test(s)) return { kind: 'thinking', on: false };
   // Düşünce seviyesi: "düşünce seviyesini yüksek yap", "düşünmeyi en yüksek yap", "düşünce seviyesini artır".
@@ -262,10 +267,58 @@ export function spokenDuration(secs) {
   return halves % 2 ? `${m} buçuk dakika` : `${m} dakika`;
 }
 
+const setOf = (s) => new Set(s.split(/\s+/).filter(Boolean));
+
+// ---------------------------------------------------------------- kime söylendi?
+// Canlı sohbet açıkken kullanıcı odadaki başka biriyle de konuşur. Seslenmeler (küçük harf, aksansız): birincilerle Feride'ye
+// seslenilmez; ikinciler ve kişi adları her ikisi de olabilir.
+const KIN = /^(anne(cigim)?|baba(cigim)?|oglum|kizim|yavrum|cocuklar|dede(cigim)?|babaanne|anneanne|teyze(cigim)?|amca(cigim)?|yenge|karicigim|kocacigim)$/;
+const CALL = /^(canim|hayatim|askim|tatlim|birtanem|bebegim|kanka|kardesim|hocam|dostum|arkadasim|arkadaslar|beyler|gencler|abi|abla|agabey|abicigim|ablacigim|dayi|hala|komsu|usta|kaptan)$/;
+const PERSON = setOf(`ahmet mehmet mustafa ali huseyin hasan ibrahim ismail osman yusuf murat omer ramazan halil suleyman abdullah mahmut
+  salih kemal recep hakan serkan emre burak cem efe eymen yigit kerem kaan berk ozan tolga ugur volkan orhan bulent
+  erdem ercan erhan erkan fatih furkan gokhan ilker koray metin necati oguz okan polat rifat selim sinan soner tamer
+  tuncay turgut veli yasin zafer fatma ayse emine hatice zeynep elif meryem serife zehra hanife merve esra busra
+  kubra tugba ozlem yasemin hulya songul filiz gulay nuray pinar sibel sevim aysel aylin asli basak burcu buse ceren
+  cigdem didem dilek ebru esin gamze gizem gonca hande irem leyla melek melike melis merih nazli nermin nese nilgun
+  nurcan oya pelin rana seda selin sema sena sevda sevil sila simge sinem tuba tulay yeliz yonca zerrin aytac
+  arda atakan aziz baran batuhan cihan cengiz cuneyt dogukan engin enes eren gurkan harun ilhan irfan kadir mesut
+  musa nihat nuri rasim riza sami semih serdar serhat sedat sezer taner tarik tayfun yavuz yilmaz azra ecrin alperen
+  miran asaf goktug`);
+// Sözlük anlamı da olan adlar: ancak virgülle seslenildiyse ("Deniz, buraya gel").
+const PERSON_WORD = setOf(`alper aras asya baris bora can defne deniz derya dogan duru ece ela eylul gul hira kader levent masal mert mine
+  mira nehir nil nur onur oyku poyraz ruzgar savas sevgi sultan toprak tuna ufuk umut yagmur yaprak`);
+
+/**
+ * Canlı sohbette söylenen söz kime? 'her': Feride'ye. 'aside': odadaki başka birine (birine seslendi ve odada biri konuştu).
+ * 'maybe': söze bakıp model karar versin. `asked`: Feride az önce soru sordu; `herAgo`, `otherAgo`, `asideAgo`: Feride'nin,
+ * başka birinin, en son da Feride'ye söylenmeyen sözün üzerinden geçen süre (ms).
+ */
+export function addressee(text, { asked = false, herAgo = Infinity, otherAgo = Infinity, asideAgo = Infinity } = {}) {
+  const raw = String(text || '').trim();
+  const w = norm(raw).split(' ');
+  if (w.includes('feride') || voiceCommand(raw)) return 'her';
+  // "Anne, çay var mı?", "Çay var mı anne?", "Zeynep telefonun çalıyor."
+  const [first, last] = [w[0], w[w.length - 1]];
+  const comma = /^\p{L}+\s*[,!]/u.test(raw) || w.length === 1;
+  const calls = (is) => (comma && is(first)) || (w.length > 1 && is(last));
+  const kin = calls((x) => KIN.test(x));
+  if (kin && Math.min(otherAgo, asideAgo) < 60000) return 'aside';
+  if (kin || calls((x) => CALL.test(x) || PERSON.has(x)) || (comma && PERSON_WORD.has(first)) || first === 'alo'
+    || (/^\p{L}+\s/u.test(raw) && (KIN.test(first) || PERSON.has(first)))) return 'maybe';
+  if (asked && herAgo < Math.min(otherAgo, 12000)) return 'her';
+  return otherAgo < 12000 || asideAgo < 20000 ? 'maybe' : 'her';
+}
+
+/** Model "[bana değil]" mi yazıyor (bkz. prompt.rs, SESLİ SOHBET)? Yanıtın başına bakılır; henüz belli değilse null. */
+export function notForHer(answer, complete = false) {
+  const s = norm(answer);
+  if (/^bana degil\b/.test(s)) return true;
+  return complete || !'bana degil'.startsWith(s) ? false : null;
+}
+
 // ---------------------------------------------------------------- söz bitti mi?
 // Türkçede cümle çoğunlukla çekimli bir eylemle biter. Söz bir bağlaçla, "şey" gibi bir dolguyla, zarf-fiille ("gidip",
 // "gelince") ya da yüklemi hiç söylenmemiş bir tümleçle ("masaüstündeki dosyayı") duruyorsa kullanıcı düşünüyordur.
-const setOf = (s) => new Set(s.split(/\s+/).filter(Boolean));
 // Bunlarla biten söz her durumda yarımdır.
 const OPEN_HARD = setOf(`ve veya yahut veyahut ile ama amma fakat ancak lakin cunku zira yani sey seyi mesela ornegin hatta ayrica
   ustelik eger sayet hem diye ise iken e ee eee eeee i ii iii a aa aaa ih hm hmm mm mmm ah hani oysa halbuki neyse dolayisiyla yoksa`);

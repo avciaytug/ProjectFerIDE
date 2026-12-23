@@ -323,14 +323,14 @@ export function mention(path) {
 export const isRunning = () => running;
 export function stopRun() { return stop(); }
 /** Görev sürerken söylenen (canlı sohbet) ek talimat: ajan bir sonraki adımda görür. Görev yoksa `false`. */
-export async function steerText(text) {
+export async function steerText(text, { aside = false } = {}) {
   if (!running || !session) return false;
   const note = steerEl(text, true);
   if (live) live.block.body.insertBefore(note, live.status);
   else msgsEl.append(note);
   scrollBottom(true);
   try {
-    await S.rpc.call('chat.steer', { session, text });
+    await S.rpc.call('chat.steer', { session, text, aside });
     return true;
   } catch {
     note.remove();
@@ -973,45 +973,70 @@ async function steer(text) {
 }
 
 /**
- * Canlı sesli sohbetten gelen metni gönderir. `amend`: metin, bu numaralı son turun mesajının yerine geçer. Dönüş: başlayan
- * turun numarası; gönderilemediyse `false`.
+ * Canlı sesli sohbetten gelen metni gönderir. `amend`: metin, bu numaralı son turun mesajının yerine geçer. `aside`: söz
+ * odadaki başka birine söylenmiş olabilir. Dönüş: başlayan turun numarası; gönderilemediyse `false`.
  */
-export async function sendText(text, { voice = false, amend = 0 } = {}) {
-  if (amend) return amendLast(text, amend);
+export async function sendText(text, { voice = false, amend = 0, aside = false } = {}) {
+  if (amend) return amendLast(text, amend, aside);
   if (running) return false;
-  return submit(text, [], voice);
+  return submit(text, [], voice, aside);
+}
+
+const turnBubble = (turn) => [...msgsEl.querySelectorAll('.msg.user')].reverse().find((b) => Number(b.dataset.turn) === turn);
+/** `el`den sonra gelenleri kaldırır (süren turun bloğu kalır). */
+function removeAfter(el) {
+  for (let n = el.nextElementSibling; n;) { const next = n.nextElementSibling; if (n !== live?.block.el) n.remove(); n = next; }
+}
+/** Mesaj geri alınamadı (araç çalışmaya başlamış): süren tur ekranda sürer. */
+function keepTurn(was) {
+  const going = was && amending;
+  amending = false;
+  setRunning(going);
+  if (going) stale = true; else if (was) reloadCurrent(); // bu arada gelen olaylar ekrana işlenmedi
+}
+
+/** Son sesli mesaj Feride'ye söylenmemiş: mesaj ve yanıtı sohbetten çıkar. Dönüş: çıktı mı. */
+export async function withdrawLast(turn) {
+  const old = turnBubble(turn);
+  if (!session || !old) return false;
+  const was = running;
+  const sid = session;
+  amending = running;
+  const r = await S.rpc.call('chat.withdraw', { session, turn }).catch(() => null);
+  if (session !== sid) return !!r?.gone; // bu arada başka bir sohbet açıldı
+  if (!r?.gone) { keepTurn(was); return false; }
+  if (amending) live = null; // turun `done` olayı birazdan gelecek
+  removeAfter(old);
+  old.remove();
+  setRunning(false);
+  if (r.empty) { newChat(); Sessions.refresh(); }
+  return true;
 }
 
 /** Kullanıcı, yanıtını duymadan sesli mesajını sürdürdü: mesaj ve hazırlanan yanıt yerini iki parçanın birleşimine bırakır. */
-async function amendLast(text, turn) {
-  const old = [...msgsEl.querySelectorAll('.msg.user')].reverse().find((b) => Number(b.dataset.turn) === turn);
+async function amendLast(text, turn, aside) {
+  const old = turnBubble(turn);
   if (!session || !old) return false;
   const was = running;
   const sid = session;
   amending = running;
   setRunning(true);
   let r;
-  try { r = await S.rpc.call('chat.send', { session, text, images: [], voice: true, amend: turn }); } catch (e) { toast(e.message, 'err'); }
+  try { r = await S.rpc.call('chat.send', { session, text, images: [], voice: true, amend: turn, aside }); } catch (e) { toast(e.message, 'err'); }
   if (session !== sid) return r?.turn || false; // bu arada başka bir sohbet açıldı
-  if (!r || r.busy) { // araç çalışmaya başlamış: söz ek talimat olarak verilir
-    const going = was && amending;
-    amending = false;
-    setRunning(going);
-    if (going) stale = true; else if (was) reloadCurrent(); // bu arada gelen olaylar ekrana işlenmedi
-    return false;
-  }
+  if (!r || r.busy) { keepTurn(was); return false; } // söz ek talimat olarak verilir
   if (amending) live = null; // eski turun bloğu; yenisi `start` olayıyla açılır
   const bubble = userBubble({ content: text, voice: true }, r.turn);
   if (r.amended) {
     old.replaceWith(bubble);
-    for (let n = bubble.nextElementSibling; n;) { const next = n.nextElementSibling; if (n !== live?.block.el) n.remove(); n = next; }
+    removeAfter(bubble);
   } else if (live) live.block.el.before(bubble);
   else msgsEl.append(bubble);
   scrollBottom(true);
   return r.turn;
 }
 
-async function submit(text, images, voice) {
+async function submit(text, images, voice, aside = false) {
   if (S.settings?.provider?.kind !== 'openai' && S.model?.state !== 'ready' && S.model?.state !== 'starting' && !S.settings?.model?.selected) {
     toast('Önce Model Merkezi\'nden bir model seçin.', 'warn');
     import('./models.js').then((m) => m.open());
@@ -1027,7 +1052,7 @@ async function submit(text, images, voice) {
   live.status.append(icon('loader', 'spin'), 'Gönderiliyor…');
   scrollBottom(true);
   try {
-    const r = await S.rpc.call('chat.send', { session, text, images, voice });
+    const r = await S.rpc.call('chat.send', { session, text, images, voice, aside });
     bubble.dataset.turn = r.turn;
     if (!session) { session = r.session; store('session', session); Sessions.refresh(); }
     return r.turn;

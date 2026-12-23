@@ -1,5 +1,5 @@
 // Sesli komut ve "Hey Feride" ayrıştırıcısının testleri: node scripts/voicecmd_test.mjs
-import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf, sentenceState, joinParts } from '../ui/js/voicecmd.js';
+import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf, sentenceState, joinParts, addressee, notForHer } from '../ui/js/voicecmd.js';
 let fail = 0;
 const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.stringify(want); if (!ok) { fail++; console.log('HATA', name, '→', JSON.stringify(got), 'beklenen', JSON.stringify(want)); } };
 // uyandırma
@@ -188,5 +188,28 @@ for (const t of ['Şey', 'Mavi ama', 'Yani']) eq(`yarım yanıt ${t}`, sentenceS
 eq('parça 1', joinParts('Yarın sabah için.', 'Bana alarm kur.'), 'Yarın sabah için Bana alarm kur.');
 eq('parça 2', joinParts('Bana bir hikâye anlat.', 'Ama kısa olsun.'), 'Bana bir hikâye anlat. Ama kısa olsun.');
 eq('parça 3', joinParts('Bugün hava…', 'nasıl?'), 'Bugün hava nasıl?');
+// Söz kime söylendi: odada biri varken adıyla seslenilen Feride değildir; belirsizde model karar verir
+for (const t of ['Yarın hava nasıl olacak?', 'Bana bir fıkra anlat', 'Anneme mesaj yaz', 'Ahmet\'e e-posta gönder', 'Yağmur yağacak mı?', 'Deniz seviyesi nedir?', 'Tamam teşekkürler'])
+  eq(`Feride'ye ${t}`, addressee(t), 'her');
+for (const t of ['Anne, yemek hazır mı?', 'Yemek hazır mı anne?', 'Oğlum, kapıyı kapat.', 'Baba, geliyor musun?', 'Çocuklar, sessiz olun'])
+  { eq(`başkasına ${t}`, addressee(t, { otherAgo: 5000 }), 'aside'); eq(`belki ${t}`, addressee(t), 'maybe'); }
+for (const t of ['Canım, çay koyar mısın?', 'Zeynep telefonun çalıyor', 'Deniz, buraya gel', 'Anne sütü nasıl artırılır?', 'Alo, nasılsın?']) eq(`belki ${t}`, addressee(t), 'maybe');
+eq('karşılık', addressee('Olur, akşam gideriz.', { otherAgo: 3000 }), 'maybe');
+eq('konuşma sürüyor', addressee('Tamam geliyorum.', { asideAgo: 6000 }), 'maybe');
+eq('soruya yanıt', addressee('Mavi olsun.', { asked: true, herAgo: 2000, otherAgo: 9000 }), 'her');
+eq('araya giren', addressee('Mavi olsun.', { asked: true, herAgo: 9000, otherAgo: 2000 }), 'maybe');
+eq('adıyla', addressee('Feride, anneme ne alsam?', { otherAgo: 1000, asideAgo: 1000 }), 'her');
+eq('adıyla 2', addressee('Anne, dur. Feride, bize bir şarkı aç.', { otherAgo: 1000 }), 'her');
+for (const t of ['[bana değil]', 'Bana değil.', '[Bana değil] Annenle konuşuyorsun.']) eq(`değil ${t}`, notForHer(t), true);
+for (const t of ['', '[', '[bana', 'Bana de']) eq(`bekle ${t}`, notForHer(t), null);
+for (const t of ['Bana göre', 'Tamam', '[bana kalırsa']) eq(`yanıt ${t}`, notForHer(t), false);
+eq('bitti', notForHer('[bana', true), false);
+eq('sana söyledim', voiceCommand('Sana söylüyorum Feride.')?.kind, 'meant');
+eq('yalnızca beni', voiceCommand('Artık yalnızca beni dinle.')?.only, true);
+eq('herkesi', voiceCommand('Herkesi dinle.')?.only, false);
+eq('sesimi tanı', voiceCommand('Sesimi yeniden tanı.')?.kind, 'enroll');
+for (const t of ['Beni dinle', 'Herkesi dinleyen bir program yaz', 'Sana bir şey sordum']) eq(`komut değil ${t}`, voiceCommand(t), null);
+for (const t of ['Evet, tabii ki izin veriyorum.', 'Evet, dosyayı silmene izin veriyorum.', 'Tabii ki.', 'Evet Feride, bunu yapabilirsin.']) eq(`uzun onay ${t}`, approvalAnswer(t), 'allow');
+for (const t of ['Evet ama önce bak, izin veriyorum', 'Sesini tam tanıyamadım. İznini biraz daha uzun bir cümleyle söyler misin?', 'İznini biraz daha', 'Ekrandan da seçebilirsin']) eq(`onay değil ${t}`, approvalAnswer(t), null);
 console.log(fail ? `${fail} hata` : 'hepsi geçti');
 process.exit(fail ? 1 : 0);

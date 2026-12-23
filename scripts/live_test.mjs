@@ -128,11 +128,11 @@ const Chat = {
   prepare() {},
   newChat() { sim.log = []; },
   stopRun() { endRun('cancelled'); },
-  async steerText(text) {
+  async steerText(text, { aside = false } = {}) {
     if (!sim.run) return false;
     await wait(3);
     if (!sim.run) return false;
-    sim.log.push({ role: 'steer', text });
+    sim.log.push({ role: 'steer', text, aside });
     sim.run.steer.push(text);
     return true;
   },
@@ -144,29 +144,33 @@ const Chat = {
     emit({ kind: 'approval_resolved', id });
     run.resume(a);
   },
-  /** agent::withdraw ve start_with gibi: araç çalıştıysa mesaj geri alınmaz. */
-  async sendText(text, { amend = 0 } = {}) {
-    if (sim.run && !amend) return false;
+  /** agent::withdraw gibi: araç çalıştıysa mesaj geri alınmaz. */
+  async withdrawLast(turn) {
     await wait(4);
+    if (turn !== sim.turn || sim.log.some((m) => m.turn === turn && m.role !== 'user' && m.role !== 'assistant')) return false;
+    if (sim.run) endRun('cancelled');
+    sim.log = sim.log.filter((m) => m.turn !== turn);
+    sim.turn--;
+    return true;
+  },
+  async sendText(text, { amend = 0, aside = false } = {}) {
+    if (sim.run && !amend) return false;
     if (amend) {
-      if (amend !== sim.turn || sim.log.some((m) => m.turn === amend && m.role !== 'user' && m.role !== 'assistant')) return false;
-      if (sim.run) endRun('cancelled');
-      sim.log = sim.log.filter((m) => m.turn !== amend);
-      sim.turn--;
+      if (!(await Chat.withdrawLast(amend))) return false;
       sim.amends++;
-    }
+    } else await wait(4);
     const turn = ++sim.turn;
-    sim.log.push({ role: 'user', text, turn });
-    startRun(text, turn);
+    sim.log.push({ role: 'user', text, turn, ...(aside && { aside }) });
+    startRun(text, turn, aside);
     return turn;
   },
 };
 function emit(ev) { setTimeout(() => Live.onAgentEvent(ev), 1); }
-async function startRun(text, turn) {
+async function startRun(text, turn, aside) {
   const run = sim.run = { turn, steer: [], resume: null };
   const live = () => sim.run === run;
   emit({ kind: 'start' });
-  const plan = sim.model(text, run);
+  const plan = sim.model(text, aside);
   await wait(plan.think ?? sim.thinkMs);
   if (plan.tool && live()) {
     sim.log.push({ role: 'tool', text: plan.tool, turn });
@@ -583,6 +587,83 @@ await scenario('başkası: "Hey Feride" herkese yanıt verir, isteği yalnızca 
     Live.syncStandby();
     await advance(200);
   }
+});
+
+// ---------------------------------------------------------------- odadakilerle konuşma
+const NOT_MINE = (t, aside) => ({ say: aside && !/hava|feride/i.test(t) ? '[bana değil]' : 'Tamam, bunu yapıyorum.' });
+await scenario('kime: annesine seslenen kullanıcıya yanıt verilmez, sonra yine dinlenir', async () => {
+  await open({ onlyMe: true });
+  await say('bana bir fıkra anlat lütfen');
+  await advance(5000);
+  await say('oğlum yemek hazır hadi gel artık', { who: 'anne' });
+  await advance(1200);
+  await say('anne, beş dakika sonra geliyorum');
+  await advance(4000);
+  check(users().length === 1 && skips().length === 2 && /Bana söylemediğini düşündüm: Anne, beş/.test(skips().map((x) => x.textContent).join('|')), `${JSON.stringify(users())} ${skips().map((x) => x.textContent)}`);
+  await say('feride yarın hava nasıl olacak');
+  await advance(4000);
+  check(users().length === 2 && !sim.log.at(-2).aside, JSON.stringify(sim.log));
+});
+await scenario('kime: belirsiz söze model karar verir; ona değilse sohbetten çıkar', async () => {
+  await open({ onlyMe: true, model: NOT_MINE });
+  await say('bana bir fıkra anlat lütfen');
+  await advance(5000);
+  const before = answers().length;
+  await say('akşam yemeğine ne yapayım sence', { who: 'anne' });
+  await advance(1200);
+  await say('bence makarna yapalım çok güzel olur');
+  await advance(5000);
+  check(users().length === 1 && answers().length === before, `mesaj sohbetten çıkmalı, ses çıkmamalı: ${JSON.stringify(sim.log)} ${answers().length - before}`);
+  check(/Bana söylemediğini düşündüm: Bence makarna/.test(skips().map((x) => x.textContent).join('|')), 'ekranda kalmalı');
+  await say('peki yarın hava nasıl olacak');
+  await advance(4000);
+  check(users().length === 2 && answers().length > before && !/bana değil/.test(answers().at(-1).text), `Feride'ye söylenene yanıt: ${JSON.stringify(sim.log)}`);
+});
+await scenario('kime: "sana söyledim" deyince yok sayılan söz gönderilir', async () => {
+  await open({ onlyMe: true });
+  await say('bana bir fıkra anlat lütfen');
+  await advance(5000);
+  await say('yemek hazır hadi gelin artık', { who: 'anne' });
+  await advance(1200);
+  await say('anne, yarın kaçta kalkmam lazım');
+  await advance(3000);
+  await say('feride sana söyledim');
+  await advance(4000);
+  check(users().length === 2 && /kaçta kalkmam/.test(users()[1]), JSON.stringify(users()));
+});
+await scenario('kime: masal okunurken annesine yanıt veren kullanıcıdan sonra masal sürer', async () => {
+  for (const reply of ['anne, birazdan geliyorum bekleyin', 'birazdan geliyorum bekleyin siz']) {
+    await open({ onlyMe: true, model: (t, aside) => ({ say: aside ? '[bana değil]' : 'Bir varmış bir yokmuş, evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş. Dinleyen uyurmuş.' }) });
+    await say('bana bir masal anlat lütfen');
+    await advance(2600);
+    await say('yemek hazır hadi gelin artık', { who: 'anne' });
+    await advance(300);
+    await say(reply);
+    await advance(12000);
+    const said = answers().filter((x) => !x.cut).map((x) => x.text).join(' ');
+    check(/uzun bir masal varmış.*Dinleyen uyurmuş/.test(said) && !/bana değil/.test(said), `"${reply}": ${JSON.stringify(answers())}`);
+    check(users().length === 1, JSON.stringify(users()));
+  }
+});
+await scenario('kime: görev sürerken belirsiz söz ajana işaretli gider', async () => {
+  await open({ onlyMe: true, model: () => ({ tool: 'internette ara', toolMs: 9000 }) });
+  await say('bugünkü haberleri araştırır mısın');
+  await advance(2500);
+  await say('yemek hazır hadi gelin artık', { who: 'anne' });
+  await advance(800);
+  await say('tamam birazdan geliyorum');
+  await advance(9000);
+  const s = sim.log.filter((m) => m.role === 'steer');
+  check(s.length === 1 && s[0].aside === true, JSON.stringify(sim.log));
+  check(!sim.audio.some((x) => x.clip && /Tamam|Anladım/.test(x.text)), 'belirsiz söze "tamam" denmez');
+});
+await scenario('kime: kimse yokken ve sorusuna yanıt verilirken belirsizlik aranmaz', async () => {
+  await open({ onlyMe: true, model: () => ({ say: 'Hangi renk olsun?' }) });
+  for (const t of ['bana bir kart tasarla lütfen', 'mavi olsun ama açık mavi', 'bir de altına adımı yaz', 'evet böyle güzel oldu']) {
+    await say(t);
+    await advance(5000);
+  }
+  check(users().length === 4 && sim.log.every((m) => !m.aside), JSON.stringify(sim.log));
 });
 
 console.log(failed ? `${failed} hata` : `hepsi geçti (${ran} senaryo)`);
