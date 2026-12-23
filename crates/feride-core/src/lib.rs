@@ -28,6 +28,7 @@ pub mod secrets;
 pub mod sessions;
 pub mod shell;
 pub mod skills;
+pub mod speaker;
 pub mod telegram;
 pub mod terminal;
 pub mod update;

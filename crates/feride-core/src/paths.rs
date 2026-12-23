@@ -54,6 +54,10 @@ impl Paths {
     pub fn secrets_file(&self) -> PathBuf {
         self.data.join("secrets.bin")
     }
+    /// Kullanıcının ses izi (bkz. `speaker`).
+    pub fn voice_print_file(&self) -> PathBuf {
+        self.data.join("voice_print.bin")
+    }
     /// Zamanlanmış görevler (bkz. `schedule`).
     pub fn schedules_file(&self) -> PathBuf {
         self.data.join("schedules.json")

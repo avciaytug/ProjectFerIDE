@@ -35,6 +35,7 @@ pub struct Core {
     pub memory: Option<MemoryStore>,
     pub terminals: Terminals,
     pub voice: Voice,
+    pub speaker: crate::speaker::Speaker,
     pub runs: Mutex<HashMap<String, Arc<agent::Run>>>,
     /// Oturumların son biten turunun sonucu (bellekte; MCP raporu için).
     pub outcomes: Mutex<HashMap<String, agent::Outcome>>,
@@ -173,6 +174,7 @@ impl Core {
             sessions: Sessions::new(paths.sessions()),
             terminals: Terminals::new(paths.clone(), events.clone()),
             voice: Voice::new(paths.clone()),
+            speaker: crate::speaker::Speaker::new(paths.voice_print_file()),
             settings: RwLock::new(settings),
             runs: Mutex::new(HashMap::new()),
             outcomes: Mutex::new(HashMap::new()),

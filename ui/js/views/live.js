@@ -65,7 +65,7 @@ const HIST_FRAMES = 240;
 const WORD_MIN_MS = 120;
 const WORD_VOICED_MS = 40;
 const WORD_END_MS = 180;
-const WORD_MAX_MS = 1300;
+const WORD_MAX_MS = 2500;
 // Uyandırmayla ya da kısayolla açılan sohbet bu kadar sessizlikten sonra beklemeye döner.
 const IDLE_MS = 20000;
 // Yanıt bu kadar gecikirse (model yükleniyor, uzun sohbet geçmişi işleniyor, yavaş model) Feride bir kez sesli bilgi
@@ -625,11 +625,14 @@ function trackSpeech(f, db, ms) {
   L.spec = null;
 }
 
-/** Yüksek ses yeterince (`need` ms) sürdüyse konuşma başlamıştır. Kısa dalgalanmalar (hece araları) sayımı sıfırlamaz. */
+/**
+ * Yüksek ses yeterince (`need` ms) sürdüyse konuşma başlamıştır. Kısa dalgalanmalar (hece araları) sayımı sıfırlamaz.
+ * Sessiz çerçevede başlamaz: Feride susunca `need` küçülür, o sırada bitmiş kısa bir söz boş yere yeni söz sayılıyordu.
+ */
 function risen(loud, ms, need) {
   L.loudMs = loud ? L.loudMs + ms : Math.max(0, L.loudMs - ms * 0.5);
   L.riseMs = L.loudMs > 0 ? L.riseMs + ms : 0;
-  return L.loudMs >= need;
+  return loud && L.loudMs >= need;
 }
 
 function beginSpeech() {

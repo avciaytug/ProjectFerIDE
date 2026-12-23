@@ -71,8 +71,9 @@ impl Secrets {
     }
 }
 
+/// Veriyi bu kullanıcı hesabına bağlı şifreler (Windows; öbür sistemlerde dosya izni korur).
 #[cfg(windows)]
-fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
     unsafe {
@@ -99,7 +100,7 @@ fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn unprotect(raw: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn unprotect(raw: &[u8]) -> Option<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
     let body = raw.strip_prefix(b"FDP1")?;
@@ -125,14 +126,14 @@ fn unprotect(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut v = b"FPL1".to_vec();
     v.extend_from_slice(data);
     Ok(v)
 }
 
 #[cfg(not(windows))]
-fn unprotect(raw: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn unprotect(raw: &[u8]) -> Option<Vec<u8>> {
     raw.strip_prefix(b"FPL1").map(|b| b.to_vec())
 }
 

@@ -409,11 +409,11 @@ pub fn credential_kind(paths: &Paths, p: &Path) -> Option<&'static str> {
     None
 }
 
-/// Ajanın bu yolu okuması: FerIDE'nin sır dosyası ve oturum anahtarı (WebSocket jetonu; FerIDE'yi ve onay kartlarını
-/// yönetmeye yeter) hiç okunmaz; kimlik bilgileri her modda sorulur. Sıradan dosyalarda `None`.
+/// Ajanın bu yolu okuması: FerIDE'nin sır dosyası, kullanıcının ses izi ve oturum anahtarı (WebSocket jetonu; FerIDE'yi ve
+/// onay kartlarını yönetmeye yeter) hiç okunmaz; kimlik bilgileri her modda sorulur. Sıradan dosyalarda `None`.
 pub fn read_decision(paths: &Paths, p: &Path) -> Option<Decision> {
-    if [paths.secrets_file(), paths.run()].iter().any(|x| is_within(x, p)) {
-        return Some(Decision::Deny("FerIDE'nin sır dosyası ve oturum anahtarı ajana okutulmaz.".into()));
+    if [paths.secrets_file(), paths.voice_print_file(), paths.run()].iter().any(|x| is_within(x, p)) {
+        return Some(Decision::Deny("FerIDE'nin sır dosyası, ses izi ve oturum anahtarı ajana okutulmaz.".into()));
     }
     credential_kind(paths, p).map(|why| Decision::Ask(format!("Hassas: {why} okunacak")))
 }
@@ -435,6 +435,7 @@ impl Policy<'_> {
             crate::kv::root(self.paths),
             self.paths.config_file(),
             self.paths.secrets_file(),
+            self.paths.voice_print_file(),
             self.paths.state_file(),
             self.paths.schedules_file(),
             self.paths.telegram_file(),
@@ -846,6 +847,7 @@ mod tests {
         // FerIDE'nin oturum anahtarı ve sır dosyası hiçbir modda okunmaz.
         assert!(matches!(read(PermissionMode::FullAuto, paths.run().join("instance.json")), Decision::Deny(_)));
         assert!(matches!(read(PermissionMode::Plan, paths.secrets_file()), Decision::Deny(_)));
+        assert!(matches!(read(PermissionMode::Plan, paths.voice_print_file()), Decision::Deny(_)));
         // Kimlik bilgileri tam otomatikte de sorulur ("Hassas": "bu sohbette hep izin ver" geçerli değil).
         for t in [
             paths.home.join(".ssh").join("id_ed25519"),

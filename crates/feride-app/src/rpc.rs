@@ -702,7 +702,11 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
         "proc.kill" => json!(core.background.kill(p_str(&p, "id")?)),
 
         // ------------------------------------------------------------ ses
-        "voice.status" => serde_json::to_value(core.voice.status())?,
+        "voice.status" => {
+            let mut v = serde_json::to_value(core.voice.status())?;
+            v["speaker"] = serde_json::to_value(core.speaker.status())?;
+            v
+        }
         "voice.warmup" => serde_json::to_value(core.voice.warmup().await?)?,
         "voice.transcribe" => {
             let quality = p["quality"].as_str().map(String::from).unwrap_or_else(|| core.settings().voice.stt_quality);
@@ -719,13 +723,30 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             let audio = p_str(&p, "audio")?;
             let vad = p["vad"].as_bool().unwrap_or(true);
             let busy = core.flights.reading_long();
-            let t = core.voice.transcribe_with(audio, mime, vad, &quality, purpose, busy, &start_cpu).await?;
-            // `info`: metnin yanında hangi motorla çevrildiği de döner.
+            let text = core.voice.transcribe_with(audio, mime, vad, &quality, purpose, busy, &start_cpu);
+            // `info`: metnin yanında hangi motorla çevrildiği ve (kullanıcı sesini tanıttıysa) sözü kimin söylediği de döner.
             if p["info"] == true {
-                serde_json::to_value(t)?
+                let who = async {
+                    if purpose == feride_core::voice::Purpose::Check { None } else { who_speaks(core, audio).await }
+                };
+                let (text, who) = tokio::join!(text, who);
+                serde_json::to_value(feride_core::voice::Transcript { who, ..text? })?
             } else {
-                json!(t.text)
+                json!(text.await?.text)
             }
+        }
+        // Süren sözün son parçasını kim söylüyor (canlı sohbet, konuşma bitmeden)?
+        "voice.who" => json!({"who": who_speaks(core, p_str(&p, "audio")?).await}),
+        // Kullanıcının okuduğu metinden sesinin izi çıkarılır; kayıt saklanmaz.
+        "voice.enroll" => {
+            let wav = b64(p_str(&p, "audio")?)?;
+            let c = Arc::clone(core);
+            tokio::task::spawn_blocking(move || c.speaker.enroll(&wav)).await??;
+            json!(true)
+        }
+        "voice.forget" => {
+            core.speaker.forget()?;
+            json!(true)
         }
         "voice.speak" => {
             let s = core.settings();
@@ -798,6 +819,22 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
 
         other => bail!("bilinmeyen yöntem: {other}"),
     })
+}
+
+fn b64(s: &str) -> Result<Vec<u8>> {
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.decode(s)?)
+}
+
+/// Kayıttaki sözü kim söyledi (bkz. `speaker`)? "Yalnızca beni dinle" kapalıysa ya da ses tanıtılmadıysa `None`.
+async fn who_speaks(core: &Arc<feride_core::Core>, audio: &str) -> Option<feride_core::speaker::Who> {
+    if !core.settings().voice.only_me || !core.speaker.enrolled() {
+        return None;
+    }
+    let (c, wav) = (Arc::clone(core), b64(audio));
+    let who = tokio::task::spawn_blocking(move || c.speaker.who(&wav.ok()?)).await.ok().flatten();
+    // Bakılamadıysa belirsizdir: söz geçer ama izin sayılmaz.
+    who.or(Some(feride_core::speaker::Who::Unsure))
 }
 
 /// Silinen sohbetin modelde saklı okunmuş hali de silinir (yuva meşgulse beklenir; kullanıcı beklemez).

@@ -158,7 +158,7 @@ fn read_for_model(paths: &Paths, raw: &Path) -> anyhow::Result<(String, String)>
 /// Dışarıya (soran istemciye) içeriği özetlenerek bile gitmemesi gereken dosyalar: FerIDE'nin ayar, sır ve oturum
 /// dosyaları, kimlik bilgisi klasörleri, anahtar ve parola dosyaları.
 pub fn blocked_for_reading(paths: &Paths, p: &Path) -> Option<&'static str> {
-    let own = [paths.config_file(), paths.secrets_file(), paths.state_file(), paths.run(), paths.mcp_config()];
+    let own = [paths.config_file(), paths.secrets_file(), paths.voice_print_file(), paths.state_file(), paths.run(), paths.mcp_config()];
     if own.iter().any(|x| is_within(x, p)) {
         return Some("FerIDE'nin ayar, sır ve oturum dosyaları okunmaz.");
     }

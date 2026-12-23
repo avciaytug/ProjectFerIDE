@@ -119,6 +119,9 @@ pub struct Transcript {
     pub text: String,
     /// gpu | cpu | cpu-fast (küçük model: kaba sonuç)
     pub engine: &'static str,
+    /// Sözü kim söyledi; ses ayırma kapalıysa yok (bkz. `speaker`). Çevirinin yanında bulunur, onu etkilemez.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub who: Option<crate::speaker::Who>,
 }
 
 /// Python ses sunucuları.
@@ -632,7 +635,7 @@ impl Voice {
     ) -> anyhow::Result<Transcript> {
         // Yalnızca boştaki ekran kartında yapılan ara işler: orada yapılamıyorsa atlanır.
         let optional = purpose == Purpose::Early || (purpose == Purpose::Check && self.health.usable() && self.gpu_model().is_file());
-        let gpu_text = |text: String| Transcript { text, engine: "gpu" };
+        let gpu_text = |text: String| Transcript { text, engine: "gpu", who: None };
         let bytes = base64::engine::general_purpose::STANDARD.decode(audio_b64)?;
         if bytes.len() > 50 << 20 {
             anyhow::bail!("ses kaydı çok büyük");
@@ -772,7 +775,7 @@ impl Voice {
             anyhow::bail!("{e}");
         }
         let text = clean_transcript(j["text"].as_str().unwrap_or_default().trim());
-        Ok(Transcript { text, engine: if quality == "fast" { "cpu-fast" } else { "cpu" } })
+        Ok(Transcript { text, engine: if quality == "fast" { "cpu-fast" } else { "cpu" }, who: None })
     }
 
     /// Hep aynı olan kısa yanıtlar ("Evet, dinliyorum.") bir kez seslendirilip saklanır: açılışta işlemciyi yormaz, anında

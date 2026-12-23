@@ -362,6 +362,7 @@ export function sentenceState(text, { asked = false } = {}) {
   const raw = String(text || '').trim();
   const w = norm(raw.replace(/['’]/g, '')).split(' ').filter(Boolean);
   if (!w.length) return 'done';
+  if (w.join(' ') === 'bu kadar') return 'open'; // sohbeti kapatır; "bu kadar … uzun süren ne?" ise yarım cümledir
   if (/\?["'”’)\s]*$/.test(raw) || voiceCommand(raw) || approvalAnswer(raw)) return 'done';
   const last = w[w.length - 1];
   const prev = w[w.length - 2] || '';
