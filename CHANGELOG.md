@@ -27,6 +27,15 @@
   bakıyor, cümle yarımsa ("ve", "ama", "çünkü", "bana bir…") sizi bekliyor. Bitmiş cümlede eskisi kadar çabuk yanıt veriyor.
 - Feride yanıta hazırlanırken ya da yanıta tam başlarken sözünüzü sürdürürseniz iki parça tek mesaj oluyor; ilk parçaya
   verilen yarım yanıt sohbette kalmıyor.
+
+**Gürültüde ve oyun oynarken daha hızlı**
+
+- Bir sesin konuşma olup olmadığına artık yazıya çevrilmeden bakılıyor. Konuşmaya benzemeyen sesler (tıkırtı, uğultu, oyun
+  seslerinin bir bölümü) konuşma tanımayı hiç meşgul etmiyor. Belirsiz sesler Feride'nin sözünü kesmiyor, izin sayılmıyor ve
+  sizin sözünüzden sonraya kalıyor. Kısık sesle söyledikleriniz de böyle duyulur; sessizce atılmaz.
+- Konuşma tanıma meşgulken söyledikleriniz tek tek değil, sırası gelince bir arada yazıya dökülüyor. İzin sorusuna verdiğiniz
+  yanıt hiçbir sözle birleştirilmiyor.
+
 ## v5.4.37 beta — Gürültü mesaja dönüşmüyor, oyun açıkken sesli sohbet gecikmiyor
 
 **Sesli sohbet**
