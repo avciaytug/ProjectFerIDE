@@ -1,7 +1,8 @@
 // Canlı sohbetin akışını sanal saatle dener: mikrofon, konuşma tanıma, model ve hoparlör taklit edilir; ui/js/views/live.js
 // gerçektir. Dakikalarca süren konuşmalar saniyeler içinde denenir.
 //   node scripts/live_test.mjs [adında geçen sözcük] [--dok]
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
@@ -196,7 +197,10 @@ const src = readFileSync(path.join(root, 'ui/js/views/live.js'), 'utf8')
   .replace(/^import \{([^}]*)\} from '([^']*)';/gm, (_, names, from) => (from.endsWith('/voicecmd.js')
     ? `import {${names}} from '${pathToFileURL(path.join(root, 'ui/js/voicecmd.js')).href}';` : `const {${names}} = globalThis.__sim;`))
   .replace(/^import \* as (\w+) from '[^']*';/gm, 'const $1 = globalThis.__sim.$1;');
-const Live = await import(`data:text/javascript;base64,${Buffer.from(src).toString('base64')}`);
+const dir = mkdtempSync(path.join(tmpdir(), 'feride-canli-'));
+writeFileSync(path.join(dir, 'live.mjs'), src);
+const Live = await import(pathToFileURL(path.join(dir, 'live.mjs')).href);
+rmSync(dir, { recursive: true });
 
 // ---------------------------------------------------------------- senaryo araçları
 function reset(opt = {}) {
@@ -206,6 +210,8 @@ function reset(opt = {}) {
   };
 }
 const quiet = { db: -70, v: 0, w: null };
+/** Konuşmanın düzeyi hecelerle dalgalanır (yoksa gürültü tabanı konuşmanın düzeyine çıkardı). */
+const voice = (s) => { const dip = Math.abs(Math.cos(((T - s.at) / 170) * Math.PI)) ** 3; return { db: s.db - 22 * dip, v: dip < 0.6 ? s.v : 0.3, w: s.w }; };
 async function advance(ms) {
   for (const end = T + ms; T < end;) {
     T += FRAME;
@@ -217,7 +223,7 @@ async function advance(ms) {
       await flush();
     }
     const seg = sim.track.find((s) => T >= s.at && T < s.end);
-    sim.onFrame?.(sim.muted ? { db: -100, v: 0, w: null } : seg ? { db: seg.db, v: seg.v, w: seg.w } : sim.noise?.(T) || quiet);
+    sim.onFrame?.(sim.muted ? { db: -100, v: 0, w: null } : seg ? voice(seg) : sim.noise?.(T) || quiet);
     await flush();
   }
 }
@@ -239,6 +245,7 @@ async function open(opt) {
   Live.open();
   await advance(400);
 }
+const low = (t) => t.toLocaleLowerCase('tr');
 const users = () => sim.log.filter((m) => m.role === 'user').map((m) => m.text);
 const answers = () => sim.audio.filter((a) => !a.clip);
 const screen = () => panel.all((e) => e.cls.has('live')).map((e) => e.textContent).join(' ');
@@ -273,7 +280,7 @@ await scenario('duraklama: yarım cümle tek mesaj olur, arada yanıt başlamaz'
       const early = answers().filter((x) => x.at >= from).length;
       await say(b);
       await advance(4000);
-      check(users().length === 1 && users()[0].toLowerCase().includes(b.split(' ')[0].toLowerCase()), `${gap} ms, "${a} … ${b}" → ${JSON.stringify(users())}`);
+      check(users().length === 1 && low(users()[0]).includes(b.split(' ')[0]), `${gap} ms, "${a} … ${b}" → ${JSON.stringify(users())}`);
       check(early === 0, `${gap} ms, "${a}": arada yanıt başlamamalı`);
       check(answers().length > 0, `${gap} ms, "${a}": yanıt seslendirilmeli`);
     }
@@ -336,6 +343,36 @@ await scenario('duraklama: ekran kartı meşgulken (erken çeviri yok) de tek me
     await say('bana bir alarm kur');
     await advance(5000);
     check(users().length === 1, `${gap} ms → ${JSON.stringify(users())}`);
+  }
+});
+await scenario('duraklama: yanıt yeni başlamışken söylenen kısa devam da birleşir', async () => {
+  for (const b of ['iki milyon', 'şu sarı köpeğin adı ne olsun', 'sıra']) {
+    await open({ thinkMs: 200 });
+    await say('bana ülkenin nüfusunu söyle');
+    await advance(1700);
+    check(answers().length > 0, 'yanıt başlamış olmalı');
+    await say(b);
+    await advance(5000);
+    check(users().length === 1 && low(users()[0]).includes(b), `"${b}" → ${JSON.stringify(users())}`);
+  }
+});
+await scenario('araya girme: Feride konuşurken söylenen ilk sözcük kaybolmaz', async () => {
+  await open({ model: () => ({ say: 'Bir varmış bir yokmuş, evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş.' }) });
+  await say('bana bir masal anlat');
+  await advance(5000);
+  await say('kısa kes de şu hava durumuna bak', { db: -26 });
+  await advance(4000);
+  check(users().length === 2 && low(users()[1]).startsWith('kısa kes'), JSON.stringify(users()));
+});
+await scenario('araya girme: sorunun sonuna denk gelen kısa karşılık kaybolmaz', async () => {
+  for (const early of [100, 250, 400, 550]) {
+    await open({ thinkMs: 200, model: () => ({ say: 'İstersen bunu masaüstüne de kaydedebilirim, ne dersin?' }) });
+    await say('bana bir liste yap');
+    while (!answers().length) await advance(50);
+    await advance(300 + answers()[0].text.length * 55 - early);
+    await say('olur');
+    await advance(3000);
+    check(users().length === 2 && low(users()[1]).startsWith('olur'), `${early} ms önce → ${JSON.stringify(users())}`);
   }
 });
 await scenario('araya girme: yanıt duyulduktan sonra söylenen yeni mesajdır', async () => {
