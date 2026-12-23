@@ -34,7 +34,7 @@ const STATE_LABEL = {
 // Whisper'ın gürültüde uydurduğu cümleleri sunucu siler (voice.rs, clean_transcript); burada söz sayılmayacak kırıntılar da
 // elenir. Karşılaştırma norm ile: düz arama büyük "İ"yi "i" saymadığından "İzlediğiniz için teşekkür ederim" kullanıcının
 // sözü sanılıyordu.
-const INVENTED = /^(altyazi( m k)?|altya|muzik|www .*|(izlediginiz|dinlediginiz) icin tesekkur\p{L}*( ederi[mz])?|hm+|i{2,}|e{2,})$/u;
+const INVENTED = /^(altyazi( m( k)?)?|altya|muzik|www .*|(izlediginiz|dinlediginiz) icin tesekkur\p{L}*( ederi[mz])?|hm+|i{2,}|e{2,})$/u;
 // "Teşekkürler" hem uydurulur hem gerçekten söylenir: yeterince insan sesi duyulduysa söylenmiştir.
 const meaningful = (t, voicedMs = 0) => {
   const s = norm(t);
@@ -60,12 +60,13 @@ const PRE_MS = 1500;
 // Gürültü tabanı için geçmiş: ~5 saniyelik ses düzeyi.
 const HIST_FRAMES = 240;
 // Feride konuşurken araya girmek için insan sesi en az 300 ms sürmeli; "dur" ve "sus" bundan kısadır ("sus"un çoğu
-// fısıltı gibidir). Kısa sözler Feride susturulmadan yazıya çevrilir, yalnızca bu komutlardan biriyse uygulanır (bkz.
-// shortWord).
+// fısıltı gibidir). Kısa sözler Feride susturulmadan yazıya çevrilir; bu komutlardan biriyse ya da kullanıcının sözünün
+// devamıysa (en çok REPLY_MAX_MS) uygulanır (bkz. shortWord).
 const WORD_MIN_MS = 120;
 const WORD_VOICED_MS = 40;
 const WORD_END_MS = 180;
-const WORD_MAX_MS = 2500;
+const WORD_MAX_MS = 1300;
+const REPLY_MAX_MS = 2500;
 // Uyandırmayla ya da kısayolla açılan sohbet bu kadar sessizlikten sonra beklemeye döner.
 const IDLE_MS = 20000;
 // Yanıt bu kadar gecikirse (model yükleniyor, uzun sohbet geçmişi işleniyor, yavaş model) Feride bir kez sesli bilgi
@@ -100,8 +101,11 @@ const BG_MS = 60000;
 // Kullanıcının sesi bu mikrofonda henüz tanınmadıysa art arda bu kadar söz yok sayılınca ses ayırma kendini duraklatır: sesi
 // yanlış tanınan kullanıcı sağır bir Feride'yle kalmasın.
 const STRIKES = 2;
-// "Seni duydum ama anlayamadım" en çok bu sıklıkta sesli söylenir (ekranda her zaman görünür).
-const MISSED_SAY_MS = 60000;
+// Anlaşılamayan ses: sayıldığı süre, kullanıcının konuşmasının beklendiği süre ve sesli uyarıdan önceki sessizlik (bkz.
+// missedSpeech).
+const MISSED_MS = 120000;
+const EXPECT_MS = 20000;
+const QUIET_MS = 3500;
 // "Hey Feride" dinleyicisi açılamadıysa (mikrofon başka programda, bellek dolu…) yeniden denemeler (sn).
 const RETRY_S = [15, 30, 60, 120, 300];
 
@@ -282,11 +286,11 @@ function newState(mode, via) {
     sttPending: 0, sttAt: 0, stt: Promise.resolve(), sends: Promise.resolve(), held: null, sess: 0,
     // Son gönderilen sesli mesaj (bkz. continuesLast), yanıtın en erken seslendirileceği an ve onu bekleyen cümle.
     sent: null, amending: false, speakAt: 0, gate: null, startAt: 0, open: false,
-    // Feride konuşurken söylenmekte olan kısa söz ve onun çevrilmesi (bkz. shortWord).
-    word: null, wordBusy: false,
+    // Feride konuşurken söylenmekte olan kısa söz, onun çevrilmesi ve sırada bekleyen (bkz. shortWord).
+    word: null, wordBusy: false, wordNext: null,
     // Süren araç işi ({at, told}), son sesin bittiği an ve bu turda bir şey söylendi mi (bkz. waitNotice).
     work: null, soundAt: 0, spoke: false,
-    missed: 0, missedAt: 0, missedSaidAt: -1e9, missedSaid: 0, note: null, frameAt: 0, still: 0, watch: 0,
+    missed: [], missedSaid: false, note: null, frameAt: 0, still: 0, watch: 0,
     // Seslendirme: söylenmekte olan cümleler, kesilince kalanlar, son söylenenler (yankı denetimi), gürültüyle kesilme sayısı.
     saying: [], resume: [], said: [], cuts: 0, overPlay: false, uttApproval: null, clip: false,
     // Kim konuşuyor: süren söz başkasının mı, bu sözdeki denetimler, arkadaki konuşmanın ve kullanıcının düzeyi (dB), ekrandaki
@@ -430,7 +434,6 @@ function enterActive() {
   L.sess++;
   L.held = null;
   L.sent = null;
-  L.missed = 0;
   L.note = null;
   L.resume = [];
   L.cuts = 0;
@@ -687,10 +690,11 @@ function endSpeech(back = 0) {
 }
 
 /**
- * Yazıya çevirir. `purpose`: speech (bitmiş söz), early (kısa duraklamada erken çeviri; yalnızca boştaki ekran kartında),
- * check (konuşma sürerken ara denetim), wake ("Hey Feride" denetimi). Ekran kartı meşgulse early ve check atlanıp hata
- * verir: üst üste binen işler asıl sözün çevrilmesini geciktirmesin. Dönüş: {text, engine, who}; `who` (me | unsure | other)
- * yalnızca kullanıcı sesini tanıttıysa vardır ve yazıya çevirmenin yanında belirlenir (speaker.rs).
+ * Yazıya çevirir. `purpose`: speech (bitmiş söz), word (Feride konuşurken kısa söz: "dur", "sus"), early (kısa duraklamada
+ * erken çeviri; yalnızca boştaki ekran kartında), check (konuşma sürerken ara denetim), wake ("Hey Feride" denetimi). Ekran
+ * kartı meşgulse early ve check atlanıp hata verir: üst üste binen işler asıl sözün çevrilmesini geciktirmesin. Dönüş:
+ * {text, engine, who}; `who` (me | unsure | other) yalnızca kullanıcı sesini tanıttıysa vardır ve yazıya çevirmenin yanında
+ * belirlenir (speaker.rs).
  */
 async function transcribe(frames, purpose = 'speech') {
   const wav = encodeWav(frames, L.mic.rate);
@@ -838,7 +842,7 @@ function activeFrame(f, db, ms) {
   // Feride konuşurken araya girmek için daha kararlı bir ses gerekir (hoparlör sesi mikrofona kaçabilir). Gürültü ya da
   // yankı aynı yanıtı iki kez kestiyse o yanıt bitene kadar sesle kesilmez (küre ve Boşluk yine keser).
   if (playing && !L.inSpeech && (!L.bargeIn || L.cuts >= 2)) {
-    if (L.bargeIn) shortWord(f, db > Math.max(L.floor + 20, -36), ms);
+    if (L.bargeIn) shortWord(f, db, db > Math.max(L.floor + 20, -36), ms);
     return;
   }
   // "Evet, dinliyorum" gibi kısa yanıtlar çalınırken hemen konuşmaya başlanır: ilk sözler kaçmasın.
@@ -846,7 +850,7 @@ function activeFrame(f, db, ms) {
   if (!L.inSpeech) {
     // Feride konuşurken yalnızca insan sesi araya girebilir (kapı, klavye gibi gürültüler sözünü kesmesin).
     if (risen(db > thr && (!playing || L.voiced), ms, playing ? (L.clip ? 200 : 300) : 130)) { startUtterance(); return; }
-    if (playing || L.word) shortWord(f, db > thr, ms);
+    if (playing || L.word) shortWord(f, db, db > thr, ms);
     return;
   }
   trackSpeech(f, db, ms);
@@ -899,42 +903,84 @@ function justAsked() {
   return !!s && !s.clip && performance.now() - s.at < 20000 && /\?["'”’)\s]*$/.test(s.text);
 }
 
+const isStop = (text) => ['stop', 'hush'].includes(voiceCommand(text)?.kind);
+
+/** Feride az önce bu sözcüklerden birini söyledi mi? Öyleyse duyulan, hoparlörden kaçan kendi sesi olabilir. */
+function saidIt(text) {
+  const now = performance.now();
+  const said = new Set(norm(L.said.filter((x) => now - x.at < 12000).map((x) => x.text).join(' ')).split(' '));
+  return norm(text).split(' ').some((x) => said.has(x));
+}
+
+/** Kayıtta "dur" ya da "sus" gibi bir komut varsa metni, yoksa boş. */
+async function hearStop(frames) {
+  const me = L;
+  const { text } = await transcribe(frames, 'word').catch(() => ({ text: '' }));
+  return L === me && isStop(text) && !saidIt(text) ? text : '';
+}
+
+/**
+ * Feride'nin sözünü kesen kısa ses komut olarak çıkmadıysa bir kez de yalnızca komut aranır: "dur" ve "sus" onun sesiyle
+ * karışınca boş ya da "cevabınız" gibi anlamsız yazılabiliyor.
+ */
+function stopWord(u, text) {
+  const clear = voiceCommand(text) || (u.approval && approvalAnswer(text)); // "evet" beklemeden iletilir
+  return u.overPlay && u.speechMs <= WORD_MAX_MS && !clear ? hearStop(u.frames) : '';
+}
+
 /**
  * Feride konuşurken söylenen kısa söz: sözü kesilmeden yazıya çevrilir. "Dur" ya da "sus" ise hemen susar. Yanıta yeni
  * başlamışken söylendiyse kullanıcının sözünün devamıdır ("…nüfusu yetmiş" … "iki milyon"); o sırada sözünü bitirdiyse
  * karşılıktır (sorunun sonuna denk gelen "olur"). Ötekiler yok sayılır.
  */
-function shortWord(f, loud, ms) {
+function shortWord(f, db, loud, ms) {
   let w = L.word;
   if (!w) {
     if (!loud) return;
-    w = L.word = { frames: (L.inSpeech ? L.utt : L.pre).slice(-Math.ceil(450 / ms)), at: performance.now(), ms: 0, loud: 0, voiced: 0, quiet: 0 }; // sözün başı ön kayıtta
+    // Sözün başı ön kayıtta.
+    w = L.word = { frames: (L.inSpeech ? L.utt : L.pre).slice(-Math.ceil(450 / ms)), at: performance.now(), ms: 0, loud: 0, voiced: 0, quiet: 0, peak: -100 };
   } else {
     w.frames.push(f);
   }
   w.ms += ms;
+  w.peak = Math.max(w.peak, db);
   if (loud) { w.loud += ms; w.quiet = 0; if (L.soft) w.voiced += ms; } else w.quiet += ms;
-  if (w.ms > WORD_MAX_MS) { L.word = null; return; }
+  if (w.ms > REPLY_MAX_MS) { L.word = null; return; }
   if (w.quiet < WORD_END_MS) return;
   L.word = null;
-  if (w.loud < WORD_MIN_MS || w.voiced < WORD_VOICED_MS || L.wordBusy) return;
+  if (w.loud < WORD_MIN_MS || w.voiced < WORD_VOICED_MS) return;
+  Object.assign(w, { gen: L.gen, startAt: w.at, endAt: performance.now() - w.quiet });
+  // Aynı anda tek çeviri. O sırada söylenenlerin en yükseği bekletilir (kullanıcı mikrofona yankıdan ve oyun sesinden yakındır):
+  // çeviri yavaşken "dur" bir yankı parçasının ardında kalıp atılıyordu.
+  if (!L.wordBusy) checkWord(w);
+  else if (!L.wordNext || w.peak > L.wordNext.peak) L.wordNext = w;
+}
+
+async function checkWord(w) {
   const me = L;
-  const { gen, sess } = me;
+  const { sess } = me;
   me.wordBusy = true;
-  transcribe(w.frames).catch(() => ({ text: '' })).then(({ text, who }) => {
-    me.wordBusy = false;
-    if (L !== me || me.mode !== 'active' || me.sess !== sess || me.gen !== gen || talking()) return;
-    const now = performance.now();
-    const u = { startAt: w.at, endAt: now, who };
-    const reply = w.voiced >= 150 && who !== 'other' && !me.inSpeech && meaningful(text) && !me.approval
-      && (continuesLast(u) || (!me.player.busy && !me.pendingTts));
-    if (!reply && !['stop', 'hush'].includes(voiceCommand(text)?.kind)) return;
-    // Az önce kendisi bu sözcüğü söylediyse hoparlörden kaçan sesi olabilir.
-    const said = new Set(norm(me.said.filter((x) => now - x.at < 12000).map((x) => x.text).join(' ')).split(' '));
-    if (norm(text).split(' ').some((x) => said.has(x))) return;
+  const here = () => L === me && me.mode === 'active' && me.sess === sess && me.gen === w.gen && !talking();
+  const reply = () => here() && w.voiced >= 150 && !me.inSpeech && !me.approval && (continuesLast(w) || (!me.player.busy && !me.pendingTts));
+  // Kullanıcının sözü sayılacak metin ipuçsuz çeviriden alınır: ipucu, gürültüden söz uydurtuyor (bkz. voice.rs).
+  const own = async () => {
+    const r = await transcribe(w.frames).catch(() => null);
+    if (!r || !here() || saidIt(r.text)) return null;
+    return isStop(r.text) || (r.who !== 'other' && meaningful(r.text) && reply()) ? r : null;
+  };
+  const early = reply();
+  let r = early ? await own() : null;
+  if (!r && here() && w.ms <= WORD_MAX_MS) r = { text: await hearStop(w.frames) };
+  if (!r?.text && !early && reply()) r = await own(); // Feride sözünü bu sırada bitirdi
+  const next = me.wordNext;
+  me.wordBusy = false;
+  me.wordNext = null;
+  if (r?.text && here()) {
     stopSpeaking(false);
-    handleText(text, u);
-  });
+    handleText(r.text, { startAt: w.startAt, endAt: w.endAt, who: r.who });
+  } else if (next && L === me && me.mode === 'active' && me.sess === sess && me.gen === next.gen) {
+    checkWord(next);
+  }
 }
 
 function discardUtterance() {
@@ -1032,7 +1078,8 @@ function endUtterance(back = 0) {
   const sess = me.sess;
   const job = (u.spec ? u.spec.p : Promise.resolve(null))
     .then((r) => r || transcribe(u.frames))
-    .then((r) => ({ ...r, text: (r.text || '').trim() }), (error) => ({ error }));
+    .then(async (r) => ({ ...r, text: (await stopWord(u, r.text || '')) || (r.text || '').trim() }))
+    .catch((error) => ({ error }));
   // Başkasının sözü de yazıya çevrilir ("dur" diyebilir; ekranda görünür) ama Feride'nin yanıtını bekletmez.
   if (!u.foreign) { me.sttPending++; me.sttAt = performance.now(); }
   settle();
@@ -1047,11 +1094,10 @@ function endUtterance(back = 0) {
     }
     u.text = r.text;
     u.who = judge(r.who, u);
-    if (u.who === 'other' && !['stop', 'hush'].includes(voiceCommand(r.text)?.kind)) { skipOther(r.text, u); return; }
+    if (u.who === 'other' && !isStop(r.text)) { skipOther(r.text, u); return; }
     if (me.ducked || u.foreign) hold();
     me.strikes = 0;
-    me.missed = 0;
-    me.missedSaid = 0;
+    me.missedSaid = false;
     me.note = null;
     if (u.approval && me.approval?.id === u.approval) voiceApproval(r.text, u.who);
     else handleText(r.text, u);
@@ -1164,7 +1210,7 @@ function foreignFrame(f, db, ms, playing) {
     settle();
     return;
   }
-  shortWord(f, near, ms);
+  shortWord(f, db, near, ms);
   if (L.silenceMs >= END_MS || L.uttMs >= 30000) endUtterance();
 }
 
@@ -1293,23 +1339,29 @@ function note(text, ms = 8000) {
 }
 
 /**
- * İnsan sesi duyuldu ama yazıya dökülemedi: kullanıcı duyulmadığını sanmasın. Ekranda hemen yazar; art arda ikinci kez
- * olursa sesli de söyler (en çok dakikada bir; hiç söz anlaşılmadan iki kezden sonra susar: ses çatal bıçak ya da kapı
- * olabilir). Öksürük gibi kısa seslerde uyarı yok.
+ * İnsan sesi duyuldu ama yazıya dökülemedi: kullanıcı duyulmadığını sanmasın. Ekranda hemen yazar. Sesli olarak yalnızca
+ * konuşması beklenirken (sohbet açıldıktan ya da Feride sustuktan sonraki 20 sn), ikinci kez olunca ve ardından sessizlik
+ * gelirse bir kez söyler: konuşan kişi yanıt bekler; oyun, televizyon ve kalabalık sesi ise sürer. Yoksa Feride gürültüyle
+ * konuşup duruyordu. Öksürük gibi kısa seslerde hiç uyarı yok.
  */
 function missedSpeech(error, speechMs, voicedMs) {
   if (error) toast(`Konuşma tanıma: ${error.message}`, 'err', 8000);
   else if (speechMs < 700 || voicedMs < 300) return;
+  const me = L;
   const now = performance.now();
-  L.missed = now - L.missedAt < 30000 ? L.missed + 1 : 1;
-  L.missedAt = now;
-  const text = error ? 'Şu an söylediğini yazıya çeviremedim. Bir daha söyler misin?'
-    : 'Seni duydum ama anlayamadım. Biraz daha yakından söyler misin?';
-  note(text);
-  if (L.missed < 2 || L.missedSaid >= 2 || now - L.missedSaidAt < MISSED_SAY_MS || !L.agentDone || talking() || L.sttPending || L.resume.length || L.approval) return;
-  L.missedSaidAt = now;
-  L.missedSaid++;
-  say(text);
+  me.missed = me.missed.filter((t) => now - t < MISSED_MS);
+  me.missed.push(now);
+  note(error ? 'Şu an söylediğini yazıya çeviremedim. Bir daha söyler misin?'
+    : 'Bir ses duydum ama söz çıkaramadım. Konuştuysan biraz daha yakından söyler misin?');
+  if (me.missedSaid || me.missed.length !== 2 || now - me.lastActivity > EXPECT_MS || talking()) return;
+  const { sess, uttId } = me;
+  setTimeout(() => {
+    if (L !== me || me.mode !== 'active' || me.sess !== sess || me.uttId !== uttId || me.missed.length !== 2) return;
+    if (!me.agentDone || me.sttPending || me.resume.length || me.approval || me.player.busy || me.pendingTts) return;
+    me.missedSaid = true;
+    say(error ? 'Şu an söylediğini yazıya çeviremedim. Bir daha söyler misin?'
+      : 'Seni duydum ama anlayamadım. Biraz daha yakından söyler misin?');
+  }, QUIET_MS);
 }
 
 /**

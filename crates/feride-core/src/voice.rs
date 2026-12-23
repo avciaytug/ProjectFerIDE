@@ -15,7 +15,7 @@
 use base64::Engine;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,11 +29,17 @@ pub const GENUINE_SERVER: &str = if cfg!(all(windows, target_arch = "x86_64")) {
 } else {
     ""
 };
-/// Whisper'a bağlam ipucu: asistanın adını ve Türkçe konuşmayı doğru yazması için.
+/// "Hey Feride" denetiminde Whisper'a bağlam ipucu: asistanın adını doğru yazması için.
+///
+/// Sohbette ipucu **verilmez**: ipucu verilince Whisper gürültüden söz uyduruyor. Ölçüm (2026-12-23): kalabalık sesi bu ipucuyla
+/// 11 kayıttan 10'unda yazıya dönüştü, ipuçsuz hiçbirinde; kısa komut ipucuyla kısa gürültüler "Hayır." ve "İptal." oldu.
+/// Gerçek sözde belirgin fark yok: 33 cümlenin 31'i iki durumda da aynı yazıldı, 121 tek sözcüğün ipuçlu 91'i, ipuçsuz 87'si
+/// doğru (fark, aşağıdaki ikinci çeviriyle azalıyor).
 const STT_PROMPT: &str = "Bu Türkçe bir konuşmadır. Feride bir yapay zeka asistanıdır.";
-/// Tek sözcüklük kayıtlarda onun yerine geçer: "dur", "sus" gibi sözler bağlamsız kalınca yanlış yazılıyordu ("dön", "sıs").
-/// "Evet" ve "tamam" bilerek yok: bir söz kırıntısı onay sanılmasın.
+/// Komut ipucu. Feride konuşurken duyulan kısa sözde (`Purpose::Word`) ve kısa bir kaydın ipuçsuz çevirisi komutlardan birine
+/// çok yakınsa ("ibtal", "sıs"; bkz. `near_command`) kullanılır. "Evet" ve "tamam" bilerek yok: bir söz kırıntısı onay sanılmasın.
 const STT_SHORT_PROMPT: &str = "Dur. Sus. Hayır. Yeter. İptal.";
+const COMMANDS: [&str; 5] = ["dur", "sus", "hayir", "yeter", "iptal"];
 /// Bundan kısa kayıt (sn) tek sözcüktür (başındaki ~0,45 ve sonundaki en çok 0,8 sn sessizlikle birlikte).
 const SHORT_SECS: f64 = 1.8;
 
@@ -44,10 +50,47 @@ static SOUND_TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"
 /// karşılaştırılır: "sonuna izlediğiniz için teşekkürler yaz" ya da "videoya altyazı ekle" gerçek sözdür, dokunulmaz.
 static INVENTED: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r"^((beni |bizi |videomu |videomuzu )?(izlediginiz|dinlediginiz|seyrettiginiz) icin (cok )?tesekkur(ler| ederim| ederiz)|(.* )?abone olmayi( .*)? unutmayin|(bir )?sonraki videoda gorus(mek uzere|uruz|elim)|iyi seyirler|(ceviri ve )?altyazi( m k)?|altya|muzik|.*amara org.*)$",
+        r"^((beni |bizi |videomu |videomuzu )?(izlediginiz|dinlediginiz|seyrettiginiz) icin (cok )?tesekkur(ler| ederim| ederiz)|(.* )?abone olmayi( .*)? unutmayin|(.* )?begenmeyi( .*)? unutmayin|(bir )?sonraki videoda gorus(mek uzere|uruz|elim)|iyi seyirler|(.* )?sesli betimleme.* (tarafindan|dernegi).*|(ceviri ve )?altyazi( m( k)?)?|altya|muzik|.*amara org.*)$",
     )
     .unwrap()
 });
+/// Gürültüden uydurulan video vedaları. Yazdırılan bir mektup da böyle bitebilir; bu yüzden yalnızca canlı sohbette ve metnin
+/// tamamı buysa elenir (bkz. `not_the_user`). Tekiline dokunulmaz: Feride'ye "hoşça kal" denir.
+static FAREWELL: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^((hosca ?kalin|saglicakla kalin|esen kalin|kendinize iyi bakin|allah a emanet olun)( |$))+$").unwrap()
+});
+/// Yalnızca seslerden oluşan cümle ("Aaaaah!", "Mmmm.", "Ha ha ha."): esneme, gülme, oyundaki yaratıklar. "Ama", "hem", "he" ve
+/// "hı hı" sözdür, dokunulmaz.
+static SOUND_ONLY: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^((a{2,}h*|e{2,}h*|i{2,}h*|o{2,}h*|u{2,}h*|[aeou]h+|(h+a+)+h*|(h+e+){2,}h*|(h+o+){2,}h*|h+i?m+|m{2,})( |$))+$").unwrap()
+});
+
+// Yabancı dil denetiminin sözcükleri (bkz. `foreign`).
+/// Türkçede anlamı olmayan yaygın İngilizce sözcükler.
+const ENGLISH: &[&str] = &[
+    "the", "you", "your", "yours", "what", "this", "that", "these", "those", "have", "with", "without", "my", "are", "was",
+    "were", "will", "would", "we", "they", "them", "their", "there", "here", "then", "than", "when", "where", "who", "why",
+    "how", "from", "for", "been", "being", "she", "our", "until", "before", "after", "should", "could", "did", "does", "doing",
+    "done", "didn", "doesn", "isn", "cannot", "back", "again", "never", "every", "something", "nothing", "anything",
+    "everything", "someone", "please", "come", "coming", "going", "want", "need", "know", "think", "leave", "alone", "stand",
+    "take", "more", "much", "many", "old", "good", "great", "right", "brother", "friend", "and", "to", "by", "yes",
+    "greetings", "traveler", "traveller", "stranger", "met",
+];
+/// Türkçede de geçebilenler ("on", "at", "not", "her"): yalnızca yukarıdakilerden biriyle birlikte sayılır.
+const ENGLISH_MAYBE: &[&str] = &[
+    "is", "it", "be", "so", "me", "of", "not", "no", "on", "in", "an", "at", "as", "or", "can", "all", "but", "us", "her",
+    "had", "has", "he", "his", "him", "do", "don", "go", "get", "let", "light", "i", "m", "re", "ll", "s", "t", "well", "day",
+    "see",
+];
+/// Türkçe harf içermeyen yaygın Türkçe sözcükler ve kesme işaretinden sonraki ekler.
+const TURKISH: &[&str] = &[
+    "ve", "bir", "bu", "ne", "mi", "mu", "var", "yok", "ben", "sen", "biz", "siz", "bana", "sana", "beni", "seni", "bunu",
+    "onu", "ona", "ile", "ama", "daha", "gibi", "kadar", "sonra", "evet", "tamam", "merhaba", "selam", "feride", "peki", "olur",
+    "kapat", "bul", "ara", "yaz", "oku", "ver", "getir", "indir", "kaydet", "oynat", "dinlet", "izlet", "sustur", "devam", "et",
+    "eder", "misin", "musun", "olsun", "nerede", "neden", "kim", "hangi", "hava", "saat", "dakika", "haber", "haberleri",
+    "filmi", "dizi", "diziyi", "oyun", "oyunu", "sesi", "videoyu", "sayfa", "dosya", "ekran", "bilgisayar", "bak", "gir", "sil",
+    "kur", "dur", "sus", "iptal", "yeter", "da", "de", "dan", "den", "nin", "nun", "yi", "yu", "ye", "ya", "yla", "yle",
+];
 
 use crate::paths::Paths;
 use crate::proc::KillHandle;
@@ -93,6 +136,8 @@ pub enum Purpose {
     /// Kullanıcının bitmiş sözü (canlı sohbet, Telegram): en doğru sonuç, olabildiğince çabuk.
     #[default]
     Speech,
+    /// Feride konuşurken duyulan kısa söz: yalnızca "dur", "sus" gibi komutlar aranır.
+    Word,
     /// Kısa duraklamada erken çeviri (söz bitmişse sonuç hazır olur): yalnızca boştaki ekran kartında. İşlemcide
     /// yapılmaz: söz sürerse boşuna yapılmış olur ve asıl çeviriyi geciktirir.
     Early,
@@ -108,8 +153,14 @@ impl Purpose {
             "wake" => Self::Wake,
             "check" => Self::Check,
             "early" => Self::Early,
+            "word" => Self::Word,
             _ => Self::Speech,
         }
+    }
+
+    /// Kullanıcının sözü (ara denetim değil): işlemcide de doğru modelle yapılır, sırası beklenir.
+    fn is_speech(self) -> bool {
+        matches!(self, Self::Speech | Self::Word)
     }
 }
 
@@ -207,20 +258,29 @@ pub struct Voice {
     stt_start: tokio::sync::Mutex<()>,
     tts_start: tokio::sync::Mutex<()>,
     gpu_start: tokio::sync::Mutex<()>,
-    /// GPU konuşma tanıma bu ana kadar yavaş sayılır: o sürede işlemcideki motor (hazırsa) kullanılır.
+    /// Son yarışı işlemci motoru kazandı: ekran kartı bu ana kadar yavaş sayılır, boştaki işlemci motoru kullanılır.
     gpu_slow_until: Mutex<Option<Instant>>,
+    /// Ekran kartı bir ara çeviriyi yetiştiremedi: hemen ardından gelen sözde işlemci motoru beklemeden yarışa girer.
+    gpu_late_until: Mutex<Option<Instant>>,
     /// İşlemci motoru arka planda başlatılıyor.
     cpu_starting: AtomicBool,
-    /// İşlemcide aynı anda tek çeviri.
-    cpu_job: tokio::sync::Mutex<()>,
+    /// İşlemcide aynı anda tek çeviri. Kilit, sonucu artık beklenmese de sunucu o kaydı bitirene kadar tutulur.
+    cpu_job: Arc<tokio::sync::Mutex<()>>,
+    /// İşlemcide doğru modelle yapılan son çevirinin süresi (ms; 0: henüz ölçülmedi). Oyun açıkken iki katına çıkar.
+    cpu_ms: Arc<AtomicU64>,
     /// Konuşma tanıma programının yerine başka bir program konmuş (`genuine_server`).
     replaced: AtomicBool,
     /// Değiştirilmiş ve özgün dosya klasörde yok: ses paketi yeniden kurulmalı.
     server_missing: AtomicBool,
 }
 
-/// GPU yavaş görülünce işlemci motoru bu süre kullanılır; sonra GPU yeniden denenir.
+/// İşlemci motoru yarışı kazanınca bu süre o kullanılır; sonra GPU yeniden denenir.
 const GPU_SLOW_HOLD: Duration = Duration::from_secs(20);
+/// Yetişmeyen bir ara çeviriden sonra gelen söz bu süre içindeyse işlemci motoru hemen yarışa girer.
+const GPU_LATE_HOLD: Duration = Duration::from_secs(5);
+/// İşlemci motoru ancak bu kadar boş bellek varken yüklenir (doğru model ~2 GB, gerisi pay); yoksa ekran kartı beklenir.
+/// Oyun ve büyük bir model açıkken belleğin son parçası da alınırsa açık programlar çöker.
+const CPU_ENGINE_BYTES: u64 = 4 << 30;
 /// Ekran kartı motoru çalışırken işlemci motoru bu kadar kullanılmadıysa kapatılır (1–2 GB bellek boşalır).
 const CPU_IDLE: Duration = Duration::from_secs(5 * 60);
 /// Bu süreden kısa çalışıp kapanan GPU sunucusu başarısız sayılır (art arda çökmede durmadan yeniden başlatılmaz).
@@ -247,10 +307,17 @@ pub fn genuine_server(dir: &Path, expected: &str) -> Option<PathBuf> {
     others.into_iter().find(|p| ok(p))
 }
 
-/// GPU çevirisi bu süreyi aşarsa ekran kartı meşgul sayılır. Boşta ~0,5 sn sürer (20 sn'lik kayıt ~1,5 sn);
-/// işlemci motoru kısa bir kaydı ~3-4 sn'de çevirir.
-fn gpu_limit(audio_secs: f64) -> Duration {
-    Duration::from_secs_f64((audio_secs * 0.6).max(2.5))
+/// GPU çevirisi bu süreyi aşarsa işlemci motoru da yarışa girer. Ekran kartı boşken kısa kayıt ~0,5 sn (20 sn'lik ~1,5 sn),
+/// oyun açıkken 1-5 sn sürer. `cpu`: işlemci motorunun son çevirisinin süresi; yüklü değilse yok (yüklenmesi ~6 sn ve ~2 GB
+/// bellek ister). İşlemci de yavaşsa (oyun açıkken ~7 sn) yarış geç başlar: kazanamayacağı iş oyunu boşuna yavaşlatırdı.
+fn gpu_limit(audio_secs: f64, cpu: Option<Duration>) -> Duration {
+    let least = cpu.map_or(5.0, |d| (d.as_secs_f64() / 2.0).clamp(2.5, 5.0));
+    Duration::from_secs_f64((audio_secs * 0.6).max(least))
+}
+
+/// İşlemci motorunu yüklemeye yetecek boş bellek var mı (`avail`: Windows'ta kullanılabilir taahhüt; bilinmiyorsa var sayılır)?
+fn room_for_cpu(avail: Option<u64>) -> bool {
+    avail.is_none_or(|b| b >= CPU_ENGINE_BYTES)
 }
 
 /// WAV kaydının süresi (saniye; başlık okunamazsa 0).
@@ -309,8 +376,10 @@ impl Voice {
             tts_start: tokio::sync::Mutex::new(()),
             gpu_start: tokio::sync::Mutex::new(()),
             gpu_slow_until: Mutex::new(None),
+            gpu_late_until: Mutex::new(None),
             cpu_starting: AtomicBool::new(false),
-            cpu_job: tokio::sync::Mutex::new(()),
+            cpu_job: Arc::default(),
+            cpu_ms: Arc::default(),
             replaced: AtomicBool::new(false),
             server_missing: AtomicBool::new(false),
         }
@@ -378,6 +447,10 @@ impl Voice {
             .env("HF_HOME", self.paths.cache().join("hf"))
             .stdout(std::process::Stdio::from(log.try_clone()?))
             .stderr(std::process::Stdio::from(log));
+        if server != Server::Tts {
+            // Konuşma tanıma 16 iş parçacığı kullanır: açık oyunu yavaşlatmasın.
+            crate::proc::background(&mut cmd);
+        }
         let (mut child, kill) = crate::proc::spawn(&mut cmd)?;
         // Hazır olmasını bekle (model yükleme 30 sn'ye kadar sürebilir).
         let url = format!("http://127.0.0.1:{port}/health");
@@ -544,6 +617,38 @@ impl Voice {
     }
 
     async fn transcribe_gpu(&self, port: u16, key: &str, wav: &[u8], purpose: Purpose) -> anyhow::Result<String> {
+        let started = Instant::now();
+        // Uyandırma denetiminde sunucunun kendi ipucu (STT_PROMPT) geçerli; sohbette ipucu yok. Feride konuşurken söylenen "dur"
+        // onun sesiyle karışınca ipuçsuz boş çıkabiliyor; o metin mesaj olmadığı, yalnızca komut arandığı için ipucu verilir.
+        let hint = match purpose {
+            Purpose::Wake => None,
+            Purpose::Word => Some(STT_SHORT_PROMPT),
+            _ => Some(""),
+        };
+        let mut text = self.ask_gpu(port, key, wav, hint).await?;
+        let word = plain_words(&text);
+        if purpose == Purpose::Word && ["iptal", "yeter"].contains(&word.as_str()) {
+            // İpucu gürültüden "iptal" de yazabiliyor ("dur" ve "sus" hiç yazmadı): ipuçsuz çeviri doğrulamıyorsa kullanılmaz.
+            let plain = self.ask_gpu(port, key, wav, Some("")).await.unwrap_or_default();
+            if plain_words(&plain) != word && near_command(&plain) != Some(word.as_str()) {
+                text = plain;
+            }
+        } else if !matches!(purpose, Purpose::Wake | Purpose::Word) && wav_seconds(wav) < SHORT_SECS {
+            // İkinci çeviri yalnızca yazımı düzeltir: ipuçsuz çevirinin yaklaştığı komutu doğrulamıyorsa kullanılmaz.
+            if let Some(command) = near_command(&text) {
+                match self.ask_gpu(port, key, wav, Some(STT_SHORT_PROMPT)).await {
+                    Ok(t) if plain_words(&t) == command => text = t,
+                    _ => {}
+                }
+            }
+        }
+        // Gizlilik: söylenenler günlüğe yazılmaz ("Hey Feride" açıkken ortamdaki konuşmalar da çevrilir).
+        tracing::info!("GPU konuşma tanıma: {:.2} sn → {} karakter", started.elapsed().as_secs_f64(), text.chars().count());
+        Ok(text)
+    }
+
+    /// Ekran kartı motoruna tek istek. `prompt`: sunucunun ipucunun yerine geçer (boş: ipucu yok).
+    async fn ask_gpu(&self, port: u16, key: &str, wav: &[u8], prompt: Option<&str>) -> anyhow::Result<String> {
         // multipart/form-data elle kurulur (reqwest'in multipart özelliğine gerek yok).
         let boundary = format!("feride{}", uuid::Uuid::new_v4().simple());
         let mut body: Vec<u8> = Vec::with_capacity(wav.len() + 1024);
@@ -553,8 +658,8 @@ impl Voice {
         field(&mut body, "response_format", "json");
         field(&mut body, "language", "tr");
         field(&mut body, "temperature", "0.0");
-        if purpose != Purpose::Wake && wav_seconds(wav) < SHORT_SECS {
-            field(&mut body, "prompt", STT_SHORT_PROMPT);
+        if let Some(p) = prompt {
+            field(&mut body, "prompt", p);
         }
         body.extend(
             format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"ses.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
@@ -562,7 +667,6 @@ impl Voice {
         );
         body.extend_from_slice(wav);
         body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let started = Instant::now();
         let r = self
             .http
             .post(format!("http://127.0.0.1:{port}/{key}/inference"))
@@ -575,14 +679,24 @@ impl Voice {
         if let Some(e) = j["error"].as_str() {
             anyhow::bail!("{e}");
         }
-        let text = clean_transcript(j["text"].as_str().unwrap_or_default());
-        // Gizlilik: söylenenler günlüğe yazılmaz ("Hey Feride" açıkken ortamdaki konuşmalar da çevrilir).
-        tracing::info!("GPU konuşma tanıma: {:.2} sn → {} karakter", started.elapsed().as_secs_f64(), text.chars().count());
-        Ok(text)
+        Ok(clean_transcript(j["text"].as_str().unwrap_or_default()))
     }
 
     fn gpu_slow(&self) -> bool {
         self.gpu_slow_until.lock().unwrap().is_some_and(|t| Instant::now() < t)
+    }
+
+    /// İşlemci motoru yüklüyse son çevirisinin süresi (ölçülmediyse ~3 sn: boştaki bilgisayarda kısa kayıt).
+    fn cpu_time(&self) -> Option<Duration> {
+        self.stt.lock().unwrap().as_ref().map(|_| match self.cpu_ms.load(Ordering::Relaxed) {
+            0 => Duration::from_secs(3),
+            ms => Duration::from_millis(ms),
+        })
+    }
+
+    /// İşlemci motoru yüklü ve o sırada çeviri yapmıyor.
+    fn cpu_free(&self) -> bool {
+        self.stt.lock().unwrap().is_some() && self.cpu_job.try_lock().is_ok()
     }
 
     /// İşlemci motorunu başlatır (GPU gecikirken kullanılmak üzere). Yarıda kesilmemesi için ayrı görevde
@@ -640,18 +754,24 @@ impl Voice {
         if bytes.len() > 50 << 20 {
             anyhow::bail!("ses kaydı çok büyük");
         }
-        // GPU motoru: en doğru model, hızlı. "fast" kipinde ve WAV dışı kayıtlarda Python motoru kullanılır. GPU meşgulse
-        // ya da az önce geciktiyse ve işlemci motoru hazırsa o kullanılır.
-        let cpu_ready = self.stt.lock().unwrap().is_some();
+        // GPU motoru: en doğru model, hızlı. "fast" kipinde ve WAV dışı kayıtlarda Python motoru kullanılır. Ekran kartının uzun
+        // süre dolu olduğu biliniyorsa ya da son yarışı işlemci kazandıysa ve işlemci motoru boştaysa yalnızca o kullanılır.
+        // O da doluysa söz onun kuyruğunda bekletilmez: iki motor yarışır, önce biten kullanılır.
         let busy = gpu_busy || self.gpu_slow();
         if optional && busy {
             anyhow::bail!("ekran kartı meşgul; ara çeviri atlandı");
         }
-        if quality != "fast" && mime.contains("wav") && !(busy && cpu_ready) {
+        if quality != "fast" && mime.contains("wav") && !(busy && self.cpu_free()) {
             if let Some((port, key)) = self.ensure_gpu().await {
                 let gpu = self.transcribe_gpu(port, &key, &bytes, purpose);
                 tokio::pin!(gpu);
-                let limit = if gpu_busy { Duration::from_millis(300) } else { gpu_limit(wav_seconds(&bytes)) };
+                let late = self.gpu_late_until.lock().unwrap().is_some_and(|t| Instant::now() < t);
+                let limit = if busy || (late && !optional) {
+                    Duration::from_millis(300)
+                } else {
+                    // Ara çeviri işlemciye geçmez: erken kesilirse söz bitince baştan başlar, bu yüzden daha uzun beklenir.
+                    gpu_limit(wav_seconds(&bytes), if optional { None } else { self.cpu_time() })
+                };
                 match tokio::time::timeout(limit, &mut gpu).await {
                     Ok(Ok(t)) => {
                         self.unload_idle_cpu();
@@ -659,13 +779,17 @@ impl Voice {
                     }
                     Ok(Err(e)) => tracing::warn!("GPU konuşma tanıma hatası, işlemciye geçiliyor: {e}"),
                     Err(_) if !self.installed() => return gpu.await.map(gpu_text),
+                    Err(_) if optional => {
+                        *self.gpu_late_until.lock().unwrap() = Some(Instant::now() + GPU_LATE_HOLD);
+                        anyhow::bail!("ekran kartı meşgul; ara çeviri atlandı");
+                    }
+                    Err(_) if self.cpu_time().is_none() && !room_for_cpu(crate::hardware::commit_available()) => {
+                        tracing::info!("GPU konuşma tanıma gecikti; boş bellek az, işlemci motoru yüklenmedi, ekran kartı bekleniyor");
+                        return gpu.await.map(gpu_text);
+                    }
                     Err(_) => {
-                        *self.gpu_slow_until.lock().unwrap() = Some(Instant::now() + GPU_SLOW_HOLD);
-                        if optional {
-                            anyhow::bail!("ekran kartı meşgul; ara çeviri atlandı");
-                        }
                         // GPU kuyrukta bekliyor: işlemci motoru hazırlanır, önce biten kullanılır.
-                        tracing::info!("GPU konuşma tanıma gecikti (ekran kartı meşgul); işlemci motoru devreye giriyor");
+                        tracing::info!("GPU konuşma tanıma gecikti (ekran kartı meşgul); işlemci motoru da deneniyor");
                         start_cpu();
                         let cpu = self.transcribe_cpu_when_ready(&bytes, mime, vad, quality, purpose);
                         tokio::pin!(cpu);
@@ -679,6 +803,9 @@ impl Voice {
                             },
                             r = &mut cpu => match r {
                                 Ok(t) => {
+                                    // Ekran kartı gerçekten dolu: sıradaki sözler bir süre doğrudan işlemciye gider.
+                                    // Yalnızca gecikme yetmez: oyun açıkken GPU 2-5 sn'de, işlemci 7 sn'de çevirir.
+                                    *self.gpu_slow_until.lock().unwrap() = Some(Instant::now() + GPU_SLOW_HOLD);
                                     tracing::info!("konuşma işlemci motorunda çevrildi (GPU beklenmedi)");
                                     Ok(t)
                                 }
@@ -745,13 +872,13 @@ impl Voice {
         purpose: Purpose,
     ) -> anyhow::Result<Transcript> {
         // Aynı anda tek çeviri. Uyandırma denetimi sıra beklemez (bir sonraki parça denenir) ve küçük, çabuk modelle yapılır.
-        let _job = if purpose == Purpose::Speech {
-            self.cpu_job.lock().await
+        let job = if purpose.is_speech() {
+            Arc::clone(&self.cpu_job).lock_owned().await
         } else {
-            self.cpu_job.try_lock().map_err(|_| anyhow::anyhow!("konuşma tanıma meşgul"))?
+            Arc::clone(&self.cpu_job).try_lock_owned().map_err(|_| anyhow::anyhow!("konuşma tanıma meşgul"))?
         };
-        let quality = if purpose == Purpose::Speech { quality } else { "fast" };
-        let sent = self
+        let quality = if purpose.is_speech() { quality } else { "fast" };
+        let request = self
             .http
             .post(format!("http://127.0.0.1:{port}/transcribe"))
             .header("X-Feride-Key", key)
@@ -759,18 +886,38 @@ impl Voice {
             .header("X-Language", "tr")
             .header("X-Vad", if vad { "on" } else { "off" })
             .header("X-Quality", quality)
-            .body(bytes.to_vec())
-            .send()
-            .await;
-        let r = match sent {
-            Ok(r) => r,
+            .header(
+                "X-Hint",
+                match purpose {
+                    Purpose::Wake => "wake",
+                    Purpose::Word => "word",
+                    _ => "off",
+                },
+            )
+            .body(bytes.to_vec());
+        // Başlayan çeviri yarıda kesilemez: sonucu beklenmese de (ekran kartı önce bitirdi) sunucu o kaydı sonuna kadar işler.
+        // İstek bu yüzden ayrı görevde biter ve kilit o zaman açılır; yoksa sıradaki söz sunucuda onun arkasında beklerdi.
+        let ms = (quality != "fast").then(|| Arc::clone(&self.cpu_ms));
+        let answer = tokio::spawn(async move {
+            let started = Instant::now();
+            let r = match request.send().await {
+                Ok(r) => r.json::<serde_json::Value>().await,
+                Err(e) => Err(e),
+            };
+            if let (Some(ms), Ok(_)) = (ms, &r) {
+                ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            drop(job);
+            r
+        });
+        let j = match answer.await? {
+            Ok(j) => j,
             Err(e) => {
                 // Sunucu yanıt vermiyor: kapatılır, sonraki konuşmada yenisi açılır.
                 self.drop_server(&self.stt, port);
                 return Err(e.into());
             }
         };
-        let j: serde_json::Value = r.json().await?;
         if let Some(e) = j["error"].as_str() {
             anyhow::bail!("{e}");
         }
@@ -842,7 +989,7 @@ impl Voice {
 
 /// İşlemci motorunda bu kayıt için hangi model önce yüklenmeli.
 fn cpu_server(purpose: Purpose, quality: &str) -> Server {
-    Server::Stt { accurate: purpose == Purpose::Speech && quality != "fast" }
+    Server::Stt { accurate: purpose.is_speech() && quality != "fast" }
 }
 
 /// Bir metnin seslendirilmesi için beklenecek en uzun süre: kısa cümlede 20 sn; takılan sunucu sohbeti dondurmasın.
@@ -870,7 +1017,50 @@ fn silent_wav(ms: u32) -> Vec<u8> {
     b
 }
 
-/// Whisper'ın uydurduğu cümleleri ve [BLANK_AUDIO] gibi işaretleri siler.
+/// Küçük harfli, aksansız ve noktalamasız sözcükler, aralarında tek boşlukla.
+fn plain_words(t: &str) -> String {
+    let t = crate::browser::safety::fold(t);
+    t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Metin bir komuttan tek harfle ayrılıyorsa o komut ("İbtal" → "iptal"). Komutun kendisi ve başka sözler için `None`.
+fn near_command(text: &str) -> Option<&'static str> {
+    let word: Vec<char> = plain_words(text).chars().collect();
+    COMMANDS.into_iter().find(|c| {
+        let c: Vec<char> = c.chars().collect();
+        let start = word.iter().zip(&c).take_while(|(a, b)| a == b).count();
+        let end = word[start..].iter().rev().zip(c[start..].iter().rev()).take_while(|(a, b)| a == b).count();
+        word.len().max(c.len()) - start - end == 1
+    })
+}
+
+/// Konuşma Türkçe değil mi? Oyundaki ve videodaki kişilerin İngilizce sözleri canlı sohbete gidiyordu. Kuşkuda "hayır" der:
+/// Türkçe harf ya da sözcük geçen ve şarkı ya da film adı gibi büyük harflerle başlayan metinler kullanıcının sözü sayılır.
+fn foreign(text: &str) -> bool {
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
+    let low: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    let turkish = |w: &String| TURKISH.contains(&w.as_str()) || w.contains("iyor") || w.contains("uyor");
+    if text.contains(|c: char| "çğıöşüÇĞİÖŞÜâîû".contains(c)) || low.iter().any(turkish) {
+        return false;
+    }
+    let capital = |w: &&&str| w.chars().enumerate().all(|(i, c)| c.is_uppercase() == (i == 0));
+    let mut long = words.iter().filter(|w| w.chars().count() >= 4).peekable();
+    // "Greetings, Traveler." ad değil, seslenmedir; "The Good, the Bad and the Ugly" gibi uzun adlarda virgül olabilir.
+    let call = text.contains(',') && words.len() <= 3;
+    if !call && long.peek().is_some() && long.all(|w| capital(&w)) && words.iter().filter(capital).count() >= 2 {
+        return false;
+    }
+    let sure = words.iter().zip(&low).filter(|(w, l)| **w == "I" || ENGLISH.contains(&l.as_str())).count();
+    let maybe = words.iter().zip(&low).filter(|(w, l)| **w != "I" && ENGLISH_MAYBE.contains(&l.as_str())).count();
+    sure >= 1 && sure + maybe >= 2 && (sure + maybe) * 4 >= words.len()
+}
+
+/// Sürekli dinleyen canlı sohbette kullanıcının sözü sayılmayan metin: Türkçe olmayan konuşma ya da bütünüyle bir video vedası.
+pub fn not_the_user(text: &str) -> bool {
+    foreign(text) || FAREWELL.is_match(&plain_words(text))
+}
+
+/// Whisper'ın uydurduğu cümleleri, söz olmayan sesleri ve [BLANK_AUDIO] gibi işaretleri siler.
 pub fn clean_transcript(t: &str) -> String {
     let t = SOUND_TAG.replace_all(t, " ");
     let mut kept = String::new();
@@ -885,9 +1075,8 @@ pub fn clean_transcript(t: &str) -> String {
             })
             .map_or(rest.len(), |(i, c)| i + c.len_utf8());
         let (sentence, tail) = rest.split_at(end);
-        let words = crate::browser::safety::fold(sentence);
-        let words = words.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-        if !INVENTED.is_match(&words) {
+        let words = plain_words(sentence);
+        if !INVENTED.is_match(&words) && !SOUND_ONLY.is_match(&words) {
             kept.push_str(sentence);
         }
         rest = tail;
@@ -986,12 +1175,233 @@ mod tests {
     fn busy_gpu_is_noticed() {
         assert!((wav_seconds(&silent_wav(1500)) - 1.5).abs() < 0.01);
         assert_eq!(wav_seconds(b"kisa"), 0.0);
+        let secs = Duration::from_secs_f64;
+        let idle = Some(secs(3.0));
         // Boşta: kısa kayıt ~0,5 sn, 20 sn'lik kayıt ~1,5 sn; sınırı aşmaz.
-        assert!(gpu_limit(3.0) > Duration::from_secs_f64(0.6));
-        assert!(gpu_limit(20.0) > Duration::from_secs_f64(1.5));
+        assert!(gpu_limit(3.0, idle) > secs(0.6));
+        assert!(gpu_limit(20.0, idle) > secs(1.5));
         // Ekran kartı model sunucusuyla meşgulken: 3 sn'lik kayıt 15 sn, 20 sn'lik kayıt 14 sn; sınırı aşar.
-        assert!(gpu_limit(3.0) < Duration::from_secs(15));
-        assert!(gpu_limit(20.0) < Duration::from_secs(14));
+        for cpu in [None, idle, Some(secs(7.4)), Some(secs(60.0))] {
+            assert!(gpu_limit(3.0, cpu) < secs(15.0));
+            assert!(gpu_limit(20.0, cpu) < secs(14.0));
+        }
+        // Oyun açıkken GPU 1-5 sn'de, işlemci 7,4 sn'de çevirir: yarış geç başlar; motor yüklü değilse daha da geç.
+        assert_eq!(gpu_limit(2.0, idle), secs(2.5));
+        assert!(gpu_limit(2.0, Some(secs(7.4))) > secs(3.5));
+        assert!(gpu_limit(2.0, None) >= secs(5.0));
+    }
+
+    #[test]
+    fn a_nearly_full_memory_does_not_get_the_cpu_engine() {
+        assert!(room_for_cpu(None)); // ölçülemeyen sistemde engel yok
+        assert!(room_for_cpu(Some(8 << 30)));
+        assert!(!room_for_cpu(Some(1 << 30)));
+    }
+
+    /// Verilen süre bekleyip sabit metin döndüren tek iş parçacıklı sahte konuşma tanıma sunucusu.
+    fn fake_server(delay: Duration, text: &'static str) -> (u16, Arc<AtomicU32>) {
+        fake_server_with(delay, move |_| text)
+    }
+
+    /// Aynısı; yanıtı isteğin gövdesine göre `answer` seçer.
+    fn fake_server_with(delay: Duration, answer: impl Fn(&str) -> &'static str + Send + 'static) -> (u16, Arc<AtomicU32>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let jobs = Arc::new(AtomicU32::new(0));
+        let n = Arc::clone(&jobs);
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let (mut buf, mut got) = (vec![0u8; 1 << 16], Vec::new());
+                // Başlıklar ve gövde bütünüyle okunur.
+                loop {
+                    let k = c.read(&mut buf).unwrap_or(0);
+                    got.extend_from_slice(&buf[..k]);
+                    let head = got.windows(4).position(|w| w == b"\r\n\r\n");
+                    let len = head.and_then(|h| {
+                        let s = String::from_utf8_lossy(&got[..h]).to_lowercase();
+                        s.lines().find_map(|x| x.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                    });
+                    if k == 0 || head.zip(len).is_some_and(|(h, n)| got.len() >= h + 4 + n) {
+                        break;
+                    }
+                }
+                n.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(delay);
+                let text = answer(&String::from_utf8_lossy(&got));
+                let body = format!("{{\"text\":\"{text}\"}}");
+                let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        (port, jobs)
+    }
+
+    fn slot_for(paths: &Paths, port: u16) -> Srv {
+        let (prog, args): (&str, Vec<String>) =
+            if cfg!(windows) { ("cmd.exe", vec!["/C".into(), "exit 0".into()]) } else { ("sh", vec!["-c".into(), "exit 0".into()]) };
+        let (_child, kill) = crate::proc::spawn(&mut crate::proc::command(paths, prog, &args)).unwrap();
+        Srv { port, kill, key: String::new(), used: Instant::now() }
+    }
+
+    /// Oyun açıkken: ekran kartı gecikir ama işlemciden çabuk bitirir. Sözler işlemcinin kuyruğunda birikmemeli.
+    #[tokio::test]
+    async fn a_slow_cpu_engine_does_not_collect_a_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_data_dir(dir.path().to_path_buf());
+        let v = Voice::new(paths.clone());
+        let (gpu, gpu_jobs) = fake_server(Duration::from_millis(900), "ekran");
+        let (cpu, cpu_jobs) = fake_server(Duration::from_millis(3000), "islemci");
+        *v.gpu.lock().unwrap() = Some(slot_for(&paths, gpu));
+        *v.stt.lock().unwrap() = Some(slot_for(&paths, cpu));
+        // Ses paketi kurulu görünsün.
+        std::fs::create_dir_all(paths.pyenv_python().parent().unwrap()).unwrap();
+        std::fs::write(paths.pyenv_python(), b"").unwrap();
+        std::fs::write(paths.pyenv().join(".feride-voice"), b"").unwrap();
+        assert!(v.installed());
+        let wav = base64::engine::general_purpose::STANDARD.encode(silent_wav(300));
+        let no_start = || {};
+        // Uzun istem okunuyor (gpu_busy): işlemci motoru boşta, yalnızca o kullanılır.
+        let started = Instant::now();
+        let t = v.transcribe_with(&wav, "audio/wav", false, "auto", Purpose::Speech, true, &no_start);
+        // İşlemci doluyken gelen ikinci söz onun arkasında beklemez: iki motor yarışır, ekran kartı önce bitirir.
+        let u = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let r = v.transcribe_with(&wav, "audio/wav", false, "auto", Purpose::Speech, true, &no_start).await;
+            (r, started.elapsed())
+        };
+        let (t, (u, took)) = tokio::join!(t, u);
+        assert_eq!(t.unwrap().text, "islemci");
+        assert_eq!(u.unwrap().text, "ekran");
+        assert!(took < Duration::from_millis(2500), "{took:?}");
+        assert_eq!((gpu_jobs.load(Ordering::Relaxed), cpu_jobs.load(Ordering::Relaxed)), (1, 1));
+        assert!(!v.gpu_slow(), "yarışı ekran kartı kazandı: yavaş sayılmamalı");
+        assert!(v.cpu_time().unwrap() >= Duration::from_millis(2900));
+    }
+
+    /// Yarışı kaybeden işlemci çevirisi sunucuda sürer: bitene kadar yenisi gönderilmez.
+    #[tokio::test]
+    async fn an_abandoned_cpu_job_keeps_the_engine_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_data_dir(dir.path().to_path_buf());
+        let v = Voice::new(paths.clone());
+        let (cpu, jobs) = fake_server(Duration::from_millis(1200), "islemci");
+        *v.stt.lock().unwrap() = Some(slot_for(&paths, cpu));
+        assert!(v.cpu_free());
+        let wav = silent_wav(300);
+        let job = v.transcribe_cpu(cpu, "", &wav, "audio/wav", false, "auto", Purpose::Speech);
+        assert!(tokio::time::timeout(Duration::from_millis(300), job).await.is_err());
+        assert!(!v.cpu_free(), "sunucu hâlâ o kaydı işliyor");
+        let waited = Instant::now();
+        while !v.cpu_free() && waited.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(v.cpu_free());
+        assert!(waited.elapsed() > Duration::from_millis(400), "kilit çeviri bitmeden açıldı");
+        assert_eq!(jobs.load(Ordering::Relaxed), 1);
+    }
+
+    /// Sohbette ipucu verilmez (gürültüden söz uydurtuyor); kısa komut ipucu yalnızca neredeyse doğru yazılmış komutta denenir.
+    #[tokio::test]
+    async fn hints_do_not_turn_noise_into_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = Voice::new(Paths::with_data_dir(dir.path().to_path_buf()));
+        let empty = "name=\"prompt\"\r\n\r\n\r\n";
+        // Gürültü: ipucu verilirse "Hayır." uydurulur.
+        let (port, jobs) = fake_server_with(Duration::ZERO, move |b| if b.contains(empty) { "Altyazı M.K." } else { "Hayır." });
+        let short = silent_wav(900);
+        for p in [Purpose::Speech, Purpose::Early, Purpose::Check] {
+            assert_eq!(v.transcribe_gpu(port, "", &short, p).await.unwrap(), "");
+        }
+        assert_eq!(jobs.load(Ordering::Relaxed), 3, "boş sonuç ipucuyla yeniden çevrilmemeli");
+        // Uyandırma denetimi sunucunun kendi ipucunu kullanır.
+        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Wake).await.unwrap(), "Hayır.");
+        // "İbtal": komuta çok yakın, ipucuyla doğrulanır. Uzun kayıtta ikinci çeviri yok.
+        let (port, jobs) = fake_server_with(Duration::ZERO, |b| if b.contains("Yeter. İptal.") { "İptal." } else { "İbtal" });
+        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Speech).await.unwrap(), "İptal.");
+        assert_eq!(jobs.load(Ordering::Relaxed), 2);
+        assert_eq!(v.transcribe_gpu(port, "", &silent_wav(2500), Purpose::Speech).await.unwrap(), "İbtal");
+        assert_eq!(jobs.load(Ordering::Relaxed), 3);
+        // İpucu başka bir komut duyuyorsa ilk çeviri kalır; komut olmayan söz yeniden çevrilmez.
+        let (port, _) = fake_server_with(Duration::ZERO, |b| if b.contains("Yeter. İptal.") { "Hayır." } else { "Dar." });
+        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Speech).await.unwrap(), "Dar.");
+        let (port, jobs) = fake_server(Duration::ZERO, "Merhaba.");
+        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Speech).await.unwrap(), "Merhaba.");
+        assert_eq!(jobs.load(Ordering::Relaxed), 1);
+        // Feride konuşurken söylenen kısa söz: onun sesiyle karışınca ipuçsuz çeviri boş çıkabiliyor, komut ipucu kullanılır.
+        let (port, jobs) = fake_server_with(Duration::ZERO, move |b| if b.contains(empty) { "Altyazı M.K." } else { "Dur." });
+        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Word).await.unwrap(), "Dur.");
+        assert_eq!(jobs.load(Ordering::Relaxed), 1);
+        // İpucunun gürültüden yazdığı "iptal" doğrulanmaz; gerçekten söylenen doğrulanır.
+        let (port, jobs) = fake_server_with(Duration::ZERO, move |b| if b.contains(empty) { "Altyazı M.K." } else { "İptal." });
+        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Word).await.unwrap(), "");
+        assert_eq!(jobs.load(Ordering::Relaxed), 2);
+        let (port, _) = fake_server_with(Duration::ZERO, move |b| if b.contains(empty) { "İbtal" } else { "İptal." });
+        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Word).await.unwrap(), "İptal.");
+    }
+
+    #[test]
+    fn near_commands() {
+        assert_eq!(near_command("İbtal"), Some("iptal"));
+        assert_eq!(near_command("Sıs."), Some("sus"));
+        assert_eq!(near_command("Durr!"), Some("dur"));
+        assert_eq!(near_command("Haır"), Some("hayir"));
+        for t in ["İptal.", "Dur.", "Hayır.", "", "Merhaba.", "Evet.", "Dört", "Bir", "Dur artık."] {
+            assert_eq!(near_command(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn speech_in_another_language() {
+        for t in [
+            "Greetings, traveler. The road ahead is dangerous.",
+            "\"You there, have you seen my brother?\"",
+            "Take this letter to the captain before nightfall.",
+            "Fresh fish, the finest catch on the coast.",
+            "\"SOMETHING STIRRES BENEAT THE OLD RUINS.\"",
+            "No, no, no. Not again.",
+            "It is done.",
+            "Leave me alone.",
+            "I cannot believe you made it back alive.",
+            "Greetings, Traveler.",
+            "Well met.",
+            "Good day, stranger.",
+        ] {
+            assert!(foreign(t), "{t}");
+        }
+        // Türkçe sözler, komutlar, şarkı, film ve program adları.
+        for t in [
+            "",
+            "Dur.",
+            "Yes.",
+            "On",
+            "Bana bir film bul",
+            "Can on dakika sonra ara",
+            "Her sabah haberleri oku",
+            "Not al",
+            "We Will Rock You",
+            "The Lord of the Rings",
+            "Let It Be",
+            "Spotify'da The Sound of Silence oynat",
+            "The Elder Scrolls Online'i kapat",
+            "How I Met Your Mother",
+            "commit at ve push et",
+            "git push origin main",
+            "Python'da for",
+            "Yarın hava nasıl olacak?",
+        ] {
+            assert!(!foreign(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn video_farewells_in_live_chat() {
+        for t in ["Allah'a emanet olun.", "Kendinize iyi bakın, hoşça kalın.", "Hoşçakalın.", "Greetings, Traveler."] {
+            assert!(not_the_user(t), "{t}");
+        }
+        for t in ["Hoşça kal.", "Allah'a emanet ol.", "Kendine iyi bak.", "Mektubun sonuna hoşça kalın yaz.", "Merhaba.", ""] {
+            assert!(!not_the_user(t), "{t}");
+        }
     }
 
     #[test]
@@ -999,6 +1409,8 @@ mod tests {
         assert_eq!(clean_transcript(" [BLANK_AUDIO]"), "");
         assert_eq!(clean_transcript(" Merhaba, beni duyabiliyor musun?"), "Merhaba, beni duyabiliyor musun?");
         assert_eq!(clean_transcript("Altyazı M.K."), "");
+        assert_eq!(clean_transcript("Altyazı M."), "");
+        assert_eq!(clean_transcript("Yarın hava nasıl olacak? Altyazı M."), "Yarın hava nasıl olacak?");
         assert_eq!(clean_transcript("Çeviri ve Altyazı M.K."), "");
         assert_eq!(clean_transcript("Altya."), "");
         assert_eq!(clean_transcript("Altyapı hazır."), "Altyapı hazır.");
@@ -1014,6 +1426,14 @@ mod tests {
             "Bir sonraki videoda görüşmek üzere.",
             "Altyazılar Amara.org topluluğu tarafından hazırlandı.",
             "Müzik",
+            "Videoyu beğenmeyi unutmayın.",
+            "Bu dizinin sesli betimlemesi TRT tarafından yaptırılmıştır.",
+            "Aaaaaaaaaaaah!",
+            "MMMMMMMMMM.",
+            "Hımm.",
+            "Ah.",
+            "Ha ha ha.",
+            "Hahaha! Altyazı M.K.",
         ] {
             assert_eq!(clean_transcript(t), "", "{t}");
         }
@@ -1023,7 +1443,16 @@ mod tests {
             "Bu videoya altyazı ekle.",
             "Şu metnin çevirisini yap, sonuna izlediğiniz için teşekkür ederim yaz.",
             "Müzik aç.",
+            "Sesli betimleme nedir?",
+            "Toplantı yarın saat onda. Hoşça kalın.",
             "Teşekkür ederim.",
+            "Ama neden?",
+            "Hem de nasıl.",
+            "Hı hı.",
+            "He.",
+            "Aa, tamam.",
+            "Hayııır!",
+            "Suuus!",
             "Saat 9.30'da toplantım var. Bana hatırlat",
             "Abone olduğum siteleri listele.",
         ] {

@@ -1,6 +1,6 @@
 # Sürüm notları
 
-## v5.4.37 beta — Feride yalnızca sizi dinleyebiliyor ve sözünüzü yarıda kesmiyor
+## v5.4.38 beta — Feride yalnızca sizi dinleyebiliyor ve sözünüzü yarıda kesmiyor
 
 **Yalnızca sizi dinleme (isteğe bağlı)**
 
@@ -27,6 +27,31 @@
   bakıyor, cümle yarımsa ("ve", "ama", "çünkü", "bana bir…") sizi bekliyor. Bitmiş cümlede eskisi kadar çabuk yanıt veriyor.
 - Feride yanıta hazırlanırken ya da yanıta tam başlarken sözünüzü sürdürürseniz iki parça tek mesaj oluyor; ilk parçaya
   verilen yarım yanıt sohbette kalmıyor.
+## v5.4.37 beta — Gürültü mesaja dönüşmüyor, oyun açıkken sesli sohbet gecikmiyor
+
+**Sesli sohbet**
+
+- Önceki sürümde ortamdaki sesler "Altyazı M." ya da "Hayır. Hayır. Hayır." gibi sizin söylemediğiniz mesajlara dönüşüyor,
+  Feride de bunlara yanıt veriyordu. Nedeni, konuşma tanımaya verilen ipucu metniydi: gürültüyü o metne benzeterek yazıyordu.
+  Sohbette artık ipucu verilmiyor.
+- "Dur", "sus", "iptal" gibi kısa komutlar yine tanınıyor: yazılan söz bunlardan birine çok yakınsa ya da Feride'nin sözünü
+  kesen kısa ses boş çıktıysa kayıt bir kez daha, yalnızca komut aranarak dinleniyor. Feride konuşurken söylediğiniz "dur",
+  konuşma tanıma o sırada başka bir sesle meşgulse artık atılmıyor, sırasını bekliyor.
+- Oyundaki ve videodaki kişilerin İngilizce konuşmalarının çoğu artık mesaj olmuyor. Şarkı ve film adları ile Türkçe söz
+  geçen cümleler elenmiyor. Mikrofon düğmesiyle yazdırdığınız ve Telegram'dan gönderdiğiniz sesli mesajlarda böyle bir
+  eleme yok.
+- Gülme, esneme ve "aaah", "hımm" gibi sesler ile gürültüden uydurulan video vedaları ("Allah'a emanet olun", "beğenmeyi
+  unutmayın") mesaj olmuyor.
+- Sürekli gelen seste Feride "seni duydum ama anlayamadım" deyip durmuyor. Bunu yalnızca konuşmanız beklenirken ve bir kez
+  sesli söylüyor; öbür durumlarda ekranda yazıyor.
+- Oyun gibi ekran kartını dolduran bir program açıkken sesler sırada birikiyor, söylediğiniz söz bir dakikadan uzun süre
+  bekleyebiliyordu. Artık birikmiyor: ekran kartı ve işlemci yarışıyor, önce bitiren kullanılıyor. Boş bellek azsa
+  işlemci için ikinci bir konuşma modeli yüklenmiyor.
+- Bilinen eksik: televizyondan ya da odadaki başka birinden gelen **Türkçe** konuşma hâlâ sizin sözünüz sanılabilir. Bunun
+  için Feride'ye sesinizi tanıtabileceğiniz bir özellik hazırlanıyor. O zamana kadar canlı sohbeti kapalı tutup "Hey Feride"
+  ile açabilirsiniz: beklerken duyduğu sesler mesaj olmaz.
+- Bilinen eksik: hoparlörün sesi mikrofona çok karışıyorsa Feride konuşurken söylediğiniz "dur" kaçabilir. Küreye tıklamak ve
+  Boşluk tuşu onu her zaman susturur.
 
 ## v5.4.36 beta — Sesli sohbet duyuyor ve bekletmiyor, sohbet geçmişi saniyeler içinde hazır
 

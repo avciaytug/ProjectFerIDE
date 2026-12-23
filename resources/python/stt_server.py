@@ -284,11 +284,11 @@ def decode_audio_bytes_to_16k_float32(audio_bytes: bytes) -> np.ndarray:
     return samples.astype(np.float32)
 
 
-# Whisper'a bağlam ipucu: asistanın adını doğru yazması için; tek sözcüklük kayıtlarda öbürü (voice.rs ile aynı).
+# Whisper'a bağlam ipucu (X-Hint başlığı, voice.rs ile aynı). wake: "Hey Feride" denetimi, asistanın adını doğru yazması için;
+# word: Feride konuşurken söylenen kısa söz ("dur", "sus"). Sohbette ipucu verilmez (off): ipucu, gürültüden söz uydurtuyor.
 # "Evet" ve "tamam" bilerek yok: bir gürültü ya da söz kırıntısı onay sanılmasın.
 INITIAL_PROMPT = "Bu Türkçe bir konuşmadır. Feride bir yapay zeka asistanıdır."
-SHORT_PROMPT = "Dur. Sus. Hayır. Yeter. İptal."
-SHORT_SECS = 1.8
+HINTS = {"wake": INITIAL_PROMPT, "word": "Dur. Sus. Hayır. Yeter. İptal."}
 
 
 def remove_dc(x: np.ndarray, win: int = 801) -> np.ndarray:
@@ -306,7 +306,7 @@ def remove_dc(x: np.ndarray, win: int = 801) -> np.ndarray:
     return x.astype(np.float32)
 
 
-def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt: str = INITIAL_PROMPT):
+def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None):
     """faster-whisper ile çevirir; (metin, ortalama log-olasılık) döndürür."""
     kwargs = dict(
         language=lang or "tr",
@@ -338,7 +338,7 @@ def _clean(text: str) -> str:
     return re.sub(r"^[\.,\?!\s]+", "", text)
 
 
-def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = True, quality: str = "auto") -> str:
+def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = True, quality: str = "auto", hint: str = "off") -> str:
     raw = decode_audio_bytes_to_16k_float32(audio_bytes)
     if len(raw) == 0:
         return ""
@@ -362,9 +362,10 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
         gain = min(20.0, 0.6 / peak)
         audio_f32 = np.clip(audio_f32 * gain, -1.0, 1.0)
 
+    prompt = HINTS.get(hint)
     if _backend == "openai-whisper":
         result = _model.transcribe(audio_f32, language=lang or "tr", task="transcribe",
-                                 condition_on_previous_text=False, initial_prompt=INITIAL_PROMPT)
+                                 condition_on_previous_text=False, initial_prompt=prompt)
         text = " ".join(g.get("text", "") for g in result.get("segments", []) if g.get("no_speech_prob", 0.0) < 0.65)
         return _clean(text)
 
@@ -373,12 +374,11 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
     # "auto" (varsayılan) ve "accurate": en doğru model. Gerçek konuşmada small, sentetik testlerde iyi görünse
     # de Türkçede belirgin hata yapıyor ("beni duyabiliyor musun" → "benim diyebiliyor musun").
     # "hybrid": önce small, emin değilse turbo (eski "auto").
-    prompt = SHORT_PROMPT if quality != "fast" and len(audio_f32) < SHORT_SECS * 16000 else INITIAL_PROMPT
     if quality in ("auto", "accurate"):
         text, lp = _faster(_get(True), audio_f32, lang, vad, prompt)
         used = "doğru"
     else:
-        text, lp = _faster(_get(False), audio_f32, lang, vad)
+        text, lp = _faster(_get(False), audio_f32, lang, vad, prompt)
         used = "hızlı"
         # Belirsiz ya da boş sonuç: doğru modelle bir kez daha dene.
         if quality == "hybrid" and _turbo_path and (lp < AUTO_LOGPROB or not _clean(text)):
@@ -446,11 +446,12 @@ class STTRequestHandler(BaseHTTPRequestHandler):
                 lang = self.headers.get("X-Language", "tr").strip() or "tr"
                 vad = self.headers.get("X-Vad", "on").strip().lower() != "off"
                 quality = self.headers.get("X-Quality", "auto").strip().lower()
+                hint = self.headers.get("X-Hint", "off").strip().lower()
                 with _work_lock:
                     if self._gone():
                         log.info("İstemci beklemiyor; kayıt atlandı")
                         return
-                    text = transcribe_audio_bytes(audio_data, lang=lang, vad=vad, quality=quality)
+                    text = transcribe_audio_bytes(audio_data, lang=lang, vad=vad, quality=quality, hint=hint)
                 # Gizlilik: söylenenler günlüğe yazılmaz ("Hey Feride" açıkken ortamdaki konuşmalar da çevrilir).
                 log.info("Deşifre tamamlandı (%d bayt) -> %d karakter", len(audio_data), len(text))
                 payload = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")

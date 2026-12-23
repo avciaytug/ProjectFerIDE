@@ -393,7 +393,7 @@ impl HardwareInfo {
 }
 
 /// Windows'ta kullanılabilir sanal bellek taahhüdü (`GlobalMemoryStatusEx.ullAvailPageFile`).
-fn commit_available() -> Option<u64> {
+pub(crate) fn commit_available() -> Option<u64> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

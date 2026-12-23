@@ -85,17 +85,22 @@ pub fn run(
     if offscreen {
         window.set_outer_position(tao::dpi::PhysicalPosition::new(-10000, -10000));
         window.set_visible(true);
+        #[cfg(windows)]
+        never_activate(&window);
     }
 
     let mut ctx = WebContext::new(Some(data_dir));
     // Sesler (ör. "Hey Feride" duyulunca verilen yanıt) pencereye tıklanmadan da çalabilmeli. Aynı veri klasörünü
     // farklı tarayıcı ayarlarıyla kullanan başka bir FerIDE penceresi açıksa (ör. güncelleme sırasında eski sürüm)
     // WebView2 ortamı kurulamaz: o zaman bu ayar olmadan yeniden denenir.
-    let webview = match build_webview(&window, webview_builder(&mut ctx, &url, &origin, true, event_loop.create_proxy())) {
+    // WebView2 açılırken odağı kendisi alır; denemede almaz (önde açık olan oyunun tuşları deneme penceresine gidiyordu).
+    let builder = webview_builder(&mut ctx, &url, &origin, true, event_loop.create_proxy()).with_focused(!offscreen);
+    let webview = match build_webview(&window, builder) {
         Ok(w) => w,
         Err(e) => {
             tracing::warn!("WebView açılamadı ({e}); kendiliğinden ses çalma izni olmadan yeniden deneniyor");
-            build_webview(&window, webview_builder(&mut ctx, &url, &origin, false, event_loop.create_proxy()))?
+            let builder = webview_builder(&mut ctx, &url, &origin, false, event_loop.create_proxy()).with_focused(!offscreen);
+            build_webview(&window, builder)?
         }
     };
     // Mikrofon: FerIDE'nin kendi sayfası için izin sorulmadan verilir (yerel sunucunun bağlantı noktası her açılışta
@@ -133,7 +138,7 @@ pub fn run(
                 // Pencere öne getirilmez: kullanıcı başka bir uygulamadayken Feride arka planda dinler ve konuşur.
                 let _ = webview.evaluate_script("window.FerideSummon && window.FerideSummon()");
             }
-            Event::UserEvent(UserEvent::Show) => {
+            Event::UserEvent(UserEvent::Show) if !offscreen => {
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
@@ -193,6 +198,22 @@ fn webview_builder<'a>(ctx: &'a mut WebContext, url: &str, origin: &str, autopla
         builder.with_browser_accelerator_keys(false)
     };
     builder
+}
+
+/// Deneme penceresi hiç etkinleşmez ve Alt+Tab listesinde görünmez. Yoksa kullanıcının önündeki program kapanınca Windows sıradaki
+/// pencere olarak onu etkinleştiriyor, tuşlar görünmeyen pencereye gidiyordu.
+#[cfg(windows)]
+fn never_activate(window: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: pencere bu iş parçacığında oluşturuldu ve açık.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize);
+    }
 }
 
 fn build_webview(window: &Window, builder: WebViewBuilder) -> anyhow::Result<WebView> {
