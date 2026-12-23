@@ -168,6 +168,26 @@ pub fn own_at(x: i32, y: i32) -> bool {
     }
 }
 
+/// Noktanın altındaki üst düzey pencere (yoksa 0).
+pub fn root_at(x: i32, y: i32) -> isize {
+    unsafe {
+        let h = wm::WindowFromPoint(POINT { x, y });
+        if h.is_null() {
+            0
+        } else {
+            wm::GetAncestor(h, wm::GA_ROOT) as isize
+        }
+    }
+}
+
+/// Pencerenin programı (ör. "chrome.exe") ve başlığı.
+pub fn program_and_title(h: isize) -> (String, String) {
+    if h == 0 {
+        return Default::default();
+    }
+    (exe_name(pid_of(h as HWND)), window_text(h as HWND))
+}
+
 pub fn is_own(h: isize) -> bool {
     h != 0 && unsafe { pid_of(wm::GetAncestor(h as HWND, wm::GA_ROOT)) } == std::process::id()
 }

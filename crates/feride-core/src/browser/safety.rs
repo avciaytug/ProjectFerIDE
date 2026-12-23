@@ -1,8 +1,10 @@
 //! Tarayıcıda ajanın hiçbir modda yapamayacağı ve yalnızca kullanıcının o an vereceği onayla yapabileceği işlemler.
 //!
 //! - Şifre, kart, CVV, IBAN ve tek kullanımlık kod alanlarına ajan yazamaz (kullanıcı kendisi girer).
-//! - Ödeme, satın alma, rezervasyon, gönderme, başvuru, silme gibi geri dönüşü olmayabilecek düğmeler, kimlik/pasaport
-//!   numarası girişi ve mesaj gönderebilecek tuşlar "Tam otonom" modunda bile her seferinde onaya gelir.
+//! - Ödeme, satın alma, rezervasyon, gönderme, başvuru, silme gibi geri dönüşü olmayabilecek düğmeler ve mesaj
+//!   gönderebilecek tuşlar her seferinde onaya gelir. "Tam otonom" modunda bunlardan yalnızca para harcatanlar, hesap
+//!   silme ve banka, ödeme gibi sitelerdeki onay düğmeleri sorulur (`costly_click`, `costly_key`); kimlik/pasaport
+//!   numarası girişi her modda sorulur.
 
 use regex::Regex;
 use serde::Deserialize;
@@ -87,6 +89,35 @@ static DANGER: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 static CHECKOUT_PAGE: LazyLock<Regex> = LazyLock::new(|| re(r"checkout|payment|/pay\b|odeme|sepet|/cart|basket|billing|purchase"));
+/// `DANGER`ın para harcatan ve hesabı silen kısmı: bunlar "Tam otonom" modunda da sorulur (bkz. `costly_label`).
+static COSTLY: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"\b(odeme yap|odemeyi (tamamla|onayla|yap)|odemeye gec|simdi ode|guvenli ode|satin al|hemen al|siparisi? (tamamla|onayla|ver)|",
+        r"rezervasyon(u)? (yap|tamamla|onayla)|rezerve et|bileti? al|aboneligi baslat|bagis yap|para gonder|transfer et|hesabi (kapat|sil)|",
+        r"pay now|buy (it )?now|place (your )?order|complete (order|purchase|booking|payment|reservation)|",
+        r"confirm( and pay| order| booking| purchase| payment| reservation)|book now|reserve now|donate now|",
+        r"delete account|close account)\b"
+    ))
+});
+/// Başlıklarda da geçebilen kısa fiiller ("Ode to Joy", "Book of Love"): düğme adında her zaman, bağlantı ve kart gibi
+/// başlık taşıyan öğelerde yalnızca ad bütünüyle bir eylemse sayılır ("Öde", "Buy tickets", "Pay 20 USD").
+static COSTLY_WORD: LazyLock<Regex> = LazyLock::new(|| re(r"\b(ode|kirala|pay|buy|purchase|book|reserve|donate)\b"));
+static COSTLY_WHOLE: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(pay|buy|purchase|donate)( \S+)?$|^(book|reserve)$|^(\S+ )?(ode|kirala)$|",
+        r"^(ode|pay|buy|donate) \S*\d\S*( \S+)?$|^\S*\d\S*( \S+)? (ode|pay)$"
+    ))
+});
+/// Banka, ödeme, kripto, yatırım ve bahis siteleri: para gönderen düğmenin adı burada yalnızca "Onayla" ya da "Gönder"
+/// olabilir. (Boşluksuz karşılaştırılır; pencere başlığında da aranır.)
+static MONEY_SITE: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"bank|garantibbva|yapikredi|kuveytturk|turkiyefinans|albaraka|vakifkatilim|ziraatkatilim|emlakkatilim|enpara|hsbc|",
+        r"\b(teb|ing|qnb|burgan)\.com|papara|ininal|paycell|hepsipay|iyzico|paytr|paypal|revolut|klarna|skrill|westernunion|",
+        r"moneygram|venmo|\bwise\.com|binance|btcturk|paribu|bitexen|coinbase|\bkraken\.com|bybit|kucoin|\bokx\.com|bitget|",
+        r"getmidas|etoro|robinhood|interactivebrokers|nesine\.com|bilyoner|misli\.com|tuttur\.com|iddaa|millipiyango"
+    ))
+});
 
 /// Kart numarası mı? (13-19 hane, Luhn denetimi geçer)
 pub fn looks_like_card(text: &str) -> bool {
@@ -150,6 +181,33 @@ pub fn dangerous_label(name: &str) -> bool {
     !n.is_empty() && n.split_whitespace().count() <= 6 && DANGER.is_match(&n)
 }
 
+/// Para harcatan (öde, satın al, sipariş ver, bağış yap, para gönder…) ya da hesabı silen bir düğme/menü adı mı?
+/// Bunlar "Tam otonom" modunda da her seferinde sorulur; gönder, sil, paylaş gibi öbür işlemler o modda sorulmaz.
+/// `button`: öğe bir düğme ya da menü öğesi (değilse adı bir başlık olabilir, ör. şarkı adı "Ode to Joy").
+pub fn costly_label(name: &str, button: bool) -> bool {
+    let n = fold(name.trim());
+    let short = !n.is_empty() && n.split_whitespace().count() <= 6;
+    short && (COSTLY.is_match(&n) || if button { COSTLY_WORD.is_match(&n) } else { COSTLY_WHOLE.is_match(&n) })
+}
+
+/// Banka, ödeme, kripto, yatırım ya da bahis sitesi mi? `text`: alan adı ya da pencere başlığı.
+pub fn money_site(text: &str) -> bool {
+    MONEY_SITE.is_match(&fold(text).split_whitespace().collect::<String>())
+}
+
+/// "Tam otonom" modunda da onay isteyen tıklama mı: para harcatan işlem, ödeme sayfasındaki bir düğme ya da banka/ödeme
+/// sitesindeki "Onayla", "Gönder" gibi bir düğme.
+pub fn costly_click(f: &ElementInfo) -> bool {
+    let is_button = matches!(f.role.as_str(), "button" | "menuitem") || f.kind == "submit";
+    let checkout = CHECKOUT_PAGE.is_match(&fold(&f.path));
+    costly_label(&f.name, is_button) || (checkout && is_button) || ((checkout || money_site(&f.host)) && dangerous_label(&f.name))
+}
+
+/// "Tam otonom" modunda da onay isteyen tuş mu? (`keypress` onay istediğinde bakılır.)
+pub fn costly_key(focused: Option<&ElementInfo>) -> bool {
+    focused.is_some_and(|f| money_site(&f.host) || (!f.editable && costly_click(f)))
+}
+
 /// Bu öğeye tıklamak kullanıcının o anki onayını gerektiriyor mu?
 pub fn click(f: &ElementInfo) -> Verdict {
     // Dosya seçme alanı işletim sisteminin dosya penceresini açar; hangi dosyanın yükleneceğine kullanıcı karar verir.
@@ -171,10 +229,17 @@ pub fn click(f: &ElementInfo) -> Verdict {
     Verdict::Ok
 }
 
-/// Tuşa basmak (ör. Enter) bir mesaj gönderebilir mi? `focused`: o an odaktaki öğe.
+/// Tuşa basmak (ör. Enter) bir mesaj gönderebilir ya da odaktaki düğmeye basabilir mi? `focused`: o an odaktaki öğe.
 pub fn keypress(key: &str, focused: Option<&ElementInfo>) -> Verdict {
     let k = key.to_lowercase();
     let enter = k.ends_with("enter") || k.ends_with("return");
+    // Odaktaki düğmede ve bağlantıda Enter (düğmede Boşluk da) tıklamaktır.
+    if let Some(f) = focused.filter(|f| !f.editable && (enter || k.trim().is_empty() || k.ends_with("space"))) {
+        let v = click(f);
+        if v != Verdict::Ok {
+            return v;
+        }
+    }
     if !enter {
         return Verdict::Ok;
     }
@@ -260,6 +325,52 @@ mod tests {
         // Dosya seçme alanına ajan tıklamaz (işletim sisteminin penceresi açılır; dosyayı kullanıcı seçer).
         let f = ElementInfo { role: "file".into(), kind: "file".into(), name: "Pasaport fotokopisi".into(), ..Default::default() };
         assert!(matches!(click(&f), Verdict::Block(_)));
+    }
+
+    #[test]
+    fn full_auto_still_asks_only_for_spending_money_and_account_deletion() {
+        for n in ["Öde", "ÖDEMEYİ TAMAMLA", "Satın al", "Siparişi onayla", "Rezervasyonu tamamla", "Pay now", "Book", "Place order", "Bağış yap",
+                  "Para gönder", "Hesabı sil", "Delete account", "Buy now", "Bileti al", "Pay with card", "Kartla güvenli öde", "Kirala"] {
+            assert!(costly_label(n, true), "{n}");
+        }
+        // Düğme gibi duran bağlantılar ve kartlar da sorulur; şarkı, film ve kitap adları sorulmaz.
+        for n in ["Öde", "Satın al", "Buy It Now", "Buy tickets", "Pay 20.00 USD", "Pay $20", "249,90 TL öde", "Öde 249,90 TL", "Book"] {
+            assert!(costly_label(n, false), "{n}");
+        }
+        for n in ["Ode to Joy", "Ode to Joy 3 dakika 12 saniye", "Book of Love", "The Book Thief", "Buy Me a River", "Transfer", "Transfer haberleri"] {
+            assert!(!costly_label(n, false), "{n}");
+        }
+        // Sıradan "geri dönüşü olmayabilecek" işlemler (gönder, sil, paylaş, indir, abone ol) "Tam otonom"da sorulmaz.
+        for n in ["Gönder", "Sil", "Send", "İndir", "Paylaş", "Abone ol", "Submit application", "Kalıcı olarak sil", "Facebook", "Booking.com",
+                  "Ödeme yöntemleri", "Ferdi Tayfur - Bana Da Söyle", ""] {
+            assert!(!costly_label(n, true), "{n}");
+        }
+        let b = |name: &str, path: &str| ElementInfo { role: "button".into(), name: name.into(), path: path.into(), ..Default::default() };
+        assert!(costly_click(&b("Satın al", "/urun/1")));
+        assert!(costly_click(&b("Devam", "/checkout/step-2")), "ödeme sayfasındaki her düğme sorulur");
+        assert!(!costly_click(&b("Gönder", "/mesajlar")));
+        assert!(!costly_click(&b("Sil", "/dosyalar")));
+        // Banka, ödeme ve bahis sitelerinde "Onayla", "Gönder" para gönderebilir.
+        let at = |role: &str, name: &str, host: &str| ElementInfo { role: role.into(), name: name.into(), host: host.into(), ..Default::default() };
+        for host in ["sube.garantibbva.com.tr", "internetsubesi.isbank.com.tr", "www.paypal.com", "www.papara.com", "www.btcturk.com", "wise.com", "www.nesine.com"] {
+            assert!(costly_click(&at("button", "Onayla", host)), "{host}");
+            assert!(costly_click(&at("clickable", "Gönder", host)), "{host}");
+            assert!(!costly_click(&at("link", "Hesap hareketleri", host)), "{host}");
+        }
+        for host in ["www.youtube.com", "mail.google.com", "web.whatsapp.com", "www.trendyol.com", "otherwise.com", "www.hurriyet.com.tr"] {
+            assert!(!costly_click(&at("button", "Onayla", host)), "{host}");
+        }
+        assert!(money_site("İş Bankası - Google Chrome") && money_site("Garanti BBVA İnternet") && !money_site("Ferdi Tayfur - YouTube"));
+        assert!(!money_site("Annesine mektup - YouTube") && !money_site("www.booking.com"));
+        // Klavyeyle basmak da tıklamaktır.
+        let buy = at("button", "Satın al", "www.trendyol.com");
+        for key in ["Enter", "Space", " "] {
+            assert!(matches!(keypress(key, Some(&buy)), Verdict::Confirm(_)) && costly_key(Some(&buy)), "{key:?}");
+        }
+        assert_eq!(keypress("Tab", Some(&buy)), Verdict::Ok);
+        let msg = ElementInfo { multiline: true, editable: true, host: "web.whatsapp.com".into(), name: "Bir mesaj gönder".into(), ..Default::default() };
+        assert!(matches!(keypress("Enter", Some(&msg)), Verdict::Confirm(_)) && !costly_key(Some(&msg)));
+        assert!(!costly_key(None));
     }
 
     #[test]

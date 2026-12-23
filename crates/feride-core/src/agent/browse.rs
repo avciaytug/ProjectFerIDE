@@ -399,7 +399,8 @@ fn point_xy(p: &Value) -> Result<(f64, f64), String> {
     }
 }
 
-/// Kullanıcının o anki onayını ister ("Tam otonom" modunda da). Kartta sayfanın ekran görüntüsü gösterilir.
+/// Kullanıcının o anki onayını ister ("Tam otonom" modunda yalnızca para harcatan işlemler ve kimlik numarası girişi
+/// için çağrılır). Kartta sayfanın ekran görüntüsü gösterilir.
 async fn confirm(ctx: &ToolCtx, mgr: &BrowserManager, cdp: &Cdp, tab: &Tab, summary: &str, reason: &str) -> Result<(), String> {
     let shot = mgr.screenshot(cdp, tab, 50).await.ok().map(|b| format!("data:image/jpeg;base64,{b}"));
     mgr.set_agent(Some(format!("Onayın bekleniyor: {summary}")));
@@ -437,7 +438,10 @@ async fn click(ctx: &ToolCtx, mgr: &Arc<BrowserManager>, st: &BrowserSettings, a
     match safety::click(&info) {
         Verdict::Block(m) => return Err(m),
         Verdict::Confirm(reason) => {
-            confirm(ctx, mgr, &cdp, &tab, &format!("Tıkla: {}", show(r, &info)), &reason).await?;
+            // "Tam otonom"da yalnızca para harcatan işlemler sorulur: kullanıcı öbürlerine izni modu seçerek vermiştir.
+            if !super::full_auto(ctx) || safety::costly_click(&info) {
+                confirm(ctx, mgr, &cdp, &tab, &format!("Tıkla: {}", show(r, &info)), &reason).await?;
+            }
             mgr.accept_dialogs_for(Duration::from_secs(20));
         }
         Verdict::Ok => {}
@@ -505,7 +509,9 @@ async fn type_text(ctx: &ToolCtx, mgr: &Arc<BrowserManager>, st: &BrowserSetting
     }
     if submit {
         if let Verdict::Confirm(reason) = safety::keypress("Enter", Some(&target)) {
-            confirm(ctx, mgr, &cdp, &tab, &format!("Enter'a bas: {}", show(tref, &target)), &reason).await?;
+            if !super::full_auto(ctx) || safety::costly_key(Some(&target)) {
+                confirm(ctx, mgr, &cdp, &tab, &format!("Enter'a bas: {}", show(tref, &target)), &reason).await?;
+            }
         }
         mgr.clear_popup();
         mgr.press(&cdp, &tab, "Enter").await?;
@@ -546,8 +552,18 @@ async fn press(ctx: &ToolCtx, mgr: &Arc<BrowserManager>, st: &BrowserSettings, a
     crate::browser::input::parse_combo(key)?;
     let (cdp, tab) = mgr.tab(st).await?;
     let focused: Option<ElementInfo> = mgr.call_page(&cdp, &tab, "active", json!([])).await.ok().and_then(|v| serde_json::from_value(v).ok());
-    if let Verdict::Confirm(reason) = safety::keypress(key, focused.as_ref()) {
-        confirm(ctx, mgr, &cdp, &tab, &format!("Tuşa bas: {key}"), &reason).await?;
+    match safety::keypress(key, focused.as_ref()) {
+        Verdict::Block(m) => return Err(m),
+        Verdict::Confirm(reason) => {
+            if !super::full_auto(ctx) || safety::costly_key(focused.as_ref()) {
+                confirm(ctx, mgr, &cdp, &tab, &format!("Tuşa bas: {key}"), &reason).await?;
+            }
+            // Odaktaki düğmeye basıldı: sitenin "Emin misiniz?" kutusu da onaylanmış sayılır (bkz. click).
+            if focused.as_ref().is_some_and(|f| !f.editable) {
+                mgr.accept_dialogs_for(Duration::from_secs(20));
+            }
+        }
+        Verdict::Ok => {}
     }
     mgr.clear_popup();
     mgr.press(&cdp, &tab, key).await?;

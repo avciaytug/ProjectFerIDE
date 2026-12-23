@@ -13,7 +13,7 @@ use feride_core::browser::BrowserManager;
 use serde_json::Value;
 use tao::event_loop::EventLoopProxy;
 use tao::window::Window;
-use webview2_com::{take_pwstr, CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler};
+use webview2_com::{take_pwstr, CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler, SourceChangedEventHandler};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder, WebViewExtWindows};
@@ -161,6 +161,19 @@ impl Tabs {
             let mut token = 0i64;
             unsafe { recv.add_DevToolsProtocolEventReceived(&handler, &mut token)? };
         }
+        // Adres, sayfa yeniden yüklenmeden de değişir (ör. YouTube'da bir videoya tıklamak); sayfa yükleme olayı bunu
+        // bildirmez ve panelde eski adres kalırdı.
+        let (mgr, id) = (self.mgr.clone(), id.to_string());
+        let handler = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(core) = sender {
+                let mut p = PWSTR::null();
+                unsafe { core.Source(&mut p)? };
+                mgr.host_event(HostEvent::Url { id: id.clone(), url: take_pwstr(p) });
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe { core.add_SourceChanged(&handler, &mut token)? };
         Ok(())
     }
 

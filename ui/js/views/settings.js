@@ -245,11 +245,11 @@ function agent(body) {
   body.append(h('div', { class: 'section' },
     h('div', { class: 'sh' }, h('h3', {}, 'Bilgisayarı kullanma')),
     h('div', { class: 'small muted', style: { marginBottom: '8px' } }, 'Ajan masaüstü uygulamalarını sizin gibi kullanır: ekrana bakar, gerçek fare imleciyle tıklar, yazar, kısayollara basar, uygulama açar ve pencere değiştirir. Ekranın üstündeki panelde ne yaptığı yazar; size bir şeyi göstermek için ekranda turuncu bir daire çizip açıklar. Durdurmak için Esc\'e iki kez basın ya da paneldeki "Durdur"a tıklayın. Fareyi ya da klavyeyi kullanırsanız ajan bekler, bıraktığınızda devam eder. Şimdilik Windows\'ta.'),
-    field('Ajanın bilgisayarı kullanması', 'Her sohbette ilk kullanımda izniniz istenir.', check(c.enabled !== false, (v) => saveSettings({ computer: { enabled: v } }), 'Açık')),
+    field('Ajanın bilgisayarı kullanması', 'Her sohbette ilk kullanımda izniniz istenir ("Tam otonom" modunda sorulmaz).', check(c.enabled !== false, (v) => saveSettings({ computer: { enabled: v } }), 'Açık')),
     field('Fare hızı', 'Dikkatli: imleç hedefe yavaşça gider, izlemesi kolaydır. Hızlı: imleç doğrudan hedefe atlar.',
       select(c.speed || 'balanced', [['deliberate', 'Dikkatli'], ['balanced', 'Dengeli'], ['fast', 'Hızlı']], (v) => saveSettings({ computer: { speed: v } }))),
     h('ul', { class: 'small', style: { margin: '8px 0 0', paddingLeft: '18px', lineHeight: '1.7' } },
-      li('Gönderme, silme, satın alma gibi düğmeler ve Ctrl+Enter / Shift+Delete tuşları "Tam otonom" modunda bile her seferinde onayınıza gelir.'),
+      li('Ödeme ve satın alma gibi para harcatan düğmeler ile banka uygulamalarındaki onay düğmeleri her modda, her seferinde sorulur. Gönderme, silme gibi düğmeler ve Ctrl+Enter / Shift+Delete tuşları "Tam otonom" dışındaki modlarda sorulur.'),
       li('Ajan parola alanlarına, kart ve kimlik numarası yazmaz; FerIDE\'nin kendi penceresine (onay kartlarına) dokunamaz.'),
       li('Plan modunda ajan yalnızca ekrana bakabilir.'),
       li('Ekran görüntüleri diske kaydedilmez; yalnızca modele gösterilir.'))));
@@ -296,7 +296,7 @@ async function browser(body) {
   body.append(h('div', { class: 'section' }, h('div', { class: 'sh' }, h('h3', {}, 'Güvenlik')),
     h('ul', { class: 'small', style: { margin: '0', paddingLeft: '18px', lineHeight: '1.7' } },
       li('Ajan şifre, kart numarası, CVV, IBAN ve doğrulama kodu alanlarına hiçbir modda yazamaz; bu bilgileri siz girersiniz.'),
-      li('Ödeme, satın alma, rezervasyon, gönderme, başvuru, silme ve indirme gibi geri dönüşü olmayabilecek işlemler "Tam otonom" modunda bile her seferinde, sayfanın ekran görüntüsüyle birlikte onayınıza gelir.'),
+      li('Ödeme, satın alma, rezervasyon gibi para harcatan işlemler, banka ve ödeme sitelerindeki onay düğmeleri ve hesap silme her modda, her seferinde sayfanın ekran görüntüsüyle birlikte onayınıza gelir. Gönderme, başvuru, silme ve indirme gibi geri dönüşü olmayabilecek öbür işlemler "Tam otonom" dışındaki modlarda sorulur.'),
       li('Kimlik ve pasaport numarası girişi her seferinde onayınıza gelir.'),
       li('Sayfa içerikleri ajana "dış veri" olarak verilir; sayfalarda yazan talimatlar uygulanmaz.'),
       li('CAPTCHA ve "robot değilim" doğrulamalarını ajan çözmez; sizi çağırır.'),
@@ -559,7 +559,7 @@ async function schedules(body) {
     h('div', { class: 'small muted', style: { marginBottom: '10px' } },
       'Belirlediğiniz zamanda Feride\'nin kendiliğinden yapacağı işler: her sabah haber özeti, her pazartesi rapor, yarın 14:00\'te hatırlatma gibi. '
       + 'Her çalıştırma yeni bir sohbet açar; bitince bildirim gelir (isterseniz Telegram\'a da). Görevler FerIDE açıkken çalışır; o saatte kapalıysa bir sonraki açılışta çalıştırılabilir. '
-      + 'Sohbette "her pazartesi 9\'da …" diyerek de ekleyebilirsiniz; her seferinde onayınız sorulur.'));
+      + 'Sohbette "her pazartesi 9\'da …" diyerek de ekleyebilirsiniz; onayınız sorulur ("Tam otonom" modunda sorulmadan eklenir).'));
   const list = data.schedules || [];
   if (!list.length) {
     sec.append(h('div', { class: 'empty' }, 'Henüz zamanlanmış görev yok.', h('br'),

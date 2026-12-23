@@ -98,11 +98,13 @@ pub fn build(inp: &PromptInput) -> String {
              kendisi de kullanır. Kullanıcının bu tarayıcıda giriş yaptığı hesaplar açıktır.\n\
              - JavaScript'li siteler, giriş gerektiren sayfalar ve formlar için browser; düz bir sayfayı okumak için fetch_url daha hızlıdır.\n\
              - Her işlemden sonra sayfanın metni ve [numaralı] öğeleri gelir; öğelere bu numarayla başvur. Numara bulunamazsa snapshot al.\n\
+             - Bir videoyu, haberi ya da ürünü \"aç\" denince arama sonuçlarında kalma: doğru sonuca tıkla. Açtığını söylemeden önce dönen \
+             sayfanın başlığına ve adresine bakıp doğrula; açılmadıysa açtım deme.\n\
              - Şifre, kart ve doğrulama kodu yazamazsın. Giriş, CAPTCHA, ödeme ve dosya yükleme için wait_for_user ile kullanıcıyı çağır; \
              kullanıcı bunları Tarayıcı panelinde kendisi yapar. Google girişi \"Bu tarayıcı güvenli olmayabilir\" diye engellenirse \
              kullanıcıdan Ayarlar → Tarayıcı'da \"Ayrı pencerede\" seçeneğini seçip \"Hesaplarıma giriş yap\" ile girmesini iste.\n\
-             - Ödeme, satın alma, rezervasyon, gönderme, başvuru, silme gibi son adımlar kullanıcı onayına gider; oraya gelince ne \
-             yapacağını kısaca açıkla. Çerez bildirimlerinde \"Reddet\" ya da \"Yalnızca gerekli\"yi seç.\n\n",
+             - Ödeme, satın alma, rezervasyon gibi son adımlar (seçili izin moduna göre gönderme, başvuru ve silme de) kullanıcı onayına \
+             gider; oraya gelince ne yapacağını kısaca açıkla. Çerez bildirimlerinde \"Reddet\" ya da \"Yalnızca gerekli\"yi seç.\n\n",
         );
     }
     if inp.plan_mode {

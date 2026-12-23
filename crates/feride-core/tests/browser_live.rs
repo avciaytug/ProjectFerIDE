@@ -39,6 +39,27 @@ customElements.define('my-widget', class extends HTMLElement { constructor() { s
 document.getElementById('from').addEventListener('input', (e) => { document.getElementById('out').textContent = 'Yazılan: ' + e.target.value; });
 </script></body></html>"#;
 
+/// YouTube'daki gibi: tüm içerik mutlak konumlu olduğundan html ve body'nin yüksekliği 0'dır. Ekran dışına itilmiş ve
+/// ekran okuyucuya özel metinler yine görünmemeli; 0 yükseklikteki sarmalayıcının taşan içeriği ise görünmeli.
+const ZERO_BODY: &str = r##"<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Video sonuçları</title>
+<style>body{margin:0} #app{position:absolute;top:0;left:0;right:0} .off{position:absolute;left:-9999px;top:0;width:300px}
+.up{position:absolute;top:-500px;left:0;width:300px;height:40px} .zero{height:0} .sr{position:absolute;width:1px;height:1px;overflow:hidden}</style></head>
+<body><div id="app"><a class="off" href="#icerik">Gezinmeyi atla</a><div class="up">Yukarı itilmiş metin</div>
+<div class="zero"><h3><a id="v1" href="/video.html">Bana Da Söyle 5 dakika 32 saniye</a></h3></div>
+<div style="margin-top:60px"><h3><a href="/popup.html">Sabahçı Kahvesi 4 dakika 37 saniye</a></h3><span class="sr">Okuyucuya özel</span></div>
+</div></body></html>"##;
+
+/// Tek sayfalı site (YouTube gibi): tıklayınca adres hemen değişir, içerik ağdan ~1 sn sonra gelir.
+const SPA: &str = r#"<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Sonuçlar - Site</title></head>
+<body><button onclick="ac()">Videoyu aç</button><main id="m">Arama sonuçları</main><script>
+function ac() { history.pushState({}, '', '/izle?v=1'); document.title = 'Site'; document.getElementById('m').textContent = '';
+  setTimeout(() => { document.title = 'Bana Da Söyle - Site'; document.getElementById('m').textContent = 'Video oynuyor'; }, 1000); }
+</script></body></html>"#;
+
+/// Ölçüleri tümüyle yanıltıcı sayfa: içerik sayfanın solunda, görünür alana kaydırma (transform) ile getirilmemiş.
+const ALL_OFF: &str = r#"<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Yanıltıcı ölçüler</title></head>
+<body><div style="position:absolute;left:-2000px;width:900px"><p>Kaybolmaması gereken metin</p><button>Devam et</button></div></body></html>"#;
+
 async fn serve(root: PathBuf) -> u16 {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
@@ -87,6 +108,10 @@ async fn live_browser() {
     let site = dir.path().join("site");
     std::fs::create_dir_all(&site).unwrap();
     std::fs::write(site.join("index.html"), INDEX).unwrap();
+    std::fs::write(site.join("zero.html"), ZERO_BODY).unwrap();
+    std::fs::write(site.join("off.html"), ALL_OFF).unwrap();
+    std::fs::write(site.join("spa.html"), SPA).unwrap();
+    std::fs::write(site.join("video.html"), r#"<!doctype html><meta charset="utf-8"><title>Bana Da Söyle - Video</title><p>Video oynuyor</p>"#).unwrap();
     std::fs::write(site.join("results.html"), r#"<!doctype html><meta charset="utf-8"><title>Sonuçlar</title><h2>Sonuçlar</h2><p id="q"></p><script>document.getElementById('q').textContent = 'Arama: ' + location.search;</script>"#).unwrap();
     std::fs::write(site.join("popup.html"), r#"<!doctype html><meta charset="utf-8"><title>Açılan sekme</title><p>Burası yeni sekme</p>"#).unwrap();
     std::fs::write(site.join("frame.html"), r#"<!doctype html><meta charset="utf-8"><p>Çerçeve içeriği</p><button>Çerçeve düğmesi</button>"#).unwrap();
@@ -232,6 +257,37 @@ async fn live_browser() {
         assert_eq!(prep["info"]["multiline"], true);
         mgr.insert_text(&cdp, &tab, "Merhaba").await?;
         assert_eq!(mgr.call_page(&cdp, &tab, "value", json!([msg])).await?, "Merhaba");
+
+        // Gövdesinin yüksekliği 0 olan sayfa (YouTube gibi): içerik okunur ve bağlantıya tıklanır; gizli metinler görünmez.
+        mgr.navigate(&cdp, &tab, &format!("{base}/zero.html")).await?;
+        assert_eq!(mgr.eval(&cdp, &tab, "document.body.getBoundingClientRect().height").await?, 0);
+        let z = mgr.call_page(&cdp, &tab, "snapshot", json!([{}])).await?["text"].as_str().unwrap().to_string();
+        println!("--- 0 yükseklik ---\n{z}\n-------------");
+        assert!(z.contains(r#"link "Sabahçı Kahvesi 4 dakika 37 saniye""#), "{z}");
+        for hidden in ["Gezinmeyi atla", "Yukarı itilmiş metin", "Okuyucuya özel"] {
+            assert!(!z.contains(hidden), "görünmemeli: {hidden}\n{z}");
+        }
+        let v = ref_for(&z, r#"link "Bana Da Söyle 5 dakika 32 saniye""#);
+        let p = mgr.call_page(&cdp, &tab, "point", json!([v])).await?;
+        assert!(p["err"].is_null(), "{p}");
+        mgr.mouse_click(&cdp, &tab, p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap(), 1).await?;
+        mgr.settle(&cdp, &tab).await;
+        assert_eq!(mgr.call_page(&cdp, &tab, "snapshot", json!([{}])).await?["title"], "Bana Da Söyle - Video");
+
+        // Tek sayfalı sitede tıklamadan sonra yeni içerik beklenir (başlık ve metin eski ya da boş dönmemeli).
+        mgr.navigate(&cdp, &tab, &format!("{base}/spa.html")).await?;
+        let t = mgr.call_page(&cdp, &tab, "snapshot", json!([{}])).await?["text"].as_str().unwrap().to_string();
+        let p = mgr.call_page(&cdp, &tab, "point", json!([ref_for(&t, r#"button "Videoyu aç""#)])).await?;
+        mgr.mouse_click(&cdp, &tab, p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap(), 1).await?;
+        mgr.settle(&cdp, &tab).await;
+        let s5 = mgr.call_page(&cdp, &tab, "snapshot", json!([{}])).await?;
+        assert_eq!(s5["title"], "Bana Da Söyle - Site", "{s5}");
+        assert!(s5["url"].as_str().unwrap().ends_with("/izle?v=1") && s5["text"].as_str().unwrap().contains("Video oynuyor"), "{s5}");
+
+        // Ölçüler tümüyle yanıltıcıysa sayfa boş sayılmaz: konuma bakılmadan yeniden okunur.
+        mgr.navigate(&cdp, &tab, &format!("{base}/off.html")).await?;
+        let o = mgr.call_page(&cdp, &tab, "snapshot", json!([{}])).await?["text"].as_str().unwrap().to_string();
+        assert!(o.contains("Kaybolmaması gereken metin") && o.contains(r#"button "Devam et""#), "{o}");
 
         let shot = mgr.screenshot(&cdp, &tab, 60).await?;
         assert!(shot.len() > 1000);

@@ -471,7 +471,8 @@ impl Policy<'_> {
                 }
                 Decision::Ask("Komut çalıştırma".into())
             }
-            // Ödeme, gönderme gibi hassas tarayıcı işlemleri bu katmandan bağımsız olarak her modda sorulur (agent::browse).
+            // Ödeme, gönderme gibi hassas tarayıcı işlemlerini bu katmandan bağımsız olarak araç kendisi sorar (agent::browse;
+            // "Tam otonom"da yalnızca para harcatanlar).
             Risk::Interact => match mode {
                 PermissionMode::Plan => Decision::Deny("Plan modundasınız: tarayıcıda yalnızca sayfa açıp okuyabilirsiniz.".into()),
                 PermissionMode::FullAuto => Decision::Allow,

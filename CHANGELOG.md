@@ -1,5 +1,43 @@
 # Sürüm notları
 
+## v5.4.35 beta — YouTube'da video açma ve "Tam otonom" modunda izin sorulmaması
+
+**Tarayıcıda video ve sayfa açma**
+
+- Feride YouTube'da arıyor ama videoyu açmıyordu. Nedeni bulundu: YouTube'un sayfa düzeninde sayfanın ölçüleri sıfır
+  görünüyor; FerIDE bu yüzden sayfayı boş sanıyor, ajan tıklayacağı videoları göremiyordu. Artık sonuçları okuyor, doğru
+  videoya tıklıyor ve video FerIDE'nin Tarayıcı panelinde oynuyor. Aynı düzeni kullanan başka siteler de düzeldi.
+- Videoya tıkladıktan sonra yeni sayfanın gelmesi bekleniyor. Önceden ajan bazen eski sayfanın başlığını görüyordu.
+- Video açılınca Tarayıcı panelinin adres çubuğunda eski adres kalıyordu; düzeltildi.
+- Ajan "açtım" demeden önce sayfanın başlığına ve adresine bakıyor.
+
+**"Tam otonom" modu artık izin sormuyor**
+
+- Bilgisayarı kullanma, gönderme, silme, paylaşma, indirme, abone olma ve zamanlanmış görev ekleme sorulmadan yapılıyor.
+  Telegram'dan verdiğiniz görevler de onay beklemiyor.
+- Yalnızca şunlar yine sorulur: para harcatan işlemler (ödeme, satın alma, rezervasyon, bağış, para gönderme), banka,
+  ödeme, kripto ve bahis sitelerindeki onay düğmeleri, hesap silme, kimlik ve pasaport numarası girişi, parola ve anahtar
+  dosyaları, sistem klasörlerine yazma ve ev ağınızdaki ya da bu bilgisayardaki adresler.
+- Şifre, kart numarası ve doğrulama kodunu ajan hiçbir modda yazmaz.
+- Öbür izin modlarında (Plan, Sor, Düzenlemelere izin ver) izinler eskisi gibi soruluyor.
+- Odaktaki "Satın al" gibi bir düğmeye Enter ya da Boşluk ile basmak da artık soruluyor.
+
+**Kendi tarayıcınıza dokunulmuyor**
+
+- Ajan web sitelerindeki işleri FerIDE'nin kendi tarayıcısında yapıyor. Chrome, Edge gibi kendi tarayıcınızda işlem
+  yapmaya kalkarsa durdurulup kendi tarayıcısına yönlendiriliyor; özellikle isterseniz sizinkini de kullanabilir.
+
+**Geliştirme**
+
+- `page.js`: görünür alan dışı denetimi `html`/`body` için yapılmıyor, sıfır yükseklikli kapsayıcılar atlanmıyor;
+  sonuç yine boşsa ve sayfada metin varsa ölçülere bakmadan yeniden taranıyor (`loose`).
+- `browser::settle`: belge aynı kalıp adres değiştiyse (tek sayfalı site) DOM'un durulması daha uzun bekleniyor.
+- `webhost`: adres WebView2'nin `SourceChanged` olayından izleniyor.
+- `safety`: `costly_label`, `costly_click`, `costly_key`, `money_site`. `agent::full_auto`. `computer`: `must_ask`,
+  `own_browser`.
+- Canlı tarayıcı testine YouTube benzeri sayfalar eklendi (sıfır yükseklikli gövde, yanıltıcı ölçüler, tek sayfalı
+  site, video). Birbirinin geçici dosyasını silebilen iki kurulum testi artık sırayla çalışıyor.
+
 ## v5.4.34 beta — Qwen4 desteği ve Windows bellek sınırına karşı koruma
 
 **Qwen4 35B-A3B artık açılıyor**

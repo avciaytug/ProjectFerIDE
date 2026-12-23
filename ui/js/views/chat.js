@@ -158,7 +158,7 @@ function renderFoot() {
     ['plan', 'Plan (salt okunur)', 'İnceler, araştırır, plan sunar; hiçbir şeyi değiştirmez.'],
     ['ask', 'Her işlemde sor', 'Okuma dışındaki her işlem için onay ister.'],
     ['auto_edit', 'Düzenlemelere izin ver', 'Çalışma alanındaki dosya değişikliklerine izin verir; komutları sorar. (Önerilen)'],
-    ['full_auto', 'Tam otonom', 'Hiçbir şey sorulmaz. Yıkıcı komutlar, FerIDE ayarları, kimlik bilgisi klasörleri ve yerel ağ istekleri yine korunur.'],
+    ['full_auto', 'Tam otonom', 'Hiçbir şey sorulmaz; yalnızca para harcatan işlemler (ödeme, satın alma), hesap silme ve kimlik numarası girişi her seferinde sorulur. Yıkıcı komutlar, FerIDE ayarları, sistem ve kimlik bilgisi klasörleri ile yerel ağ istekleri yine korunur.'],
   ];
   const curMode = S.settings?.agent?.permission_mode || 'auto_edit';
   const curDesc = MODES.find((m) => m[0] === curMode)?.[2] || '';

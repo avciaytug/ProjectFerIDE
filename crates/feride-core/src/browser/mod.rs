@@ -164,6 +164,8 @@ struct PageState {
     frame: Option<String>,
     /// FerIDE betiğinin yalıtılmış dünyası (yeni belgede yeniden oluşturulur).
     world: Option<i64>,
+    /// Son beklemenin (`settle`) sonunda betik ortamı ve adres: aynı belgede adres değişti mi diye bakılır.
+    settled: Option<(i64, String)>,
     loading: bool,
 }
 
@@ -940,6 +942,20 @@ impl BrowserManager {
             }
         }
         let _ = self.call_page(cdp, tab, "quiet", json!([350, 2500])).await;
+        // Tek sayfalı sitelerde (ör. YouTube'da bir videoya tıklamak) belge aynı kalır: adres hemen değişir, yeni içerik
+        // ağdan sonra gelir ve sayfa o arada durgun görünür. Adres değiştiyse yeni içeriğin çizilmesi beklenir.
+        let url = self.eval(cdp, tab, "location.href").await.ok().and_then(|v| v.as_str().map(String::from));
+        let (world, before) = {
+            let i = self.inner.lock().unwrap();
+            i.pages.get(&tab.session).map(|p| (p.world, p.settled.clone())).unwrap_or_default()
+        };
+        let now = world.zip(url);
+        if let (Some((w, u)), Some((w0, u0))) = (&now, &before) {
+            if w == w0 && u != u0 {
+                let _ = self.call_page(cdp, tab, "quiet", json!([1000, 4000])).await;
+            }
+        }
+        self.with_page(&tab.session, |p| p.settled = now);
     }
 
     pub async fn navigate(&self, cdp: &Cdp, tab: &Tab, url: &str) -> Result<(), String> {

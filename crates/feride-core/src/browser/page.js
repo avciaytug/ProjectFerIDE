@@ -243,10 +243,14 @@
     if (!contents) {
       if (el.checkVisibility && !el.checkVisibility() && !control) return;
       if (cs.opacity === '0' && !control) return;
-      const r = el.getBoundingClientRect();
-      if (!control && r.width <= 1 && r.height <= 1 && (cs.overflow !== 'visible' || cs.position === 'absolute')) return; // görsel olarak gizli
-      const win = el.ownerDocument.defaultView || window;
-      if (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0) return; // ekranın dışına itilmiş
+      // Belgenin kökü (html/body) ölçüsüne bakılmadan gezilir: içerik mutlak konumluysa yüksekliği 0 olur (ör. YouTube).
+      if (tag !== 'body' && tag !== 'html' && !st.loose) {
+        const r = el.getBoundingClientRect();
+        if (!control && r.width <= 1 && r.height <= 1 && (cs.overflow !== 'visible' || cs.position === 'absolute')) return; // görsel olarak gizli
+        const win = el.ownerDocument.defaultView || window;
+        // Ekranın dışına itilmiş (ör. left:-9999px). Eni ya da boyu 0 olan sarmalayıcıya o yönde bakılmaz: içeriği dışarı taşar.
+        if ((r.width > 0 && r.right + win.scrollX <= 0) || (r.height > 0 && r.bottom + win.scrollY <= 0)) return;
+      }
     }
     const hiddenSelf = cs.visibility !== 'visible';
     // Etiketin metni denetimin adında zaten var: ayrık etiket atlanır, sarmalayan etiketten yalnızca denetim yazılır.
@@ -294,8 +298,9 @@
     if (block || role === 'heading') st.out.flush();
   }
 
-  function run(root, opt, skip) {
-    const st = { out: new Out(), links: !!opt.links, pointer: false, hidden: false, skip, captcha: false };
+  // loose: konum/boyut denetimi yok (ölçüleri yanıltıcı sayfalarda metnin tümden kaybolmaması için yedek gezinti).
+  function run(root, opt, skip, loose) {
+    const st = { out: new Out(), links: !!opt.links, pointer: false, hidden: false, skip, captcha: false, loose: !!loose };
     walk(root, st);
     st.out.flush();
     return { text: st.out.lines.join('\n'), captcha: st.captcha };
@@ -364,20 +369,25 @@
       opt = opt || {};
       const body = document.body || document.documentElement;
       if (!body) return { title: document.title || '', url: location.href, text: '', captcha: false };
-      const parts = [];
-      let captcha = false;
       const dlg = modalRoot();
-      if (dlg && dlg !== body) {
-        const a = run(dlg, opt, null);
-        const b = run(body, opt, new Set([dlg]));
-        if (a.text) parts.push(`## [Açık pencere]\n${a.text}`);
-        if (b.text) parts.push(a.text ? `## [Sayfanın geri kalanı]\n${b.text}` : b.text);
-        captcha = a.captcha || b.captcha;
-      } else {
-        const a = run(body, opt, null);
+      const collect = (loose) => {
+        const parts = [];
+        if (dlg && dlg !== body) {
+          const a = run(dlg, opt, null, loose);
+          const b = run(body, opt, new Set([dlg]), loose);
+          if (a.text) parts.push(`## [Açık pencere]\n${a.text}`);
+          if (b.text) parts.push(a.text ? `## [Sayfanın geri kalanı]\n${b.text}` : b.text);
+          return { parts, captcha: a.captcha || b.captcha };
+        }
+        const a = run(body, opt, null, loose);
         parts.push(a.text);
-        captcha = a.captcha;
-      }
+        return { parts, captcha: a.captcha };
+      };
+      let got = collect(false);
+      // Sayfada yazı var ama hiçbiri seçilmediyse (ölçüler yanıltıcı) boş görüntü verme: denetimsiz yeniden gez.
+      if (!got.parts.some((p) => p.trim()) && clean(body.innerText)) got = collect(true);
+      const parts = got.parts;
+      let captcha = got.captcha;
       const title = document.title || '';
       captcha = captcha || /^(just a moment|bir dakika|attention required|verify you are human)/i.test(title) ||
         !!document.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, #challenge-form');

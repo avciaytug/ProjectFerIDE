@@ -9,10 +9,11 @@ use serde_json::{json, Value};
 
 use super::overlay::{self, Mark};
 use super::win::{self, Button, Elem, Rect, Win};
-use super::{parse_keys, s, sensitive_keys};
+use super::{is_web_browser, parse_keys, s, sensitive_keys};
 use crate::agent::permissions::Risk;
 use crate::agent::tools::ToolResult;
 use crate::agent::ToolCtx;
+use crate::browser::safety;
 use crate::agent::{approval, ApprovalAnswer};
 
 /// Ekran görüntüsünün en büyük boyutu (model için; koordinatlar buna göre verilir).
@@ -33,6 +34,8 @@ struct View {
 static VIEWS: LazyLock<Mutex<HashMap<String, View>>> = LazyLock::new(Default::default);
 /// Bu sohbette bilgisayarı kullanmaya izin verildi.
 static GRANTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+/// Bu sohbette kullanıcının kendi tarayıcısı için uyarı verildi (bkz. `own_browser`).
+static OWN_BROWSER: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
 struct Pace {
     glide_ms: u64,
@@ -100,9 +103,10 @@ pub async fn execute(ctx: &ToolCtx, a: &Value) -> ToolResult {
     }
 }
 
-/// Her sohbette ilk kullanımda izin (tam otomatikte de): ekranı görmek ve fare/klavye kişisel bir alandır.
+/// Her sohbette ilk kullanımda izin: ekranı görmek ve fare/klavye kişisel bir alandır. "Tam otonom" modunda sorulmaz
+/// (kullanıcı izni o modu seçerek vermiştir; para harcatan işlemler yine sorulur, bkz. `confirm`).
 async fn grant(ctx: &ToolCtx) -> Result<(), String> {
-    if GRANTED.lock().unwrap().contains(&ctx.session_id) {
+    if crate::agent::full_auto(ctx) || GRANTED.lock().unwrap().contains(&ctx.session_id) {
         return Ok(());
     }
     let card = json!({
@@ -123,6 +127,36 @@ satın alma gibi işlemler yine her seferinde size sorulur.",
             Some(t) => format!("Kullanıcı bilgisayarı kullanmana izin vermedi ve şunu söyledi: {t}"),
             None => "Kullanıcı bilgisayarı kullanmana izin vermedi. Bilgisayarda işlem yapma; işi başka yoldan yap ya da kullanıcıya sor.".into(),
         }),
+    }
+}
+
+/// Ajan kullanıcının kendi web tarayıcısında (açık sekmeleri ve hesaplarıyla) işlem yapmak üzere mi? Web işleri için
+/// FerIDE'nin kendi tarayıcısı var: sohbette ilk seferinde işlem yapılmaz, ajan oraya yönlendirilir. Kullanıcı özellikle
+/// kendi tarayıcısını istediyse ajan işlemi yineler ve bu sohbette bir daha durdurulmaz.
+async fn own_browser(ctx: &ToolCtx, hwnd: isize) -> Result<(), String> {
+    if !ctx.core.browser.available(&ctx.core.settings().browser) || OWN_BROWSER.lock().unwrap().contains(&ctx.session_id) {
+        return Ok(());
+    }
+    let (exe, title) = blocking(move || win::program_and_title(hwnd)).await?;
+    if !is_web_browser(&exe) {
+        return Ok(());
+    }
+    OWN_BROWSER.lock().unwrap().insert(ctx.session_id.clone());
+    Err(format!(
+        "İşlem yapılmadı: bu, kullanıcının kendi web tarayıcısı (\"{}\"); içinde açık sekmeleri ve hesapları var. Web sitelerindeki işi \
+FerIDE'nin kendi tarayıcısında yap: browser aracı (open, snapshot, click). Kullanıcı özellikle kendi tarayıcısını kullanmanı istediyse \
+aynı işlemi bir kez daha gönder.",
+        crate::util::truncate_end(&title, 60)
+    ))
+}
+
+/// Bu öğeye basmak kullanıcıya sorulmalı mı? "Tam otonom" modunda yalnızca para harcatan düğmeler (öde, satın al…),
+/// hesap silme ve banka, ödeme gibi site ve uygulamalardaki onay düğmeleri sorulur. `title`: pencerenin başlığı.
+fn must_ask(ctx: &ToolCtx, name: &str, role: &str, title: &str) -> bool {
+    if crate::agent::full_auto(ctx) {
+        safety::costly_label(name, matches!(role, "düğme" | "menü öğesi")) || (safety::money_site(title) && safety::dangerous_label(name))
+    } else {
+        safety::dangerous_label(name)
     }
 }
 
@@ -395,16 +429,22 @@ async fn run(ctx: &ToolCtx, action: &str, a: &Value) -> Result<ToolResult, Strin
             wait_user_idle(ctx).await?;
             let (pt, el) = target(ctx, a, "x", "y")?;
             let back = VIEWS.lock().unwrap().get(&ctx.session_id).map(|v| v.target).unwrap_or(0);
-            let (own, at) = blocking(move || (win::own_at(pt.0, pt.1), win::element_at(pt.0, pt.1))).await?;
+            let (own, root, at, title) = blocking(move || {
+                let root = win::root_at(pt.0, pt.1);
+                (win::own_at(pt.0, pt.1), root, win::element_at(pt.0, pt.1), win::program_and_title(root).1)
+            })
+            .await?;
             if own {
                 return Err("Bu nokta FerIDE'nin kendi penceresinde. Ajan FerIDE'ye tıklayamaz (onay kartları kullanıcıya aittir). Önce \
                             focus ya da open_app ile hedef pencereyi öne al."
                     .into());
             }
+            own_browser(ctx, root).await?;
             let name = el.as_ref().map(|e| e.name.clone()).filter(|n| !n.is_empty()).or_else(|| at.as_ref().map(|x| x.0.clone())).unwrap_or_default();
             let what = if name.is_empty() { format!("({}, {})", pt.0, pt.1) } else { format!("\"{}\"", crate::util::truncate_end(&name, 60)) };
             overlay::set_marks(vec![Mark { x: pt.0, y: pt.1, r: 22, label: String::new() }]);
-            if action == "click" && crate::browser::safety::dangerous_label(&name) {
+            let role = el.as_ref().map(|e| e.role).or_else(|| at.as_ref().map(|x| x.1)).unwrap_or_default();
+            if action == "click" && must_ask(ctx, &name, role, &title) {
                 confirm(ctx, &format!("{what} düğmesine tıklanacak"), "geri dönüşü olmayabilecek bir işlem (gönderme, silme, satın alma…)", back).await?;
             }
             overlay::set_status(&format!("tıklıyor: {}", crate::util::truncate_end(&what, 50)));
@@ -440,7 +480,7 @@ async fn run(ctx: &ToolCtx, action: &str, a: &Value) -> Result<ToolResult, Strin
             if text.is_empty() {
                 return Err("text gerekli".into());
             }
-            if crate::browser::safety::looks_like_card(&text) || crate::browser::safety::looks_like_tckn(&text) {
+            if safety::looks_like_card(&text) || safety::looks_like_tckn(&text) {
                 return Err("Kart ya da kimlik numarası yazılmaz; bu bilgileri kullanıcı kendisi girer.".into());
             }
             wait_user_idle(ctx).await?;
@@ -449,9 +489,11 @@ async fn run(ctx: &ToolCtx, action: &str, a: &Value) -> Result<ToolResult, Strin
                 if el.as_ref().is_some_and(|e| e.password) {
                     return Err("Bu bir parola alanı; ajan parola yazmaz. Kullanıcıdan kendisinin yazmasını iste.".into());
                 }
-                if blocking(move || win::own_at(pt.0, pt.1)).await? {
+                let (own, root) = blocking(move || (win::own_at(pt.0, pt.1), win::root_at(pt.0, pt.1))).await?;
+                if own {
                     return Err("Bu nokta FerIDE'nin kendi penceresinde; ajan oraya yazamaz. Önce hedef pencereyi öne al.".into());
                 }
+                own_browser(ctx, root).await?;
                 let since = overlay::now_ms();
                 glide(ctx, pt, p.glide_ms, since).await?;
                 win::button(Button::Left, true);
@@ -462,6 +504,7 @@ async fn run(ctx: &ToolCtx, action: &str, a: &Value) -> Result<ToolResult, Strin
             if win::is_own(fg) {
                 return Err("Önde FerIDE'nin penceresi var; ajan FerIDE'ye yazamaz. Önce focus ile hedef pencereyi öne al.".into());
             }
+            own_browser(ctx, fg).await?;
             if focus.as_ref().is_some_and(|f| f.2) {
                 return Err("Odaktaki alan bir parola alanı; ajan parola yazmaz. Kullanıcıdan kendisinin yazmasını iste.".into());
             }
@@ -492,7 +535,16 @@ async fn run(ctx: &ToolCtx, action: &str, a: &Value) -> Result<ToolResult, Strin
             if win::is_own(fg) {
                 return Err("Önde FerIDE'nin penceresi var; ajan FerIDE'de tuşa basamaz. Önce focus ile hedef pencereyi öne al.".into());
             }
-            if let Some(why) = sensitive_keys(&mods, &key) {
+            own_browser(ctx, fg).await?;
+            let (focus, title) = blocking(move || (win::focused(), win::program_and_title(fg).1)).await?;
+            // Odaktaki düğmede Enter ve Boşluk tıklamaktır.
+            let on_button = mods.is_empty()
+                && matches!(key.as_str(), "enter" | "return" | "space")
+                && focus.is_some_and(|(name, role, _)| matches!(role, "düğme" | "menü öğesi" | "bağlantı") && must_ask(ctx, &name, role, &title));
+            let why = sensitive_keys(&mods, &key)
+                .filter(|_| !crate::agent::full_auto(ctx) || safety::money_site(&title))
+                .or(on_button.then_some("odaktaki düğmeye basmak geri dönüşü olmayabilecek bir işlem (gönderme, silme, satın alma…)"));
+            if let Some(why) = why {
                 confirm(ctx, &format!("{} tuşlarına basılacak", s(a, "keys")), why, fg).await?;
             }
             overlay::set_status(&format!("tuşa basıyor: {}", s(a, "keys")));
@@ -524,10 +576,11 @@ async fn run(ctx: &ToolCtx, action: &str, a: &Value) -> Result<ToolResult, Strin
             wait_user_idle(ctx).await?;
             let (from, _) = target(ctx, a, "x", "y")?;
             let (to, _) = target(ctx, a, "to_x", "to_y")?;
-            let own = blocking(move || win::own_at(from.0, from.1) || win::own_at(to.0, to.1)).await?;
+            let (own, root) = blocking(move || (win::own_at(from.0, from.1) || win::own_at(to.0, to.1), win::root_at(from.0, from.1))).await?;
             if own {
                 return Err("Sürükleme FerIDE'nin kendi penceresine değiyor.".into());
             }
+            own_browser(ctx, root).await?;
             let since = overlay::now_ms();
             glide(ctx, from, p.glide_ms, since).await?;
             win::button(Button::Left, true);
@@ -577,6 +630,7 @@ async fn run(ctx: &ToolCtx, action: &str, a: &Value) -> Result<ToolResult, Strin
             if w.own() {
                 return Err("FerIDE'nin kendi penceresine geçilmez.".into());
             }
+            own_browser(ctx, w.hwnd).await?;
             let h = w.hwnd;
             let ok = blocking(move || win::focus(h)).await?;
             sleep(ctx, p.settle_ms).await?;

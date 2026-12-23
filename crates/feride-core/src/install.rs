@@ -854,11 +854,16 @@ mod tests {
         d
     }
 
+    /// `install` Geçici klasördeki eski program dosyalarını temizler; aynı anda çalışan iki test birbirinin dosyasını
+    /// silmesin diye bu dosyalara dokunan testler sırayla çalışır.
+    static TEMP_EXES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Kaldırırken çalışan program dosyası Geçici klasöre taşınır (arka planda kendini silen bir süreç başlatılmaz);
     /// sonraki kurulum oradaki artıkları temizler.
     #[cfg(windows)]
     #[test]
     fn running_exe_moves_to_temp() {
+        let _seq = TEMP_EXES.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("tasima");
         let exe = dir.join(exe_name());
         std::fs::write(&exe, b"MZ deneme").unwrap();
@@ -956,6 +961,7 @@ mod tests {
 
     #[test]
     fn install_update_uninstall_roundtrip() {
+        let _seq = TEMP_EXES.lock().unwrap_or_else(|e| e.into_inner());
         let t = tmp("roundtrip");
         let src_dir = t.join("indirilen");
         std::fs::create_dir_all(&src_dir).unwrap();

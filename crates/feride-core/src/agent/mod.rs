@@ -1213,6 +1213,13 @@ fn decide(ctx: &ToolCtx, name: &str, asm: &tools::Assessment) -> Decision {
     d
 }
 
+/// Kullanıcı "Tam otonom" modunu seçmiş mi (görev sürerken değişirse hemen etkiler)? Bu modda tarayıcı ve bilgisayar
+/// araçları yalnızca para harcatan işlemlerde, hesap silmede ve kimlik numarası girişinde onay ister; zamanlanmış
+/// görevler sorulmadan eklenir.
+pub(crate) fn full_auto(ctx: &ToolCtx) -> bool {
+    ctx.core.settings().agent.permission_mode == PermissionMode::FullAuto
+}
+
 /// Onay kartı gösterir ve kullanıcının yanıtını bekler. `card`: karttaki alanlar (tool, summary, reason, risk…; tarayıcı
 /// ayrıca `once` = "Bu sohbette hep izin ver" yok, `wait` = "Devam et" kartı, `image` = sayfanın ekran görüntüsü).
 pub(crate) async fn approval(ctx: &ToolCtx, mut card: Value, timeout: std::time::Duration) -> ApprovalAnswer {

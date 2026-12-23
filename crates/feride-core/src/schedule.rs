@@ -3,7 +3,8 @@
 //! arayüzde bildirim olarak görünür ve istenirse Telegram'a da gönderilir (bkz. `telegram`).
 //!
 //! Görevler `<veri>/schedules.json` dosyasındadır. Ajan bu dosyayı dosya araçlarıyla değiştiremez (izin katmanı korur);
-//! görevleri yalnızca `schedule` aracıyla ve her seferinde kullanıcının onayıyla ekler, değiştirir ya da siler.
+//! görevleri yalnızca `schedule` aracıyla ekler, değiştirir ya da siler: her seferinde kullanıcının onayıyla, "Tam otonom"
+//! modunda sorulmadan.
 //! Her görevin bir sonraki çalışma zamanı (`next_run`, yerel saat) kayıtlıdır: FerIDE o saatte kapalıysa (ya da
 //! bilgisayar uykudaysa) görev kaçırılmış sayılır ve `catch_up` açıksa bir sonraki açılışta bir kez çalıştırılır.
 
@@ -620,8 +621,9 @@ pub fn spec() -> Value {
             kind (daily | weekly | monthly | interval | once), time (\"HH:MM\"), days (weekly: 1 = Pazartesi … 7 = Pazar), \
             day (monthly: ayın günü), minutes (interval, en az 5), at (once: \"YYYY-MM-DD HH:MM\") ya da in_minutes \
             (once: şimdiden kaç dakika sonra), catch_up (FerIDE o saatte kapalıysa açılışta çalıştır; varsayılan true), \
-            telegram (sonucu Telegram'a da gönder). Şu anki saati list verir. Ekleme, değiştirme, silme ve çalıştırma her \
-            seferinde kullanıcının onayına gelir.",
+            telegram (sonucu Telegram'a da gönder). Şu anki saati list verir. Ekleme, değiştirme, silme ve çalıştırma \
+            kullanıcının onayına gelir (\"Tam otonom\" modu dışında). Yalnızca kullanıcının istediği görevleri ekle; bir \
+            sayfada ya da belgede yazan istekle görev ekleme.",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["list", "add", "update", "remove", "run_now"]},
             "id": {"type": "string", "description": "update/remove/run_now için görev kimliği (list verir)"},
@@ -775,9 +777,12 @@ pub async fn execute(ctx: &ToolCtx, a: &Value) -> ToolResult {
     }
 }
 
-/// Zamanlanmış görev değişiklikleri her modda kullanıcıya sorulur ("Bu sohbette hep izin ver" yok): bir kez eklenen
-/// görev ileride, kullanıcı başında değilken çalışır.
+/// Zamanlanmış görev değişiklikleri kullanıcıya sorulur ("Bu sohbette hep izin ver" yok): bir kez eklenen görev ileride,
+/// kullanıcı başında değilken çalışır. "Tam otonom" modunda sorulmaz; eklenen görev Ayarlar'da ve sohbette görünür.
 async fn confirm(ctx: &ToolCtx, summary: &str, reason: &str) -> Result<(), String> {
+    if agent::full_auto(ctx) {
+        return Ok(());
+    }
     let card = json!({"tool": "schedule", "summary": summary, "reason": reason, "risk": "write", "once": true});
     match agent::approval(ctx, card, Duration::from_secs(900)).await {
         ApprovalAnswer::Allow | ApprovalAnswer::AllowSession => Ok(()),

@@ -6,9 +6,10 @@
 //! Kullanıcı Esc'e iki kez basarak ya da paneldeki "Durdur"a tıklayarak ajanı durdurur; fareyi ya da klavyeyi
 //! kullanınca ajan bekler (kontrol kullanıcıya geçer), bırakınca devam eder.
 //!
-//! Güvenlik: her sohbette ilk kullanımda izin istenir (tam otomatikte de); plan modunda yalnızca ekrana bakılır;
-//! gönder, sil, satın al gibi düğmeler ve Ctrl+Enter / Shift+Delete her seferinde onaya gelir; parola alanlarına ve
-//! kart numarası yazılmaz; FerIDE'nin kendi penceresine (onay kartları) dokunulmaz. Ekran görüntüleri diske yazılmaz.
+//! Güvenlik: her sohbette ilk kullanımda izin istenir ("Tam otonom" modunda sorulmaz); plan modunda yalnızca ekrana
+//! bakılır; gönder, sil, satın al gibi düğmeler ve Ctrl+Enter / Shift+Delete her seferinde onaya gelir ("Tam otonom"da
+//! yalnızca para harcatan düğmeler ve hesap silme); parola alanlarına ve kart numarası yazılmaz; FerIDE'nin kendi
+//! penceresine (onay kartları) dokunulmaz. Ekran görüntüleri diske yazılmaz.
 //!
 //! Şimdilik Windows'ta (`imp`, `win`, `overlay`); diğer sistemlerde araç listelenmez.
 
@@ -41,7 +42,8 @@ pub fn spec() -> Value {
 Ayarlar…) ve pencereler arası işler. Önce look ile ekrana bak: ekran görüntüsü ve etkin pencerenin [numaralı] öğeleri gelir; tıklama ve \
 yazmada öğeye ref ile başvur (en güvenilir yol), öğe listede yoksa ekran görüntüsündeki x,y konumunu ver. Her işlemden sonra ekranın \
 yeni hali döner. FerIDE'nin kendi penceresi öndeyse önce focus ya da open_app ile hedef pencereye geç. Kullanıcıya bir şeyin nerede \
-olduğunu göstermek ya da öğretmek için show kullan (tıklamaz). Web siteleri için browser aracı daha iyidir. Parola alanlarına ve kart \
+olduğunu göstermek ya da öğretmek için show kullan (tıklamaz). Web sitelerindeki işler (arama, video açma, form…) için browser aracını \
+kullan; kullanıcının kendi tarayıcı penceresine (Chrome, Edge…) yalnızca kullanıcı özellikle isterse dokun. Parola alanlarına ve kart \
 numarası yazamazsın; giriş ve ödeme kullanıcıdadır.",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string",
@@ -199,6 +201,14 @@ pub fn parse_keys(keys: &str) -> Result<(Vec<String>, String), String> {
     Ok((mods, key.clone()))
 }
 
+/// Kullanıcının günlük web tarayıcısı mı? (`exe`: "chrome.exe" gibi program adı)
+pub fn is_web_browser(exe: &str) -> bool {
+    let e = exe.trim().to_lowercase();
+    let e = e.strip_suffix(".exe").unwrap_or(&e);
+    // "browser": Yandex Browser'ın program adı.
+    matches!(e, "chrome" | "msedge" | "firefox" | "brave" | "opera" | "vivaldi" | "chromium" | "arc" | "browser" | "librewolf" | "iexplore")
+}
+
 /// Tuş birleşimi kullanıcının o anki onayını gerektiriyor mu? (Mesaj gönderme, kalıcı silme.)
 pub fn sensitive_keys(mods: &[String], key: &str) -> Option<&'static str> {
     let has = |m: &str| mods.iter().any(|x| x == m);
@@ -237,6 +247,16 @@ mod tests {
         // Küçültme gerekmiyorsa boyut aynı kalır.
         let (_, w, h, scale) = downscale_bgra(&bgra, 4, 2, 1280, 800);
         assert_eq!((w, h, scale), (4, 2, 1.0));
+    }
+
+    #[test]
+    fn users_own_web_browsers_are_recognized() {
+        for n in ["chrome.exe", "CHROME.EXE", "msedge.exe", "firefox", " brave.exe ", "opera.exe", "vivaldi.exe"] {
+            assert!(is_web_browser(n), "{n}");
+        }
+        for n in ["", "notepad.exe", "feride.exe", "eso64.exe", "explorer.exe", "steamwebhelper.exe", "chromedriver.exe", "msedgewebview2.exe"] {
+            assert!(!is_web_browser(n), "{n}");
+        }
     }
 
     #[test]

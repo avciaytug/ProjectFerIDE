@@ -25,20 +25,23 @@ Windows, Linux ve macOS'ta aynı davranış.
   ekranda daire içine alıp açıklayabilir (öğretme). Ekranın üstündeki panelde ne yaptığı yazar; Esc'e iki kez basarak
   ya da paneldeki "Durdur" ile durdurursunuz; fareyi kullanırsanız ajan bekler. Ajan çalışırken yazmaya devam
   edebilirsiniz: mesajınız görevi durdurmadan bir sonraki adımda ajana öncelikli olarak iletilir. Her sohbette ilk kullanımda izin
-  istenir; gönder, sil, satın al gibi işlemler her seferinde onayınıza gelir; parola alanlarına yazmaz.
+  istenir; gönder, sil, satın al gibi işlemler onayınıza gelir ("Tam otonom" modunda yalnızca para harcatanlar sorulur);
+  parola alanlarına yazmaz. Web sitelerindeki işleri kendi tarayıcısında yapar, sizin tarayıcınıza siz istemedikçe
+  dokunmaz.
 - **Telegram'dan görev verme:** telefondaki Telegram'dan yazarak, sesli mesajla ya da fotoğrafla görev verirsiniz;
   ilerleme ve sonuç Telegram'a gelir, onay isteyen işlemleri oradaki düğmelerle onaylarsınız. Kendi botunuzu
   BotFather'da oluşturup Ayarlar → Telegram'da eşleştirirsiniz; yalnızca eşleştirilen hesaplar dinlenir, bilgisayarda
   dışarıya açık bağlantı noktası açılmaz.
 - **Zamanlanmış görevler:** "her sabah 9'da haberleri özetle", "her pazartesi rapor hazırla" gibi işleri Feride
   zamanı gelince kendiliğinden yapar (her gün, haftanın günleri, her ay, aralıklarla ya da bir kez). Ayarlar →
-  Zamanlanmış görevler'den ya da sohbetten (onayınızla) eklenir; sonuç bildirim ve istenirse Telegram ile gelir.
+  Zamanlanmış görevler'den ya da sohbetten ("Tam otonom" dışında onayınızla) eklenir; sonuç bildirim ve istenirse Telegram ile gelir.
   FerIDE açıkken çalışır; kapalıyken kaçırılan görev bir sonraki açılışta çalıştırılabilir.
 - **Güvenlik:** dört izin modu (Plan · Sor · Düzenlemelere izin ver · Tam otonom), yıkıcı komut engeli,
   korumalı yollar, istem enjeksiyonuna karşı güvenilmeyen içerik ayrımı, her değişiklik için geri alma noktası.
   SSH anahtarları, bulut kimlik bilgileri, `.env` ve parola dosyaları ajana her modda sorulmadan okutulmaz.
-  Tarayıcıda ajan şifre, kart ve doğrulama kodu yazamaz; ödeme, satın alma, gönderme gibi geri dönüşü olmayabilecek
-  işlemler her modda onayınıza gelir.
+  Tarayıcıda ajan şifre, kart ve doğrulama kodu yazamaz. Ödeme ve satın alma gibi para harcatan işlemler, banka
+  sitelerindeki onay düğmeleri ve hesap silme her modda onayınıza gelir; gönderme, silme ve indirme gibi öbür işlemler
+  "Tam otonom" dışındaki modlarda sorulur.
 - **Model Merkezi:** bellek-farkında başlatma planı (GPU / GPU+RAM / MoE uzmanları RAM'de / CPU), Hugging Face'ten
   devam ettirilebilir ve doğrulanmış indirme, görsel adaptörü (mmproj) eşleştirme. Kendi tahmin katmanı (MTP) olan
   modeller bu katmanla daha hızlı çalışır (ör. Qwen3.8 27B saniyede 11 yerine 16-25 token).

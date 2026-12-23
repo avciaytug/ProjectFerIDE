@@ -372,7 +372,7 @@ pub fn assess(ctx: &ToolCtx, name: &str, a: &Value) -> Assessment {
                 _ => format!("Zamanlanmış görev ({action}): {}", truncate_end(if s(a, "title").is_empty() { s(a, "id") } else { s(a, "title") }, 120)),
             };
             if action != "list" {
-                // Plan modunda engellenir; diğer modlarda araç her seferinde kendisi sorar (bkz. schedule::confirm).
+                // Plan modunda engellenir; "Tam otonom" dışındaki modlarda araç kendisi sorar (bkz. schedule::confirm).
                 asm.risk = Risk::Write;
                 asm.self_confirm = true;
             }
