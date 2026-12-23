@@ -109,14 +109,13 @@ export function voicing(frame, rate, prev) {
   return { v: best, st: { buf: cur, last } };
 }
 
-/** Float32 parçaları 16 kHz mono 16-bit WAV'a çevirir; kısık kayıtları duyulur düzeye getirir. */
-export function encodeWav(chunks, srcRate, dstRate = 16000) {
+/** Parçaları tek kayıtta toplar; kalan DC'yi çıkarır, tepe düzeyini ~-3 dBFS'e getirir (en fazla 30 kat: gürültü aşırı büyümesin). */
+function leveled(chunks) {
   let total = 0;
   for (const c of chunks) total += c.length;
   const src = new Float32Array(total);
   let off = 0;
   for (const c of chunks) { src.set(c, off); off += c.length; }
-  // Kalan DC'yi çıkar ve tepe düzeyini ~-3 dBFS'e getir (en fazla 30 kat; gürültüyü aşırı büyütmemek için).
   let mean = 0;
   for (let i = 0; i < src.length; i++) mean += src[i];
   mean /= Math.max(1, src.length);
@@ -124,6 +123,18 @@ export function encodeWav(chunks, srcRate, dstRate = 16000) {
   for (let i = 0; i < src.length; i++) { src[i] -= mean; const a = Math.abs(src[i]); if (a > peak) peak = a; }
   const gain = peak > 1e-4 ? Math.min(30, 0.7 / peak) : 1;
   if (gain > 1.05 || gain < 0.95) for (let i = 0; i < src.length; i++) src[i] *= gain;
+  return src;
+}
+
+/** Kayıtları aralarına `gapMs` sessizlik koyup birleştirir. Her biri ayrı ayrı düzeylenir: kısık söylenen, yükseğin yanında kaybolmaz. */
+export function joinClips(clips, rate, gapMs) {
+  const gap = new Float32Array(Math.round((rate * gapMs) / 1000));
+  return clips.flatMap((c, i) => (i ? [gap, leveled(c)] : [leveled(c)]));
+}
+
+/** Float32 parçaları 16 kHz mono 16-bit WAV'a çevirir; kısık kayıtları duyulur düzeye getirir. */
+export function encodeWav(chunks, srcRate, dstRate = 16000) {
+  const src = leveled(chunks);
   // Kutu filtresiyle yeniden örnekleme (örtüşmeyi azaltır; konuşma için yeterli).
   const ratio = srcRate / dstRate;
   const outLen = Math.floor(src.length / ratio);

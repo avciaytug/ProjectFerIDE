@@ -738,8 +738,9 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             if p["info"] == true {
                 let who = async {
                     use feride_core::voice::Purpose;
-                    // Ara denetimde ve "dur" aranırken kimin söylediği önemsizdir.
-                    if matches!(purpose, Purpose::Check | Purpose::Word) { None } else { who_speaks(core, audio).await }
+                    // Ara denetimde ve "dur" aranırken kimin söylediği önemsizdir; sırada bekleyen sözde ise zaten bilinir.
+                    let skip = p["who"] == false || matches!(purpose, Purpose::Check | Purpose::Word);
+                    if skip { None } else { who_speaks(core, audio).await }
                 };
                 let (text, who) = tokio::join!(text, who);
                 serde_json::to_value(feride_core::voice::Transcript { who, ..text? })?
