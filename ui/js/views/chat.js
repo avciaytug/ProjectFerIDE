@@ -1009,7 +1009,7 @@ export async function withdrawLast(turn) {
   removeAfter(old);
   old.remove();
   setRunning(false);
-  if (r.empty) { newChat(); Sessions.refresh(); }
+  if (r.empty) newChat(); // o mesajla açılan sohbet boş kaldı ve silindi
   return true;
 }
 

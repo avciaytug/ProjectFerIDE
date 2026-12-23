@@ -38,6 +38,20 @@ pub enum ApprovalAnswer {
     Deny(Option<String>),
 }
 
+/// Görev sürerken gelen ek talimat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Steer {
+    pub text: String,
+    /// Bkz. [`StartOptions::aside`].
+    pub aside: bool,
+}
+
+impl From<String> for Steer {
+    fn from(text: String) -> Self {
+        Self { text, aside: false }
+    }
+}
+
 pub struct Run {
     pub session_id: String,
     pub cancel: CancellationToken,
@@ -56,7 +70,7 @@ pub struct Run {
     /// kesilmez, henüz bildirilmemiş bir onay ise beklemeyi hemen bitirir.
     pub reported: Mutex<HashSet<String>>,
     /// Görev sürerken kullanıcının yazdıkları (yönlendirme): bir sonraki adımda modele öncelikli olarak verilir.
-    pub steer: Mutex<Vec<String>>,
+    pub steer: Mutex<Vec<Steer>>,
     /// Tur bitti ve `done` olayı yayınlandı.
     pub ended: CancellationToken,
 }
@@ -80,6 +94,9 @@ pub struct StartOptions {
     pub text: String,
     pub images: Vec<String>,
     pub voice: bool,
+    /// Canlı sohbette söylendi ama kullanıcı odadaki başka birine söylemiş olabilir: model kendisine söylenmediyse yanıt
+    /// vermez (bkz. `context::ASIDE_MARK`).
+    pub aside: bool,
     /// Kullanıcı mesajı FerIDE penceresinde yazdı (Telegram, zamanlanmış görev ya da başka bir istemci değil).
     pub typed: bool,
     /// Yeni oturumun çalışma klasörü (verilmezse FerIDE'de seçili çalışma alanı). Var olan oturumda kullanılmaz.
@@ -244,9 +261,8 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
     }
     let core2 = Arc::clone(core);
     let sid = session_id.clone();
-    let (text, images, info) = (o.text, o.images, o.info);
     tokio::spawn(async move {
-        let res = run_turn(&core2, &run, text, images, info, turn).await;
+        let res = run_turn(&core2, &run, Said { text: o.text, images: o.images, aside: o.aside, info: o.info }, turn).await;
         let (reason, error) = match res {
             Ok(r) => (r, None),
             Err(e) => ("error".to_string(), Some(e.to_string())),
@@ -266,10 +282,13 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
             core2.flights.voice_run_ended(&sid);
         }
         // Görev biterken yazılıp ajana ulaşamayan ek talimatlar arayüze geri verilir.
-        let unsent: Vec<String> = std::mem::take(&mut *run.steer.lock().unwrap());
+        let unsent = std::mem::take(&mut *run.steer.lock().unwrap());
+        let unsent_aside = !unsent.is_empty() && unsent.iter().all(|s| s.aside);
+        let unsent: Vec<String> = unsent.into_iter().map(|s| s.text).collect();
         let usage = if usage.steps > 0 { serde_json::to_value(&usage).ok() } else { None };
         emit(&core2, &sid, "done", json!({
-            "reason": reason, "error": error, "seconds": seconds, "usage": usage, "voice": run.voice, "unsent": unsent
+            "reason": reason, "error": error, "seconds": seconds, "usage": usage, "voice": run.voice, "unsent": unsent,
+            "unsent_aside": unsent_aside
         }));
         run.ended.cancel();
     });
@@ -306,6 +325,22 @@ pub async fn withdraw(core: &Core, session_id: &str, turn: u32) -> anyhow::Resul
         Some(m) => Withdraw::Gone(m["info"].as_str().map(String::from)),
         None => Withdraw::Kept,
     })
+}
+
+/// Son mesaj Feride'ye söylenmemişti: yanıtıyla birlikte sohbetten çıkar. O mesajla açılan sohbet boş kalırsa silinir.
+/// Dönüş: mesaj çıktı mı, sohbet silindi mi.
+pub async fn take_back(core: &Core, session_id: &str, turn: u32) -> anyhow::Result<(bool, bool)> {
+    let Withdraw::Gone(info) = withdraw(core, session_id, turn).await? else { return Ok((false, false)) };
+    if core.sessions.messages(session_id)?.is_empty() {
+        core.sessions.delete(session_id, &core.paths.trash())?;
+        return Ok((true, true));
+    }
+    // FerIDE'nin o mesaja eklediği bilgi (yeni gün, değişen talimat) sonraki mesajla gider.
+    if let (Some(info), Some(mut kept)) = (info, core.sessions.prompt(session_id)) {
+        kept.tell_again(info);
+        core.sessions.save_prompt(session_id, &kept)?;
+    }
+    Ok((true, false))
 }
 
 /// Sohbette yanıt bekleyen onay kartları (yalnızca ajan çalışıyorsa).
@@ -374,7 +409,16 @@ fn user_message(text: &str, images: &[String]) -> Value {
     json!({"role": "user", "content": parts})
 }
 
-async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<String>, carried: Option<String>, turn: u32) -> anyhow::Result<String> {
+/// Turu başlatan mesaj (bkz. [`StartOptions`]).
+struct Said {
+    text: String,
+    images: Vec<String>,
+    aside: bool,
+    info: Option<String>,
+}
+
+async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, said: Said, turn: u32) -> anyhow::Result<String> {
+    let Said { text, images, aside, info: carried } = said;
     let sid = run.session_id.clone();
     let settings = core.settings();
     let meta = core.sessions.meta(&sid)?;
@@ -393,6 +437,9 @@ async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, text: String, images: Vec<St
     let mut saved_umsg = user_message(&text, &images);
     if run.voice {
         saved_umsg["voice"] = json!(true);
+    }
+    if aside {
+        saved_umsg["aside"] = json!(true);
     }
     // İlgili hafıza kayıtları sistem istemine değil ilk mesaja girer: istem kullanıcı yazmadan önce okunabilsin.
     let related = title_needed.then(|| prompt::related_memories(core, &text, Some(&meta.created_at))).flatten();
@@ -904,13 +951,16 @@ async fn make_room(
 /// Ana ajanda üretilen her mesaj oturuma eklenir.
 /// Görev sürerken kullanıcının yazdıkları: oturuma kaydedilir ve modele öncelikli bir kullanıcı mesajı olarak verilir.
 fn take_steer(ctx: &ToolCtx, messages: &mut Vec<Value>) -> anyhow::Result<()> {
-    let texts: Vec<String> = std::mem::take(&mut *ctx.run.steer.lock().unwrap());
+    let texts = std::mem::take(&mut *ctx.run.steer.lock().unwrap());
     for t in &texts {
         // Dosyaya işaretiyle yazılır; modele giden not (context::STEER_NOTE) sonraki turlarda da aynen eklenir.
-        let row = json!({"role": "user", "content": t, "steer": true});
+        let mut row = json!({"role": "user", "content": t.text, "steer": true});
+        if t.aside {
+            row["aside"] = json!(true);
+        }
         ctx.core.sessions.append(&ctx.session_id, &row)?;
         context::push_user(messages, context::model_message(&row));
-        emit(&ctx.core, &ctx.session_id, "steer", json!({"text": t}));
+        emit(&ctx.core, &ctx.session_id, "steer", json!({"text": t.text}));
     }
     if !texts.is_empty() {
         let _ = ctx.core.sessions.touch(&ctx.session_id, |m| m.message_count += texts.len());

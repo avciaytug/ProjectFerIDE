@@ -64,17 +64,26 @@ pub struct Kept {
     key: String,
     /// Modelin bildiği bölümler: istemdekiler ve sonradan bildirilenler.
     told: Vec<Section>,
+    /// Bildirildiği mesaj geri alındı: sonraki mesajla yeniden bildirilir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    untold: Option<String>,
 }
 
 impl Kept {
     pub fn new(p: &Prompt, key: String) -> Self {
-        Self { system: p.text(), fixed: p.fixed_len(), key, told: p.sections().cloned().collect() }
+        Self { system: p.text(), fixed: p.fixed_len(), key, told: p.sections().cloned().collect(), untold: None }
+    }
+
+    /// Bildirim taşıyan mesaj sohbetten çıktı (bkz. `agent::take_back`).
+    pub fn tell_again(&mut self, news: String) {
+        self.untold = Some(news);
     }
 
     /// Süren bir sohbetin istemi: saklanan hâlâ geçerliyse o ve modele bildirilecek değişiklikler, değilse yenisi.
     /// `history`: sohbetin geçmişi (karakter); bildirim ondan uzunsa istemi yenilemek daha ucuzdur.
     pub fn resolve(stored: Option<Kept>, fresh: &Prompt, key: String, history: usize) -> (Self, Option<String>) {
         let Some(mut kept) = stored.filter(|k| k.key == key) else { return (Self::new(fresh, key), None) };
+        let untold = kept.untold.take();
         let now: Vec<Section> = fresh.sections().cloned().collect();
         let old = |s: &Section| kept.told.iter().find(|t| t.name == s.name);
         // Hafıza sohbet başladıktan sonra değişmez; silinen bir kayıt bildirilecek bir şey değildir.
@@ -83,13 +92,14 @@ impl Kept {
             news.push_str(&format!("Artık geçerli değil: {}.\n", t.name));
         }
         if news.is_empty() {
-            return (kept, None);
+            return (kept, untold);
         }
         if news.len() > history {
             return (Self::new(fresh, key), None);
         }
         kept.told = now;
-        (kept, Some(format!("Talimatlarının şu bölümleri değişti; bundan sonra bunlar geçerli:\n\n{}", news.trim_end())))
+        let news = format!("Talimatlarının şu bölümleri değişti; bundan sonra bunlar geçerli:\n\n{}", news.trim_end());
+        (kept, Some(untold.into_iter().chain([news]).collect::<Vec<_>>().join("\n\n")))
     }
 }
 
@@ -207,6 +217,17 @@ pub fn build(inp: &PromptInput) -> Prompt {
             mark = super::context::VOICE_MARK.trim_end()
         );
         section(&mut fixed, "Sesli sohbet", text);
+        let voice = inp.core.settings().voice;
+        if voice.only_me && voice.addressee {
+            let text = format!(
+                "# KİME SÖYLENDİ\nBaşında \"{mark}\" olan sözü kullanıcı odadaki başka birine söylemiş olabilir. Söz sana değil de \
+                 ona söylenmiş görünüyorsa hiçbir araç kullanma, yalnızca \"{no}\" yaz: yanıtın okunmaz. Bilgi, iş ya da yardım \
+                 istiyorsa, seninle süren konuyu sürdürüyorsa ya da emin değilsen her zamanki gibi yanıt ver.\n\n",
+                mark = super::context::ASIDE_MARK.trim_end(),
+                no = super::context::NOT_MINE
+            );
+            section(&mut fixed, "Kime söylendi", text);
+        }
         if let Some(expert) = inp.core.expert_model() {
             let text = format!(
                 "# ORKESTRATÖR VE UZMAN\nSen orkestratörsün: günlük sohbet, toplantı ve karar notları, kararları yapılacaklar \
@@ -290,6 +311,12 @@ mod tests {
         assert_eq!(Kept::resolve(Some(k2.clone()), &day2, "m1".into(), 9000).1, None);
         let off = prompt(&[("Temel ilkeler", "ilkeler"), ("Skill'ler", "- pdf\n- docx")], &[("Tarih", "Bugün Çarşamba.")]);
         assert!(Kept::resolve(Some(k2.clone()), &off, "m1".into(), 9000).1.unwrap().contains("Artık geçerli değil: Plan modu."));
+        // Bildirimi taşıyan mesaj geri alındı: sonraki mesajla (varsa yeni değişikliklerle birlikte) bir daha bildirilir.
+        let mut k3 = k2.clone();
+        k3.tell_again("Bugün Çarşamba.".into());
+        assert_eq!(Kept::resolve(Some(k3.clone()), &day2, "m1".into(), 9000), (k2.clone(), Some("Bugün Çarşamba.".into())));
+        let both = Kept::resolve(Some(k3), &off, "m1".into(), 9000).1.unwrap();
+        assert!(both.starts_with("Bugün Çarşamba.\n\nTalimatlarının") && both.contains("Plan modu"), "{both}");
         // Model ya da araçlar değişti, kayıt yok, geçmiş bildirimden kısa: istem yenilenir.
         for (stored, key, history) in [(Some(k.clone()), "m2", 9000), (None, "m1", 9000), (Some(k), "m1", 10)] {
             assert_eq!(Kept::resolve(stored, &day2, key.into(), history), (Kept::new(&day2, key.into()), None));

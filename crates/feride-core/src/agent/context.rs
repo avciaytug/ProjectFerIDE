@@ -151,8 +151,14 @@ pub fn elide_browser(messages: &mut [Value]) {
 
 /// Sesli söylenen kullanıcı mesajının modele giden başı (bkz. sistem isteminin "SESLİ SOHBET" bölümü).
 pub const VOICE_MARK: &str = "[sesli] ";
+/// Canlı sohbet açıkken söylenen ama odadaki başka birine söylenmiş olabilecek sözün başı (kayıtta `aside`).
+pub const ASIDE_MARK: &str = "[sesli, belki sana değil] ";
+/// Söz kendisine söylenmediyse modelin yazacağı tek şey (arayüz: `voicecmd.js`, `notForHer`).
+pub const NOT_MINE: &str = "[bana değil]";
 /// Görev sürerken gelen kullanıcı mesajının modele giden sonu.
 pub const STEER_NOTE: &str = "\n\n(Bunu görev sürerken yazdım; önceliklidir. Yaptığın işi buna göre değiştir, gerekirse durdur.)";
+/// Görev sürerken söylenen ama başkasına söylenmiş olabilecek sözün sonu.
+pub const STEER_ASIDE: &str = "\n\n(Bu söz görev sürerken duyuldu. Sana söylenmediyse yok say ve yaptığın işe devam et.)";
 
 /// FerIDE'nin bir kullanıcı mesajının başına eklediği bilginin (kayıttaki `info`) sınırları.
 const INFO_HEAD: &str = "[FerIDE bilgisi]\n";
@@ -164,16 +170,21 @@ fn own_words(text: &str) -> &str {
 }
 
 /// Sohbet dosyasındaki bir kaydın modele giden biçimi. Dosyada yalnızca işaretler tutulur (`voice`: sesli söylendi,
-/// `steer`: görev sürerken geldi, `info`: FerIDE'nin eklediği bilgi); modele hem görev sırasında hem sonraki turlarda bu işlevin kurduğu aynı metin gider.
+/// `aside`: belki başkasına söylendi, `steer`: görev sürerken geldi, `info`: FerIDE'nin eklediği bilgi); modele hem görev sırasında hem sonraki turlarda bu işlevin kurduğu aynı metin gider.
 /// Böylece istem turdan tura yalnızca sonuna eklenerek büyür ve yerel sunucunun önbelleği (KV) geçerli kalır; metin
 /// değişseydi model sohbetin o noktadan sonrasını her turda baştan işlerdi. Arayüze özel alanlar atılır.
 pub fn model_message(m: &Value) -> Value {
     let mut out = m.clone();
-    let (voice, steer, info) = (m["voice"] == true, m["steer"] == true, m["info"].as_str());
-    if m["role"] == "user" && (voice || steer || info.is_some()) {
+    let (voice, aside, steer, info) = (m["voice"] == true, m["aside"] == true, m["steer"] == true, m["info"].as_str());
+    if m["role"] == "user" && (voice || aside || steer || info.is_some()) {
         let info = info.map(|i| format!("{INFO_HEAD}{i}{INFO_TAIL}")).unwrap_or_default();
-        let head = format!("{info}{}", if voice { VOICE_MARK } else { "" });
-        let tail = if steer { STEER_NOTE } else { "" };
+        let mark = if aside { ASIDE_MARK } else if voice { VOICE_MARK } else { "" };
+        let head = format!("{info}{mark}");
+        let tail = match (steer, aside) {
+            (false, _) => "",
+            (true, false) => STEER_NOTE,
+            (true, true) => STEER_ASIDE,
+        };
         out["content"] = match &m["content"] {
             Value::Array(parts) => {
                 let mut parts = parts.clone();
@@ -191,7 +202,7 @@ pub fn model_message(m: &Value) -> Value {
         };
     }
     if let Some(o) = out.as_object_mut() {
-        for k in ["reasoning", "usage", "voice", "auto", "steer", "info"] {
+        for k in ["reasoning", "usage", "voice", "aside", "auto", "steer", "info"] {
             o.remove(k);
         }
     }
@@ -981,6 +992,11 @@ mod tests {
         assert_eq!(both["content"], format!("[sesli] dur{STEER_NOTE}"));
         let img = model_message(&json!({"role": "user", "voice": true, "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}));
         assert_eq!(img["content"][0], json!({"type": "text", "text": "[sesli]"}));
+        // Odadaki başka birine söylenmiş olabilecek söz.
+        let aside = model_message(&json!({"role": "user", "content": "geliyorum", "voice": true, "aside": true}));
+        assert_eq!(aside, json!({"role": "user", "content": "[sesli, belki sana değil] geliyorum"}));
+        let aside = model_message(&json!({"role": "user", "content": "geliyorum", "steer": true, "aside": true}));
+        assert_eq!(aside, json!({"role": "user", "content": format!("[sesli, belki sana değil] geliyorum{STEER_ASIDE}")}));
         // Asistan ve araç mesajlarına işaret eklenmez; arayüz alanları atılır.
         let a = model_message(&json!({"role": "assistant", "content": "x", "voice": true, "reasoning": "d"}));
         assert_eq!(a, json!({"role": "assistant", "content": "x"}));

@@ -507,6 +507,7 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
                     text,
                     images,
                     voice,
+                    aside: p["aside"].as_bool().unwrap_or(false),
                     typed: origin.is_none(),
                     workspace,
                     origin,
@@ -514,6 +515,16 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
                 },
             )?;
             json!({"session": sid, "turn": turn, "amended": amended})
+        }
+        // Canlı sohbet: son söz (tur `turn`) Feride'ye söylenmemiş; sohbetten çıkar.
+        "chat.withdraw" => {
+            let turn = p["turn"].as_u64().ok_or_else(|| anyhow!("turn eksik"))? as u32;
+            let id = p_str(&p, "session")?;
+            let (gone, empty) = agent::take_back(core, id, turn).await?;
+            if empty {
+                forget_read(core, id);
+            }
+            json!({"gone": gone, "empty": empty})
         }
         // Kısa görev raporu (MCP köprüsü): `wait_secs` > 0 ise tur bitene, yeni bir onay isteği çıkana ya da süre
         // dolana kadar bekler. Dönüş: rapor, istemciye gidecek metin ve beklemenin neden bittiği.
@@ -568,21 +579,14 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             // Görev listesi kilitliyken eklenir: biten görev listeden çıktıktan sonra kalanları toplar, mesaj kaybolmaz.
             let runs = core.runs.lock().unwrap();
             let run = runs.get(sid).ok_or_else(|| anyhow::anyhow!("Bu sohbette çalışan bir görev yok."))?;
-            run.steer.lock().unwrap().push(text);
+            run.steer.lock().unwrap().push(agent::Steer { text, aside: p["aside"].as_bool().unwrap_or(false) });
             json!(true)
         }
         "chat.delete" => {
             let id = p_str(&p, "id")?;
             agent::stop(core, id);
             core.sessions.delete(id, &core.paths.trash())?;
-            // Modelin sakladığı okunmuş hali de silinir (yuva meşgulse beklenir; kullanıcı beklemez).
-            let (keeper, root, id) = (core.llama.keeper(), feride_core::kv::root(&core.paths), id.to_string());
-            tokio::spawn(async move {
-                if let Some(k) = keeper {
-                    k.forget(&id).await;
-                }
-                feride_core::kv::forget(&root, &id);
-            });
+            forget_read(core, id);
             json!(true)
         }
         "chat.rename" => serde_json::to_value(core.sessions.touch(p_str(&p, "id")?, |m| {
@@ -794,6 +798,17 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
 
         other => bail!("bilinmeyen yöntem: {other}"),
     })
+}
+
+/// Silinen sohbetin modelde saklı okunmuş hali de silinir (yuva meşgulse beklenir; kullanıcı beklemez).
+fn forget_read(core: &feride_core::Core, id: &str) {
+    let (keeper, root, id) = (core.llama.keeper(), feride_core::kv::root(&core.paths), id.to_string());
+    tokio::spawn(async move {
+        if let Some(k) = keeper {
+            k.forget(&id).await;
+        }
+        feride_core::kv::forget(&root, &id);
+    });
 }
 
 fn start_request(p: &Value, s: &feride_core::config::Settings) -> Result<StartRequest> {

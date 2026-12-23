@@ -369,6 +369,11 @@ pub struct VoiceSettings {
     /// Her yerden çağırma kısayolu (Ctrl+Alt+Boşluk; doluysa Windows+Alt+Boşluk ya da Ctrl+Shift+Alt+F): hangi
     /// uygulamadaysanız Feride'yi dinlemeye geçirir.
     pub summon_hotkey: bool,
+    /// Canlı sohbette yalnızca bu cihazda sesini tanıtan kişi dinlenir (bkz. `speaker`): başkasının sözü mesaj olmaz ama
+    /// ekranda kalır. Ses tanıtılmadıysa etkisizdir.
+    pub only_me: bool,
+    /// `only_me` açıkken sesini tanıtan kişinin odadaki başka birine söylediği söze yanıt verilmez.
+    pub addressee: bool,
 }
 
 impl Default for VoiceSettings {
@@ -381,6 +386,8 @@ impl Default for VoiceSettings {
             stt_quality: "auto".into(),
             wake_word: false,
             summon_hotkey: true,
+            only_me: false,
+            addressee: true,
         }
     }
 }

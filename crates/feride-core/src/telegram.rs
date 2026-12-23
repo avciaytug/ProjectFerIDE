@@ -1127,7 +1127,7 @@ async fn on_text(core: &Arc<Core>, api: &Api, chat: i64, text: String, images: V
                 return;
             }
             if images.is_empty() {
-                run.steer.lock().unwrap().push(text);
+                run.steer.lock().unwrap().push(text.into());
                 reply(api, chat, "📝 Ek talimat olarak ilettim; ajan bir sonraki adımda görecek.").await;
                 return;
             }
