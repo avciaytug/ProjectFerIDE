@@ -1,5 +1,83 @@
 # Sürüm notları
 
+## v5.4.36 beta — Sesli sohbet duyuyor ve bekletmiyor, sohbet geçmişi saniyeler içinde hazır
+
+**Sesli sohbet**
+
+- Feride söyleneni duymuyor ya da yanıtsız bırakıyordu. Bulunan nedenler giderildi:
+  - Konuşma tanıma programının yerine konmuş bir ses süzgeci sözlerin çoğunu atıyor ve belleği dolduruyordu. FerIDE
+    Windows'ta artık yalnızca kendi özgün programını çalıştırıyor; yerine konan dosyayı silmiyor.
+  - Söz yazıya çevrilirken söylenenler kayboluyordu. Mikrofon artık o sırada da dinliyor.
+  - Çöken bir ses motoru FerIDE yeniden açılana kadar kapalı kalıyordu. Artık kendiliğinden yeniden açılıyor.
+  - Feride konuşurken söylenen kısa "dur" ve "sus" duyulmuyordu. Artık duyuluyor ve yaklaşık yarım saniyede susuyor.
+  - "Evet", "dur", "iptal" gibi tek sözcükler gürültü sanılıp sessizce atılabiliyordu. Denemelerde kayıp yakından
+    söylenince %3'ten sıfıra, kısık sesle söylenince %17'den %6'ya indi.
+  - Onay sorusuna "evet" ya da "hayır" dendikten sonra işin sonucu seslendirilmiyordu.
+- Canlı sohbet açılır açılmaz konuşabilirsiniz: ses motorları yüklenirken söylediğiniz ilk söz de yanıtlanıyor.
+- Uzun sessizlik yok: internette arama gibi işlerde başlarken, 20 saniye sonra ve iş daha da uzarsa kısa bilgi veriyor.
+- Bir gürültü sözünü kestiyse Feride kaldığı cümleden sürdürüyor. Hoparlörden gelen kendi sesini sizin sözünüz sanmıyor.
+- Duyduğu ama anlayamadığı sözü bildiriyor: ekranda hemen, art arda olursa sesli.
+- Klavye, kapı ve kâğıt sesinden uydurulan "İzlediğiniz için teşekkür ederim." gibi cümleler sizin sözünüz sanılıp
+  Feride'ye gönderilmiyor.
+- İzin yalnızca açık bir "evet"le veriliyor; "tamam ama önce…" ya da "olur mu?" izin sayılmıyor, yeniden soruluyor.
+- Ekran kartı modelle meşgulken konuşma tanıma işlemciye geçiyor; üst üste binen çeviriler birbirini yavaşlatmıyor.
+- "Hey Feride" açıkken mikrofon bağlantısı koparsa (uyku, kulaklık) dinleme kendiliğinden yeniden başlıyor.
+
+**Sohbet geçmişi**
+
+- Her yeni sohbetin başında modele okutulan sabit metin kısaldı (59 MCP aracı bağlıyken yaklaşık 20.200 token'dan
+  7.050'ye) ve yalnızca bir kez okunuyor. Sonraki sohbetler ve FerIDE'nin sonraki açılışları onu diskten hazır alıyor.
+- Modelin okuduğu sohbet diskte saklanıyor. Başka bir sohbete geçip dönünce, araya başka bir iş girince, bağlam
+  büyütülünce ya da FerIDE kapanıp açılınca geçmiş baştan okunmuyor. Denemede uzun bir sohbet, FerIDE yeniden açılıp
+  model yüklendikten sonra 3,5 saniyede yanıt vermeye başladı; önceden dakikalar sürebiliyordu.
+- Okunmuş hali saklı olmayan çok uzun sohbetlerde (ör. önceki sürümlerden kalanlar) eski kısım baştan okunmuyor; yerine
+  modele kısa bir dökümü veriliyor. Yazışmanın tamamı ekranda ve diskte duruyor, Feride gerekince içinde arıyor.
+- Yeni bir gün, eklenen bir skill ya da değişen proje talimatı artık bütün geçmişi baştan okutmuyor; sıradaki mesajla
+  bildiriliyor.
+- Model yüklenince, canlı sohbet açılınca ve siz yazmaya başlayınca sohbet önceden hazırlanıyor.
+- Sesli sohbetten sonra başka bir sohbete yazdığınız mesaj artık 45 saniye beklemiyor.
+- Uzun sohbetler ekranda parça parça açılıyor ve her yanıttan sonra baştan çizilmiyor. Önceden büyük sohbetlerde ekran
+  donuyor, o sırada mikrofon da duymuyordu.
+
+**Güvenlik**
+
+- Model ve ses sunucuları her açılışta değişen gizli bir anahtar istiyor. Bu bilgisayardaki başka programlar ya da açık
+  bir web sayfası onları kullanamıyor.
+- Ajan FerIDE'nin kendi program ve ayar dosyalarını hiçbir modda değiştiremiyor. Okuyabiliyor, çalıştırabiliyor ve
+  çalışma klasöründeki bir kopyayla deneme yapabiliyor.
+- Kullanıcı klasörünün tamamını silen komutlar hiçbir modda çalışmıyor.
+- MCP araçlarına verilen dosya yolları da parola ve anahtar dosyası kurallarına uyuyor.
+
+**Kararlılık**
+
+- Ayar dosyasındaki tek bir bozuk değer artık bütün ayarları sıfırlamıyor.
+- Yarım kalmış bir satır (elektrik kesintisi, çökme) sohbetin ardından gelen mesajı da götürmüyor.
+- Kapanan MCP sunucusu gerekince yeniden başlatılıyor.
+- Büyük klasörlerde arama "durdur" deyince hemen bitiyor, en çok 60 saniye sürüyor.
+- Arama sitesi robot denetimi gösterdiğinde Feride yedek aramayı kullanıyor. O da sonuç vermezse bunu açıkça söylüyor ve
+  ilgili siteyi doğrudan açmayı deniyor.
+- FerIDE kapanırken pencere hemen kayboluyor, sohbetin saklanması arkada bitiyor. Bu sırada yeniden açarsanız bekliyor.
+- Büyük fotoğraflar eklenirken küçültülüyor. Aynı saniyede silinen aynı adlı dosyalar çöpte birbirini ezmiyor.
+
+**Geliştirme**
+
+- `kv`: `Keeper` llama-server'ın `/slots` kaydetme/yükleme uçlarıyla iki tür durum saklar: istemin ortak başı (`temel-*`)
+  ve sohbetler (`s-*`). `Trail` hangi durumun hangi isteğe yaradığını söyler. Her sorunda metin baştan okunur.
+- `agent::prompt`: istem bölümlerden kurulur (`Prompt { fixed, own }`), sohbet boyunca değişmez (`Kept`, `prompt.json`);
+  değişiklikler mesajdaki `info` alanıyla `[FerIDE bilgisi]` olarak gider. `context::shorten`: modele danışmadan kısaltma.
+- `mcp::specs`: tanımları uzun olan MCP araçları tek bir `mcp` aracıyla sunulur; `McpManager::resolve` çağrıyı asıl araca
+  çevirir, izin ve ekran asıl aracı görür.
+- `llama`: `LLAMA_API_KEY`, `--cors-origins localhost`, `--slot-save-path`. `voice`: `genuine_server`, `Purpose`,
+  `watch_exit`, kısa kayıtlarda ayrı ipucu. `deps`: değiştirilmiş konuşma sunucusunun yerine özgünü indirilir.
+- `voice::clean_transcript`: uydurma cümleler aksansız, küçük harfli ve bütün cümle olarak karşılaştırılıyor ("İ" ile
+  başlayanlar kaçıyordu, "altyazı ekle" gibi gerçek sözler ise eksiliyordu). `live.js`: `VOICED`, `SOFT`, `MIN_SPEECH_MS`.
+- `permissions::changes_own_files`; `tools`: ağ ve MCP çağrıları iptal edilebilir, dosya taramaları ayrı iş parçacığında.
+- `sessions::page`, `chat.load {last, before}`, `chat.info`, `chat.image`; `voice.released`.
+- `util::write_durable`, `Settings::salvage`.
+- Her onay sorusu ve yanıtın geldiği yer (ekran, ses, Telegram) günlüğe yazılıyor (`answer_approval`).
+- `FERIDE_TEST_WINDOW=offscreen` gerçekten ekran dışında açıyor; önceden deneme penceresi ekranda görünüyordu.
+- `scripts/voicecmd_test.mjs`: onay yanıtları, yankı ve uzatılmış "duuur" için yeni denemeler.
+
 ## v5.4.35 beta — YouTube'da video açma ve "Tam otonom" modunda izin sorulmaması
 
 **Tarayıcıda video ve sayfa açma**

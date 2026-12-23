@@ -438,6 +438,7 @@ pub fn step_summary(name: &str, args: &Value, ws: Option<&Path>) -> String {
         "spawn_agent" => format!("alt ajan: {}", s("task").lines().next().unwrap_or("")),
         "uzmana_danis" => format!("uzman: {}", s("gorev").lines().next().unwrap_or("")),
         "todo_write" => "yapılacaklar listesi".to_string(),
+        "mcp" => format!("mcp {}", s("tool")),
         other => other.to_string(),
     };
     truncate_end(text.trim(), 90)

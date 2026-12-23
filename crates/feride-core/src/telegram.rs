@@ -1183,7 +1183,7 @@ async fn on_callback(core: &Arc<Core>, api: &Api, cb: &Value) {
                 .is_some_and(|a| a.session == sid && a.msgs.iter().any(|(c, _)| Some(*c) == chat));
             if known {
                 let a = if yes { ApprovalAnswer::Allow } else { ApprovalAnswer::Deny(Some("Kullanıcı Telegram'dan reddetti.".into())) };
-                if agent::answer_approval(core, sid, aid, a) {
+                if agent::answer_approval(core, sid, aid, a, "Telegram") {
                     answer = if yes { "İzin verildi" } else { "Reddedildi" };
                 }
             }

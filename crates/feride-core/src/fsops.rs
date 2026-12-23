@@ -156,7 +156,11 @@ pub fn rename(from: &Path, to: &Path) -> anyhow::Result<()> {
 pub fn trash(path: &Path, trash_dir: &Path) -> anyhow::Result<PathBuf> {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dosya".into());
-    let dest = trash_dir.join(format!("{stamp}-{name}"));
+    // Aynı saniyede silinen aynı adlı dosyalar birbirinin üzerine yazılmasın.
+    let dest = (0..)
+        .map(|n| trash_dir.join(if n == 0 { format!("{stamp}-{name}") } else { format!("{stamp}-{n}-{name}") }))
+        .find(|d| !os_path(d).exists())
+        .unwrap_or_default();
     std::fs::create_dir_all(trash_dir)?;
     // Ham yol: "nul" gibi aygıt adlı dosyalar da taşınabilsin.
     let (src, dst) = (os_path(path), os_path(&dest));
@@ -196,17 +200,23 @@ pub struct SearchHit {
     pub text: String,
 }
 
-/// Çalışma alanında metin/regex arama (.gitignore'a uyar).
-pub fn search(root: &Path, query: &str, regex: bool, case_sensitive: bool, include: Option<&str>, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
-    let pat = if regex { query.to_string() } else { regex::escape(query) };
-    let re = regex::RegexBuilder::new(&pat).case_insensitive(!case_sensitive).size_limit(1 << 22).build()?;
+/// Klasörde düzenli ifadeyle arama (.gitignore'a uyar). `stop` doğru dönünce o ana kadar bulunanlarla biter.
+pub fn search(
+    root: &Path,
+    pattern: &str,
+    case_sensitive: bool,
+    include: Option<&str>,
+    limit: usize,
+    stop: &dyn Fn() -> bool,
+) -> anyhow::Result<Vec<SearchHit>> {
+    let re = regex::RegexBuilder::new(pattern).case_insensitive(!case_sensitive).size_limit(1 << 22).build()?;
     let glob = match include.filter(|s| !s.trim().is_empty()) {
         Some(g) => Some(globset::Glob::new(g)?.compile_matcher()),
         None => None,
     };
     let mut hits = vec![];
     for e in ignore::WalkBuilder::new(root).hidden(true).git_ignore(true).build().flatten() {
-        if hits.len() >= limit {
+        if hits.len() >= limit || stop() {
             break;
         }
         let p = e.path();
@@ -295,6 +305,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn same_named_files_both_survive_in_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("cop");
+        let moved: Vec<PathBuf> = ["bir", "iki", "uc"]
+            .iter()
+            .map(|d| {
+                let f = dir.path().join(d).join("a.txt");
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(&f, d).unwrap();
+                trash(&f, &bin).unwrap()
+            })
+            .collect();
+        let texts: Vec<String> = moved.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        assert_eq!(texts, ["bir", "iki", "uc"]);
+    }
+
+    #[test]
+    fn search_stops_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.path().join(format!("{i}.txt")), "aranan söz\n").unwrap();
+        }
+        let find = |stop: &dyn Fn() -> bool| search(dir.path(), "ARANAN", false, None, 100, stop).unwrap().len();
+        assert_eq!(find(&|| false), 20);
+        let seen = std::cell::Cell::new(0);
+        assert!(find(&|| seen.replace(seen.get() + 1) >= 5) < 10);
+    }
+
     #[cfg(windows)]
     #[test]
     fn os_path_forms() {
@@ -335,9 +374,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {\n  println!(\"Merhaba\");\n}\n").unwrap();
         std::fs::write(dir.path().join("b.txt"), "merhaba dünya").unwrap();
-        let h = search(dir.path(), "merhaba", false, false, None, 50).unwrap();
+        let h = search(dir.path(), "merhaba", false, None, 50, &|| false).unwrap();
         assert_eq!(h.len(), 2);
-        let h = search(dir.path(), "merhaba", false, false, Some("*.rs"), 50).unwrap();
+        let h = search(dir.path(), "merhaba", false, Some("*.rs"), 50, &|| false).unwrap();
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].line, 2);
         let t = trash(&dir.path().join("b.txt"), &dir.path().join(".trash")).unwrap();

@@ -61,7 +61,7 @@ impl Secrets {
             serde_json::to_vec(m)
         })?;
         let enc = protect(&data)?;
-        crate::util::write_atomic(&self.file, &enc)?;
+        crate::util::write_durable(&self.file, &enc)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

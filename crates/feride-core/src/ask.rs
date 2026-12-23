@@ -103,7 +103,7 @@ pub async fn ask(core: &Arc<Core>, req: AskRequest, cancel: &CancellationToken) 
     // "dusunme": sınırsız düşün; yoksa düşünmeden (şablon seviyesi ana sohbetinkiyle aynı).
     let level = core.settings().agent.level();
     let thinking = crate::llm::Thinking { level, budget: if req.thinking { -1 } else { 0 } };
-    let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking, anti_repeat: 0 };
+    let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking, anti_repeat: 0, cache: Default::default() };
     // İlerleme kayda geçer: sesli soru beklerken kalan süre söylenebilsin.
     let mut sink = |d: Delta| {
         if let (Delta::Progress { pct, eta, .. }, Some(f)) = (&d, &flight) {

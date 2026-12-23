@@ -191,8 +191,8 @@ export function voiceCommand(text) {
   const s = norm(text);
   if (!s || s.split(' ').length > 8) return null;
   if (isStopOthers(s)) return { kind: 'stop_others' };
-  if (/^(tamam |hayir |lutfen )?(dur|durdur|durun|dur dur|iptal|iptal et|vazgec|vazgectim|birak|yeter|stop|gorevi durdur|isi durdur|durdur onu|hemen dur)( lutfen)?$/.test(s)) return { kind: 'stop' };
-  if (/^(tamam )?(sus|sessiz ol|sesini kes|kes sesini|biraz sus|sus artik|konusma)( lutfen)?$/.test(s)) return { kind: 'hush' };
+  if (/^(tamam |hayir |lutfen )?(du+r+( du+r+)*|durdur|durun|iptal|iptal et|vazgec|vazgectim|birak|yeter|stop|gorevi durdur|isi durdur|durdur onu|hemen dur)( lutfen)?$/.test(s)) return { kind: 'stop' };
+  if (/^(tamam )?(su+s+( su+s+)*|sessiz ol|sesini kes|kes sesini|biraz sus|sus artik|konusma)( lutfen)?$/.test(s)) return { kind: 'hush' };
   if (isBye(s)) return { kind: 'bye' };
   if (/^(yeni (bir )?sohbet( ac| baslat| olustur)?|sohbeti sifirla|yeni konusma( baslat| ac)?)$/.test(s)) return { kind: 'new_chat' };
   if (/^(dusunme(yi)?|dusunme modunu|dusunerek calismayi) (ac|etkinlestir)$/.test(s)) return { kind: 'thinking', on: true };
@@ -211,6 +211,45 @@ export function voiceCommand(text) {
   m = s.match(/^modeli (?:degistir|degis) (.+)$/);
   if (m) return { kind: 'model', name: m[1] };
   return null;
+}
+
+// Onay sorusuna yanıtlar. İzin yalnızca açık bir "evet"le verilir: "ne yapıyorsun", "tamam ama önce …", "olur mu" izin
+// sayılmaz (yeniden sorulur).
+const YES_WORD = /^(evet|evett|onayla|onayliyorum|onayladim|onay|tamam|tamamdir|olur|olsun|peki|tabii|tabi|elbette|aynen|kabul|uygun|yap|yapabilirsin|yapsin|devam|izin|isterim|istiyorum)$/;
+const NO_WORD = /^(hayir|yok|olmaz|olmasin|istemiyorum|istemem|reddet|reddediyorum|iptal|du+r+|durdur|vazgec|vazgectim|kalsin|birak|bosver|sakin|onaylamiyorum|onaylama|yapma|yapmasin|etme|etmesin|verme|vermiyorum|vermem|gerek)$/;
+const DOUBT_WORD = /^(mi|mu|misin|musun|ama|fakat|ancak|once|ne|neden|niye|nicin|nasil|hangi|kim|nerede|nereye|kac|bekle|sonra|degil|eger|belki|galiba|bilmiyorum|emin)$/;
+const YES_FILLER = /^(et|edebilirsin|ediyorum|ver|veriyorum|verdim|lutfen|hadi|haydi|feride|hey|sen|ben|bunu|bu|isleme|islemi|islem|icin|sana|hemen|simdi|ya)$/;
+
+/** Onay sorusuna sesli yanıt: 'allow' | 'deny' | null (anlaşılmadı ya da şarta bağlı: yeniden sorulur). */
+export function approvalAnswer(text) {
+  const w = norm(text).split(' ').filter(Boolean);
+  if (!w.length) return null;
+  const yes = w.some((x) => YES_WORD.test(x));
+  const no = w.some((x) => NO_WORD.test(x));
+  if (no && w.includes('evet')) return null; // "evet ya da hayır"
+  if (no) return 'deny';
+  if (!yes || w.some((x) => DOUBT_WORD.test(x))) return null;
+  // İzin cümlesi kısadır ve yalnızca izinle ilgili sözcükler içerir.
+  return w.every((x) => YES_WORD.test(x) || YES_FILLER.test(x)) ? 'allow' : null;
+}
+
+/** Duyulan söz, az önce söylenenin (`said`) parçası mı: hoparlörden mikrofona kaçan kendi sesi (yankı)? */
+export function echoOf(heard, said) {
+  const h = norm(heard).split(' ').filter(Boolean);
+  const t = norm(said).split(' ').filter(Boolean);
+  if (!h.length || !t.length) return false;
+  const same = (a, b) => a === b || (a.length >= 4 && b.length >= 4 && lev(a, b) <= (Math.min(a.length, b.length) >= 7 ? 2 : 1));
+  // Kendi sesi araya girilmiş sayılınca susar: duyulan son sözcük yarım kalmış olabilir ("dinliyorum" → "din").
+  const cut = (a, b) => a.length >= 3 && a.length <= 5 && b.length > a.length && a.slice(0, 3) === b.slice(0, 3);
+  // En uzun ortak alt dizi (sözcük sırası korunur, araya giren yanlış duyulmuş sözcükler atlanır).
+  let prev = new Array(t.length + 1).fill(0);
+  h.forEach((x, i) => {
+    const cur = [0];
+    const eq = (b) => same(x, b) || (i === h.length - 1 && cut(x, b));
+    for (let j = 1; j <= t.length; j++) cur[j] = eq(t[j - 1]) ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
+    prev = cur;
+  });
+  return prev[t.length] >= Math.max(1, Math.ceil(h.length * 0.75));
 }
 
 /** Kalan süre, seslendirmek için yuvarlanmış: 114 → "2 dakika", 75 → "1 buçuk dakika", 25 → "30 saniye". */

@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::llm::{CompleteOptions, Delta, LlmClient, LlmError};
+use crate::llm::{Cache, CompleteOptions, Delta, LlmClient, LlmError};
 use crate::sessions::content_text;
 
 /// Kaba token tahmini (~3 karakter/token; görsel ~800 token). Gerçek değere `Meter` yaklaştırır.
@@ -154,22 +154,32 @@ pub const VOICE_MARK: &str = "[sesli] ";
 /// Görev sürerken gelen kullanıcı mesajının modele giden sonu.
 pub const STEER_NOTE: &str = "\n\n(Bunu görev sürerken yazdım; önceliklidir. Yaptığın işi buna göre değiştir, gerekirse durdur.)";
 
+/// FerIDE'nin bir kullanıcı mesajının başına eklediği bilginin (kayıttaki `info`) sınırları.
+const INFO_HEAD: &str = "[FerIDE bilgisi]\n";
+const INFO_TAIL: &str = "\n[/FerIDE bilgisi]\n\n";
+
+/// Kullanıcının kendi yazdığı kısım: FerIDE'nin eklediği bilgi olmadan.
+fn own_words(text: &str) -> &str {
+    text.strip_prefix(INFO_HEAD).and_then(|t| t.split_once(INFO_TAIL)).map_or(text, |(_, t)| t)
+}
+
 /// Sohbet dosyasındaki bir kaydın modele giden biçimi. Dosyada yalnızca işaretler tutulur (`voice`: sesli söylendi,
-/// `steer`: görev sürerken geldi); modele hem görev sırasında hem sonraki turlarda bu işlevin kurduğu aynı metin gider.
+/// `steer`: görev sürerken geldi, `info`: FerIDE'nin eklediği bilgi); modele hem görev sırasında hem sonraki turlarda bu işlevin kurduğu aynı metin gider.
 /// Böylece istem turdan tura yalnızca sonuna eklenerek büyür ve yerel sunucunun önbelleği (KV) geçerli kalır; metin
 /// değişseydi model sohbetin o noktadan sonrasını her turda baştan işlerdi. Arayüze özel alanlar atılır.
 pub fn model_message(m: &Value) -> Value {
     let mut out = m.clone();
-    let (voice, steer) = (m["voice"] == true, m["steer"] == true);
-    if m["role"] == "user" && (voice || steer) {
-        let head = if voice { VOICE_MARK } else { "" };
+    let (voice, steer, info) = (m["voice"] == true, m["steer"] == true, m["info"].as_str());
+    if m["role"] == "user" && (voice || steer || info.is_some()) {
+        let info = info.map(|i| format!("{INFO_HEAD}{i}{INFO_TAIL}")).unwrap_or_default();
+        let head = format!("{info}{}", if voice { VOICE_MARK } else { "" });
         let tail = if steer { STEER_NOTE } else { "" };
         out["content"] = match &m["content"] {
             Value::Array(parts) => {
                 let mut parts = parts.clone();
                 match parts.iter_mut().find(|p| p["type"] == "text") {
                     Some(t) => t["text"] = json!(format!("{head}{}", t["text"].as_str().unwrap_or(""))),
-                    None if voice => parts.insert(0, json!({"type": "text", "text": head.trim_end()})),
+                    None if !head.is_empty() => parts.insert(0, json!({"type": "text", "text": head.trim_end()})),
                     None => {}
                 }
                 if steer {
@@ -181,7 +191,7 @@ pub fn model_message(m: &Value) -> Value {
         };
     }
     if let Some(o) = out.as_object_mut() {
-        for k in ["reasoning", "usage", "voice", "auto", "steer"] {
+        for k in ["reasoning", "usage", "voice", "auto", "steer", "info"] {
             o.remove(k);
         }
     }
@@ -270,7 +280,8 @@ pub fn push_user(messages: &mut Vec<Value>, msg: Value) {
 /// Sıkıştırmanın sonucu (arayüzde ayraç olarak gösterilir ve sohbet dosyasına yazılır).
 #[derive(Clone, Debug)]
 pub struct Compaction {
-    /// "trim": yalnızca eski büyük çıktılar kısaltıldı; "summary": eski kısım bir özetle değiştirildi.
+    /// "trim": yalnızca eski büyük çıktılar kısaltıldı; "summary": eski kısım bir özetle değiştirildi; "quick": uzun
+    /// sohbet hızlı açılsın diye eski kısım bir dökümle değiştirildi.
     pub kind: &'static str,
     pub summary: Option<String>,
     /// Öncesi ve sonrası (tahmini token).
@@ -313,6 +324,8 @@ pub struct CompactInput<'a> {
     pub todos: String,
     /// Sunucu bağlamın aşıldığını bildirdi: özet, sığmayan istemle değil ayrı bir istekle yazılır.
     pub overflow: bool,
+    /// Ana döngünün önbellek bilgisi (bkz. `kv`): özet isteği sohbetin okunmuş halinin üstünde çalışır.
+    pub cache: Cache<'a>,
 }
 
 /// Özet mesajının başlığı (yeniden özetlemede tanınır).
@@ -441,10 +454,10 @@ fn last_user_request(messages: &[Value]) -> Option<(usize, String)> {
         .skip(1)
         .rev()
         .find(|(_, m)| m["role"] == "user" && m["auto"] != true && !content_text(&m["content"]).starts_with("[FerIDE]"))?;
-    let text = content_text(&m["content"]);
+    let text = own_words(&content_text(&m["content"])).to_string();
     if text.starts_with(SUMMARY_HEAD) {
         if let Some(p) = text.find("[Güncel mesaj]\n") {
-            return Some((i, text[p + "[Güncel mesaj]\n".len()..].to_string()));
+            return Some((i, own_words(&text[p + "[Güncel mesaj]\n".len()..]).to_string()));
         }
         if let Some(p) = text.find(&format!("{TASK_HEAD}\n")) {
             let rest = &text[p + TASK_HEAD.len() + 1..];
@@ -493,12 +506,13 @@ fn transcript(old: &[Value], max_chars: usize) -> String {
     let mut out = String::new();
     for m in old {
         let text = content_text(&m["content"]);
+        let text = own_words(&text);
         match m["role"].as_str().unwrap_or("") {
-            "user" if text.starts_with(SUMMARY_HEAD) => out.push_str(&format!("ÖNCEKİ ÖZET:\n{}\n\n", crate::util::truncate_middle(&text, 12000))),
-            "user" => out.push_str(&format!("KULLANICI: {}\n", crate::util::truncate_middle(&text, 4000))),
+            "user" if text.starts_with(SUMMARY_HEAD) => out.push_str(&format!("ÖNCEKİ ÖZET:\n{}\n\n", crate::util::truncate_middle(text, 12000))),
+            "user" => out.push_str(&format!("KULLANICI: {}\n", crate::util::truncate_middle(text, 4000))),
             "assistant" => {
                 if !text.trim().is_empty() {
-                    out.push_str(&format!("ASİSTAN: {}\n", crate::util::truncate_middle(&text, 2000)));
+                    out.push_str(&format!("ASİSTAN: {}\n", crate::util::truncate_middle(text, 2000)));
                 }
                 for c in m["tool_calls"].as_array().cloned().unwrap_or_default() {
                     out.push_str(&format!(
@@ -508,7 +522,7 @@ fn transcript(old: &[Value], max_chars: usize) -> String {
                     ));
                 }
             }
-            "tool" => out.push_str(&format!("ARAÇ SONUCU: {}\n", crate::util::truncate_middle(&text, 500))),
+            "tool" => out.push_str(&format!("ARAÇ SONUCU: {}\n", crate::util::truncate_middle(text, 500))),
             _ => {}
         }
     }
@@ -582,21 +596,7 @@ pub async fn compact(
     let keep_budget = (n_ctx / 4).max(1024);
     let trim_target = n_ctx * 55 / 100;
 
-    // Korunan son kısım: bütçeye sığan en uzun birim dizisi (en az bir şey özetlenebilsin diye 2. mesajdan sonra).
-    let starts = unit_starts(messages);
-    let mut tail_start = None;
-    for &s in starts.iter().rev() {
-        if s < 2 {
-            break;
-        }
-        if meter.scale(estimate_tokens(&messages[s..])) <= keep_budget {
-            tail_start = Some(s);
-        } else {
-            break;
-        }
-    }
-    let tail_start = tail_start.or_else(|| starts.iter().rev().copied().find(|&s| s >= 2));
-    let Some(tail_start) = tail_start else {
+    let Some(tail_start) = tail_start(messages, meter, keep_budget) else {
         // Yalnızca sistem + tek kullanıcı mesajı: dev bir yapıştırma. Ortasından kısaltılır.
         let mut work = messages.clone();
         let mut scale = 1.0;
@@ -637,7 +637,14 @@ pub async fn compact(
         req.push(json!({"role": "user", "content": SUMMARY_INSTRUCTION}));
         // Özet için uzun düşünmeye gerek yok: bütçe en fazla 2048 (düşünme kapalıysa kapalı kalır).
         let thinking = crate::llm::Thinking { budget: if inp.thinking.thinks() { 2048 } else { 0 }, ..inp.thinking };
-        let opts = CompleteOptions { tools: inp.tools, temperature: 0.3, max_tokens: room.min(8192) as u32, thinking, anti_repeat: 0 };
+        let opts = CompleteOptions {
+            tools: inp.tools,
+            temperature: 0.3,
+            max_tokens: room.min(8192) as u32,
+            thinking,
+            anti_repeat: 0,
+            cache: inp.cache,
+        };
         match generate(llm, &req, &opts, cancel, on_status).await {
             Ok(s) => summary = s,
             Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
@@ -652,35 +659,20 @@ pub async fn compact(
             json!({"role": "system", "content": SUMMARIZER_SYSTEM}),
             json!({"role": "user", "content": format!("{}\n\nÖzetlenecek oturum:\n\n{}", SUMMARY_INSTRUCTION, transcript(&messages[1..tail_start], max_chars.min(400_000)))}),
         ];
-        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens: 4096, thinking: inp.thinking.quiet(), anti_repeat: 0 };
+        // Özetlenen sohbetin okunmuş hali artık gerekmez: aynı sahip, saklanmadan yerini bırakır.
+        let cache = Cache { fixed: 0, ..inp.cache };
+        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens: 4096, thinking: inp.thinking.quiet(), anti_repeat: 0, cache };
         match generate(llm, &req, &opts, cancel, on_status).await {
             Ok(s) => summary = s,
             Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
             Err(e) => tracing::warn!("özet yazılamadı: {e}"),
         }
     }
-    let summary = summary.unwrap_or_else(|| fallback_summary(&messages[1..tail_start]));
+    let summary = summary.unwrap_or_else(|| {
+        format!("(Model özet yazamadı; FerIDE eski kısımdan şunları çıkardı.){}", work_digest(&messages[1..tail_start]))
+    });
 
-    // Yeni bağlam: sistem + özet (+ kullanıcının son isteği) + korunan son kısım.
-    let mut tail: Vec<Value> = messages[tail_start..].to_vec();
-    let task = last_user_request(messages).filter(|(i, _)| *i < tail_start).map(|(_, t)| t);
-    let mut new = vec![messages[0].clone()];
-    match tail.first_mut() {
-        Some(first) if first["role"] == "user" => {
-            // Art arda iki kullanıcı mesajı olmasın: özet ilk kalan kullanıcı mesajının başına eklenir.
-            let prefix = format!("{}\n\n[Güncel mesaj]\n", summary_block(&summary, &inp.todos, None));
-            first["content"] = match first["content"].take() {
-                Value::String(s) => json!(format!("{prefix}{s}")),
-                Value::Array(mut parts) => {
-                    parts.insert(0, json!({"type": "text", "text": prefix}));
-                    Value::Array(parts)
-                }
-                other => other,
-            };
-        }
-        _ => new.push(json!({"role": "user", "content": summary_block(&summary, &inp.todos, task.as_deref())})),
-    }
-    new.append(&mut tail);
+    let mut new = replace_old(messages, tail_start, &summary, &inp.todos);
     // Korunan kısım tek başına çok büyükse (ör. dev bir araç çıktısı) onu da kısalt.
     let mut scale = 1.0;
     while meter.tokens(&new, tools_est) > n_ctx * 60 / 100 && scale > 0.05 {
@@ -695,35 +687,116 @@ pub async fn compact(
     Ok(Some(Compaction { kind: "summary", summary: Some(summary), before, after }))
 }
 
-/// Model özet yazamadıysa: araç çağrılarından çıkarılan bilgilerle kısa bir döküm.
-fn fallback_summary(old: &[Value]) -> String {
+/// Korunacak son kısmın başı: `budget` tokena sığan en uzun birim dizisi (en az son birim). En az bir şey özetlenebilsin
+/// diye 2. mesajdan sonra; yoksa `None`.
+fn tail_start(messages: &[Value], meter: &Meter, budget: i64) -> Option<usize> {
+    let starts: Vec<usize> = unit_starts(messages).into_iter().filter(|s| *s >= 2).collect();
+    let fits = |s: &&usize| meter.scale(estimate_tokens(&messages[**s..])) <= budget;
+    starts.iter().rev().take_while(fits).last().or(starts.last()).copied()
+}
+
+/// Yeni bağlam: sistem + özet (+ kullanıcının son isteği) + korunan son kısım.
+fn replace_old(messages: &[Value], tail_start: usize, summary: &str, todos: &str) -> Vec<Value> {
+    let mut tail: Vec<Value> = messages[tail_start..].to_vec();
+    let task = last_user_request(messages).filter(|(i, _)| *i < tail_start).map(|(_, t)| t);
+    let mut new = vec![messages[0].clone()];
+    match tail.first_mut() {
+        Some(first) if first["role"] == "user" => {
+            // Art arda iki kullanıcı mesajı olmasın: özet ilk kalan kullanıcı mesajının başına eklenir.
+            let prefix = format!("{}\n\n[Güncel mesaj]\n", summary_block(summary, todos, None));
+            first["content"] = match first["content"].take() {
+                Value::String(s) => json!(format!("{prefix}{s}")),
+                Value::Array(mut parts) => {
+                    parts.insert(0, json!({"type": "text", "text": prefix}));
+                    Value::Array(parts)
+                }
+                other => other,
+            };
+        }
+        _ => new.push(json!({"role": "user", "content": summary_block(summary, todos, task.as_deref())})),
+    }
+    new.append(&mut tail);
+    new
+}
+
+/// Araç çağrılarından çıkarılan iş dökümü: değiştirilen dosyalar ve son komutlar.
+fn work_digest(old: &[Value]) -> String {
     let mut files: Vec<String> = vec![];
     let mut cmds: Vec<String> = vec![];
-    for m in old {
-        for c in m["tool_calls"].as_array().cloned().unwrap_or_default() {
-            let name = c["function"]["name"].as_str().unwrap_or("");
-            let args: Value = serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-            match name {
-                "write_file" | "edit_file" | "edit_document" => {
-                    let p = args["path"].as_str().or(args["output_path"].as_str()).unwrap_or("").to_string();
-                    if !p.is_empty() && !files.contains(&p) {
-                        files.push(p);
-                    }
+    for c in old.iter().flat_map(|m| m["tool_calls"].as_array().into_iter().flatten()) {
+        let args: Value = serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+        match c["function"]["name"].as_str().unwrap_or("") {
+            "write_file" | "edit_file" | "edit_document" => {
+                let p = args["path"].as_str().or(args["output_path"].as_str()).unwrap_or("").to_string();
+                if !p.is_empty() && !files.contains(&p) {
+                    files.push(p);
                 }
-                "run_command" => cmds.push(crate::util::truncate_end(args["command"].as_str().unwrap_or(""), 160)),
-                _ => {}
             }
+            "run_command" => cmds.push(crate::util::truncate_end(args["command"].as_str().unwrap_or(""), 160)),
+            _ => {}
         }
     }
-    let mut s = "(Model özet yazamadı; FerIDE eski kısımdan şunları çıkardı.)".to_string();
+    let mut s = String::new();
     if !files.is_empty() {
-        s.push_str(&format!("\nDeğiştirilen dosyalar: {}", files.join(", ")));
+        let more = files.len().saturating_sub(80);
+        s.push_str(&format!("\nDeğiştirilen dosyalar: {}", files[more..].join(", ")));
+        if more > 0 {
+            s.push_str(&format!(" (ve daha önce {more} dosya)"));
+        }
     }
     if !cmds.is_empty() {
-        let last: Vec<String> = cmds.iter().rev().take(15).rev().cloned().collect();
-        s.push_str(&format!("\nSon komutlar:\n- {}", last.join("\n- ")));
+        s.push_str(&format!("\nSon komutlar:\n- {}", cmds[cmds.len().saturating_sub(15)..].join("\n- ")));
     }
     s
+}
+
+/// Uzun bir sohbeti modele danışmadan kısaltır (hızlı açılış): son `keep` token olduğu gibi kalır, öncesinin yerine
+/// dökümü geçer (önceki özet, kullanıcının istekleri, son yanıtlar, dosyalar, komutlar). `file`: sohbetin tamamı; model
+/// gerekirse orada arar.
+pub fn shorten(messages: &mut Vec<Value>, keep: i64, meter: &Meter, tools: &[Value], todos: &str, file: &std::path::Path) -> Option<Compaction> {
+    let tools_est = tools_tokens(tools);
+    let before = meter.tokens(messages, tools_est);
+    let start = tail_start(messages, meter, keep)?;
+    let (mut summary, mut asked, mut said) = (String::new(), vec![], vec![]);
+    for m in &messages[1..start] {
+        let text = content_text(&m["content"]);
+        let mut text = own_words(&text).trim();
+        if m["role"] == "user" && text.starts_with(SUMMARY_HEAD) {
+            // Önceki özetten yalnızca özetin kendisi kalır; ondan sonrası (güncel mesaj) sıradan bir istektir.
+            let body = text.split_once("\n\n").map_or("", |(_, t)| t);
+            let end = ["\n\n[Yapılacaklar listen]", "\n\n[Kullanıcının son isteği]", "\n\n[Talimat]"].iter().filter_map(|k| body.find(k)).min();
+            summary = crate::util::truncate_middle(&body[..end.unwrap_or(body.len())], 6000);
+            text = text.split_once("[Güncel mesaj]\n").map_or("", |(_, t)| own_words(t).trim());
+        }
+        match m["role"].as_str() {
+            Some("user") if !text.is_empty() && !text.starts_with("[FerIDE]") => asked.push(crate::util::truncate_middle(text, 400)),
+            Some("assistant") if !text.is_empty() && m["tool_calls"].is_null() => said.push(crate::util::truncate_middle(text, 300)),
+            _ => {}
+        }
+    }
+    let last = |v: &[String], n: usize| v[v.len().saturating_sub(n)..].join("\n- ");
+    if !asked.is_empty() {
+        summary.push_str(&format!("\n\nKullanıcının istekleri (eskiden yeniye):\n- {}", last(&asked, 30)));
+    }
+    if !said.is_empty() {
+        summary.push_str(&format!("\n\nSon yanıtların:\n- {}", last(&said, 8)));
+    }
+    summary.push_str(&work_digest(&messages[1..start]));
+    summary.push_str(&format!("\n\nSohbetin tamamı bu dosyada; bir ayrıntı gerekirse grep ile ara: {}", file.display()));
+    let mut new = replace_old(messages, start, summary.trim(), todos);
+    // Son birim tek başına büyükse (dev bir araç çıktısı) o da kısaltılır.
+    let mut scale = 1.0;
+    while meter.scale(estimate_tokens(&new[1..])) > keep * 2 && scale > 0.05 {
+        let from = 2.min(new.len());
+        trim_bulk(&mut new[from..], scale);
+        scale /= 2.0;
+    }
+    let after = meter.tokens(&new, tools_est);
+    if after >= before {
+        return None;
+    }
+    *messages = new;
+    Some(Compaction { kind: "quick", summary: Some(summary.trim().to_string()), before, after })
 }
 
 #[cfg(test)]
@@ -800,7 +873,7 @@ mod tests {
         let before = meter.tokens(&m, 0);
         assert!(before > n_ctx - out_reserve(n_ctx), "test sohbeti bağlamı aşmalı: {before}");
         let llm = LlmClient::new("http://127.0.0.1:9/v1", "yok", None);
-        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: String::new(), overflow: false };
+        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: String::new(), overflow: false, cache: Default::default() };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let r = rt.block_on(compact(&mut m, &inp, &meter, &llm, &CancellationToken::new(), &|_| {})).unwrap().unwrap();
         assert_eq!(r.kind, "trim", "{r:?}");
@@ -821,13 +894,50 @@ mod tests {
     }
 
     #[test]
+    fn long_history_is_shortened_without_the_model() {
+        let mut m = vec![json!({"role": "system", "content": "sistem"})];
+        for i in 0..200 {
+            m.push(json!({"role": "user", "content": format!("{INFO_HEAD}saat {i}{INFO_TAIL}İstek {i}: {}", "a".repeat(300))}));
+            m.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}"), "type": "function",
+                "function": {"name": "write_file", "arguments": json!({"path": format!("dosya{i}.txt"), "content": "x".repeat(900)}).to_string()}}]}));
+            m.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "name": "write_file", "content": "y".repeat(900)}));
+            m.push(json!({"role": "assistant", "content": format!("Yanıt {i}")}));
+        }
+        let (meter, file) = (Meter::default(), std::path::Path::new("sohbet.jsonl"));
+        let last = m[m.len() - 1].clone();
+        let c = shorten(&mut m, 6000, &meter, &[], "- [ ] Aşama 3", file).unwrap();
+        assert_eq!(c.kind, "quick");
+        assert!(c.before > 100_000 && c.after < 14_000, "{} → {}", c.before, c.after);
+        // Son konuşma olduğu gibi; öncesinin yerinde istekler, yanıtlar, dosyalar, yapılacaklar ve sohbetin dosyası.
+        assert_eq!(m[m.len() - 1], last);
+        let first = content_text(&m[1]["content"]);
+        for t in [SUMMARY_HEAD, "Aşama 3", "İstek 180", "Yanıt 190", "dosya190.txt", "sohbet.jsonl"] {
+            assert!(first.contains(t), "{t} yok:\n{first}");
+        }
+        assert!(!first.contains("saat 180"), "FerIDE'nin eklediği bilgi kullanıcının isteği sanılmamalı");
+        assert!(m.windows(2).all(|w| w[1]["role"] != "tool" || w[0]["tool_calls"].is_array()), "araç yanıtı çağrısız kaldı");
+        // İkinci kez: önceki özetin içeriği kaybolmaz, iç içe özet oluşmaz.
+        for i in 200..400 {
+            m.push(json!({"role": "user", "content": format!("İstek {i}: {}", "b".repeat(600))}));
+            m.push(json!({"role": "assistant", "content": format!("Yanıt {i}")}));
+        }
+        shorten(&mut m, 6000, &meter, &[], "", file).unwrap();
+        let first = content_text(&m[1]["content"]);
+        assert_eq!(first.matches(SUMMARY_HEAD).count(), 1, "{first}");
+        assert!(first.contains("dosya190.txt") && first.contains("İstek 360"), "{first}");
+        // Kısa sohbete dokunulmaz.
+        let mut small = vec![json!({"role": "system", "content": "s"}), json!({"role": "user", "content": "selam"}), json!({"role": "assistant", "content": "merhaba"})];
+        assert!(shorten(&mut small, 6000, &meter, &[], "", file).is_none());
+    }
+
+    #[test]
     fn summary_cuts_inside_a_single_long_turn() {
         // Kısaltma yetmeyecek kadar çok adım: model özet yazamıyor (sunucu yok) → yedek özet; görev isteği korunur.
         let mut m = long_task(400, 1200);
         let n_ctx = 131072;
         let meter = Meter::default();
         let llm = LlmClient::new("http://127.0.0.1:9/v1", "yok", None);
-        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: "- [ ] Aşama 3".into(), overflow: false };
+        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: "- [ ] Aşama 3".into(), overflow: false, cache: Default::default() };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let r = rt.block_on(compact(&mut m, &inp, &meter, &llm, &CancellationToken::new(), &|_| {})).unwrap().unwrap();
         assert_eq!(r.kind, "summary");
@@ -837,7 +947,7 @@ mod tests {
         assert!(first.starts_with(SUMMARY_HEAD), "{first}");
         assert!(first.contains("ESO eklentisini yaz"), "kullanıcının isteği özette olmalı");
         assert!(first.contains("Aşama 3"), "yapılacaklar özette olmalı");
-        assert!(first.contains("dosya0.lua"), "yedek özet dosyaları saymalı");
+        assert!(first.contains("Değiştirilen dosyalar: dosya") && first.contains("(ve daha önce "), "yedek özet dosyaları saymalı");
         assert_eq!(m[2]["role"], "assistant", "özetten sonra bir birim başı gelmeli");
         // Yeniden özetlemede kullanıcının isteği özetin içinden bulunur.
         assert_eq!(last_user_request(&m).unwrap().1.trim(), "ESO eklentisini yaz");

@@ -403,17 +403,37 @@ impl Settings {
     pub fn load(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
-                tracing::warn!("config.toml okunamadı, varsayılanlar kullanılıyor: {e}");
+                tracing::warn!("config.toml tam okunamadı, geçersiz değerlerin yerine varsayılanlar kullanılıyor: {e}");
                 let _ = std::fs::copy(path, path.with_extension("toml.bozuk"));
-                Settings::default()
+                Self::salvage(&s)
             }),
             Err(_) => Settings::default(),
         }
     }
 
+    /// Geçersiz değerler içeren ayar dosyasının okunabilen kısmı: tek bir bozuk değer (ör. daha yeni bir sürümün yazdığı
+    /// bir seçenek) kullanıcının bütün ayarlarını sıfırlamasın.
+    fn salvage(text: &str) -> Settings {
+        let mut out = Settings::default();
+        let table = serde_json::to_value(text.parse::<toml::Table>().unwrap_or_default()).unwrap_or_default();
+        for (k, v) in table.as_object().into_iter().flatten() {
+            if let Ok(s) = out.merged(&serde_json::json!({ k: v })) {
+                out = s;
+                continue;
+            }
+            for (k2, v2) in v.as_object().into_iter().flatten() {
+                match out.merged(&serde_json::json!({ k: { k2: v2 } })) {
+                    Ok(s) => out = s,
+                    Err(e) => tracing::warn!("ayar yok sayıldı: {k}.{k2} ({e})"),
+                }
+            }
+        }
+        out
+    }
+
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let text = toml::to_string_pretty(self)?;
-        crate::util::write_atomic(path, text.as_bytes())
+        crate::util::write_durable(path, text.as_bytes())
     }
 
     /// Arayüzden gelen kısmi JSON'u mevcut ayarların üzerine uygular.
@@ -465,6 +485,21 @@ mod tests {
         assert_eq!(ThinkingLevel::parse("abc"), None);
         assert_eq!(Settings::default().expert.mode, "auto");
         assert_eq!(Settings::default().model.speculative, "auto");
+    }
+
+    #[test]
+    fn one_bad_value_does_not_reset_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.toml");
+        std::fs::write(&f, "theme = \"light\"\nlanguage = 5\n[agent]\npermission_mode = \"yepyeni\"\nmax_steps = 7\n[voice]\nwake_word = true\n").unwrap();
+        let s = Settings::load(&f);
+        assert_eq!((s.theme.as_str(), s.language.as_str(), s.agent.max_steps), ("light", "tr", 7));
+        assert_eq!(s.agent.permission_mode, PermissionMode::AutoEdit);
+        assert!(s.voice.wake_word);
+        assert!(dir.path().join("config.toml.bozuk").exists(), "asıl dosyanın yedeği kalmalı");
+        // Hiç çözülemeyen dosya: varsayılanlar.
+        std::fs::write(&f, "[[[ bozuk").unwrap();
+        assert_eq!(Settings::load(&f).agent.max_steps, 100);
     }
 
     #[test]

@@ -216,6 +216,19 @@ impl Core {
                 let _ = me.llama.start(&st, StartRequest { model: m, mode: st.model.compute_mode, ctx: st.model.context, auto_base: None }).await;
             }
         });
+        // Kullanıcı ara verince modelin okuduğu sohbet diske yazılır: başka sohbete geçince, model yeniden yüklenince ya da
+        // FerIDE kapanınca baştan okunmaz (bkz. `kv`). Canlı sohbet sürerken yazılmaz: model bir an meşgul olur.
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if !me.flights.any() && !me.flights.voice_recent("") {
+                    if let Some(k) = me.llama.keeper() {
+                        k.save_idle(std::time::Duration::from_secs(60)).await;
+                    }
+                }
+            }
+        });
         // Zamanlanmış görevler ve Telegram kanalı.
         crate::schedule::spawn(self);
         crate::telegram::restart(self);
@@ -292,6 +305,17 @@ impl Core {
         skills::scan(&dirs, &s.disabled_skills)
     }
 
+    /// Sıradaki isteğin gideceği modelin adı.
+    pub fn model_name(&self) -> String {
+        let s = self.settings();
+        if s.provider.kind == "openai" {
+            return s.provider.model;
+        }
+        let st = self.llama.status();
+        let running = st.model_name.filter(|_| st.state == "ready" || st.state == "starting");
+        running.or_else(|| s.model.selected.as_deref().map(crate::gguf::base_name)).unwrap_or_else(|| "local".into())
+    }
+
     /// Ayarlara göre LLM istemcisi ve bağlam boyutu. Yerel modelde model hazır değilse
     /// seçili model başlatılır ve beklenir.
     pub async fn llm(self: &Arc<Self>, on_status: &(dyn Fn(String) + Send + Sync)) -> anyhow::Result<(LlmClient, i64, bool)> {
@@ -338,9 +362,8 @@ impl Core {
                 }
             }
         }
-        let base = st.base_url.clone().ok_or_else(|| anyhow::anyhow!("model adresi yok"))?;
-        let name = st.model_name.clone().unwrap_or_else(|| "local".into());
-        Ok((LlmClient::new(&base, &name, None).with_caps(st.caps.clone()), st.ctx.unwrap_or(16384), st.vision))
+        let client = self.llama.client(&st).ok_or_else(|| anyhow::anyhow!("model adresi yok"))?;
+        Ok((client, st.ctx.unwrap_or(16384), st.vision))
     }
 
     /// Uzman model (orkestratör + uzman): uzak sağlayıcıda ya da ayar "off" ise yok; "manual": seçilen dosya;
@@ -445,8 +468,7 @@ impl Core {
             let st = rx.borrow_and_update().clone();
             match st.state.as_str() {
                 "ready" if st.model_path.as_deref() == Some(path.as_path()) => {
-                    let base = st.base_url.clone().ok_or_else(|| anyhow::anyhow!("uzman model adresi yok"))?;
-                    let client = LlmClient::new(&base, &name, None).with_caps(st.caps.clone());
+                    let client = self.expert.client(&st).ok_or_else(|| anyhow::anyhow!("uzman model adresi yok"))?;
                     return Ok((client, st.ctx.unwrap_or(16384), st.vision, lease));
                 }
                 "failed" => anyhow::bail!(st.error.unwrap_or_else(|| "Uzman model başlatılamadı.".into())),
@@ -529,13 +551,16 @@ impl Core {
     /// Model sesli sohbete ayrılmış mı: başka bir oturumda sesli tur çalışıyor ya da canlı sohbet az önce kullanıldı
     /// (`flights::VOICE_HOLD`). O sırada öbür görevler modele yeni istek göndermez.
     pub fn voice_reserved(&self, except: &str) -> bool {
-        self.runs.lock().unwrap().values().any(|r| r.voice && r.session_id != except) || self.flights.voice_recent(except)
+        self.voice_reserved_since(except, None)
     }
 
-    fn client_for(st: &crate::llama::ModelStatus) -> Option<(LlmClient, i64)> {
-        let base = st.base_url.clone()?;
-        let name = st.model_name.clone().unwrap_or_else(|| "local".into());
-        Some((LlmClient::new(&base, &name, None).with_caps(st.caps.clone()), st.ctx?))
+    /// `voice_reserved` gibi; `since` verilirse az önceki sesli etkinliğin yalnızca ondan sonrası sayılır.
+    pub fn voice_reserved_since(&self, except: &str, since: Option<std::time::Instant>) -> bool {
+        self.runs.lock().unwrap().values().any(|r| r.voice && r.session_id != except) || self.flights.voice_after(except, since)
+    }
+
+    fn client_for(&self, st: &crate::llama::ModelStatus) -> Option<(LlmClient, i64)> {
+        Some((self.llama.client(st)?, st.ctx?))
     }
 
     /// Otomatik bağlamda: `need` tokenlık istem mevcut bağlama sığmıyorsa ve bellek elveriyorsa modeli daha büyük
@@ -569,7 +594,7 @@ impl Core {
             return None;
         };
         on_status(format!(
-            "Bağlam büyütülüyor: {}K → {}K (bellek yeterli). Model yeniden yükleniyor; ardından geçmiş yeniden işlenecek…",
+            "Bağlam büyütülüyor: {}K → {}K (bellek yeterli). Model yeniden yükleniyor; sohbet kaldığı yerden sürecek…",
             cur / 1024,
             target / 1024
         ));
@@ -578,7 +603,7 @@ impl Core {
         match self.llama.restart(&s, req).await {
             Ok(new) if new.state == "ready" => {
                 *self.ctx_grown_for.lock().unwrap() = Some(session.to_string());
-                Self::client_for(&new)
+                self.client_for(&new)
             }
             other => {
                 tracing::warn!("bağlam büyütülemedi: {:?}", other.err());
@@ -621,7 +646,7 @@ impl Core {
         match self.llama.restart(&s, req).await {
             Ok(new) if new.state == "ready" => {
                 *self.ctx_grown_for.lock().unwrap() = None;
-                Self::client_for(&new)
+                self.client_for(&new)
             }
             _ => None,
         }
@@ -637,6 +662,7 @@ impl Core {
         self.terminals.close_all();
         self.mcp.stop_all();
         self.voice.shutdown();
+        self.expert.shutdown();
         self.llama.shutdown();
     }
 }

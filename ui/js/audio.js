@@ -50,6 +50,7 @@ export class Mic {
 
   stop() {
     this.stream?.getTracks().forEach((t) => t.stop());
+    if (this.node?.port) this.node.port.onmessage = null; // kuyrukta kalan ses parçaları işlenmesin
     try { this.node?.disconnect(); } catch { /* */ }
     this.ctx?.close().catch(() => {});
     this.stream = null;
@@ -199,36 +200,49 @@ export class Player {
     this.queue = [];
     this.playing = null;
     this.gen = 0;
+    this.guard = 0;
     this.onIdle = null;
     this.onStart = null;
   }
 
   get busy() { return !!this.playing || this.queue.length > 0; }
 
-  async enqueue(b64) {
+  /** `start` ve `end`: bu parça çalmaya başlayınca ve sonuna kadar çalınınca çağrılır (kesilirse `end` çağrılmaz). */
+  async enqueue(b64, { start, end } = {}) {
     const gen = this.gen;
-    if (this.ctx.state === 'suspended') await this.ctx.resume();
+    // Ses aygıtı yoksa `resume` hiç dönmeyebilir: sonsuza dek beklenmez.
+    if (this.ctx.state === 'suspended') await Promise.race([this.ctx.resume(), new Promise((r) => setTimeout(r, 1500))]);
     const buf = await this.ctx.decodeAudioData(b64ToBuffer(b64));
     if (gen !== this.gen) return;
-    this.queue.push(buf);
+    this.queue.push({ buf, start, end });
     if (!this.playing) this.next();
   }
 
   next() {
-    const buf = this.queue.shift();
-    if (!buf) { this.playing = null; this.onIdle?.(); return; }
+    clearTimeout(this.guard);
+    const item = this.queue.shift();
+    if (!item) { this.playing = null; this.onIdle?.(); return; }
     const s = this.ctx.createBufferSource();
-    s.buffer = buf;
+    s.buffer = item.buf;
     s.connect(this.analyser);
-    s.onended = () => { if (this.playing === s) this.next(); };
+    const done = () => {
+      if (this.playing !== s) return;
+      item.end?.();
+      this.next();
+    };
+    s.onended = done;
     this.playing = s;
     s.start();
+    // Ses aygıtı giderse (kulaklık çıkarıldı, uyku) `ended` hiç gelmeyebilir: "konuşuyor" durumunda takılıp kalınmasın.
+    this.guard = setTimeout(done, item.buf.duration * 1000 + 2500);
+    item.start?.();
     this.onStart?.();
   }
 
   stop() {
     this.gen++;
     this.queue = [];
+    clearTimeout(this.guard);
     const p = this.playing;
     this.playing = null;
     try { p?.stop(); } catch { /* */ }

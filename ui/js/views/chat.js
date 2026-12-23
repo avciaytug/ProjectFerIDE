@@ -24,8 +24,17 @@ let dictation = null; // { mic, frames }
 let footEl = null;
 let lastUsage = null; // son turun toplam kullanımı
 let modelCache = null;
+// Uzun sohbetlerde önce yalnızca son kısım çizilir; eskiler yukarı kaydırınca gelir.
+const PAGE = 80;
+let firstRow = 0; // ekrandaki ilk kaydın sohbet dosyasındaki sırası
+let earlierEl = null;
+let earlierBusy = false;
+let loadSeq = 0; // sohbet değişince artar: geç gelen eski yanıtlar yok sayılır
+let stale = false; // olay kaçırıldı: tur bitince sohbet yeniden yüklenir
 
 export const currentId = () => session;
+/** Açık sohbette daha önce konuşuldu mu (yeni sohbette modelin işleyeceği bir geçmiş yok)? */
+export const hasHistory = () => !!session && (meta?.turns || 0) > 1;
 
 export function init(el) {
   root = el;
@@ -41,7 +50,7 @@ export function init(el) {
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   });
-  input.addEventListener('input', autosize);
+  input.addEventListener('input', () => { autosize(); if (input.value.length < 3) prepare(); });
   input.addEventListener('paste', (e) => {
     for (const item of e.clipboardData?.items || []) {
       if (item.type.startsWith('image/')) { e.preventDefault(); addImage(item.getAsFile()); }
@@ -69,6 +78,19 @@ export function init(el) {
   root.append(head, msgsEl, todosEl, composer);
   if (session) load(session); else renderEmpty();
   updateHint();
+}
+
+let prepared = { id: '', at: -1e9 };
+/**
+ * Sohbeti modele önceden hazırlatır (kullanıcı yazmaya başlayınca, model yüklenince, canlı sohbet açılınca), böylece yanıt
+ * beklemeden başlar. Sohbet zaten modelin elindeyse FerIDE hiçbir şey yapmaz. `live`: canlı sohbet açık.
+ */
+export function prepare(live = false) {
+  if (running || (!live && S.model?.state !== 'ready')) return;
+  const now = performance.now();
+  if (!live && prepared.id === session && now - prepared.at < 30000) return;
+  prepared = { id: session, at: now };
+  S.rpc.call('chat.prewarm', { session, live }).catch(() => {});
 }
 
 export function updateHint() {
@@ -248,8 +270,28 @@ function autosize() {
   input.style.height = `${Math.min(260, input.scrollHeight)}px`;
 }
 
-function addImage(file) {
-  if (!file || file.size > 15 * 1024 * 1024) { toast('Görsel çok büyük (en fazla 15 MB).', 'warn'); return; }
+/** Görsel ekler. Büyük görseller küçültülür: model zaten küçülterek görür; her adımda onlarca MB gönderilmesin. */
+async function addImage(file) {
+  if (!file) return;
+  const MAX_SIDE = 2048;
+  try {
+    const bmp = await createImageBitmap(file);
+    const k = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+    if (k < 1 || file.size > 1.5 * 1024 * 1024 || !/^image\/(png|jpeg|webp|gif)$/.test(file.type)) {
+      const c = h('canvas', { width: Math.max(1, Math.round(bmp.width * k)), height: Math.max(1, Math.round(bmp.height * k)) });
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff'; // saydam alanlar JPEG'de siyah olmasın
+      g.fillRect(0, 0, c.width, c.height);
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(bmp, 0, 0, c.width, c.height);
+      attachments.push(c.toDataURL('image/jpeg', 0.92));
+      renderAttachments();
+      return;
+    }
+  } catch {
+    // Tarayıcının açamadığı biçim: olduğu gibi gönderilir.
+    if (file.size > 15 * 1024 * 1024) { toast('Görsel çok büyük (en fazla 15 MB).', 'warn'); return; }
+  }
   const r = new FileReader();
   r.onload = () => { attachments.push(r.result); renderAttachments(); };
   r.readAsDataURL(file);
@@ -282,7 +324,7 @@ export function stopRun() { return stop(); }
 /** Görev sürerken söylenen (canlı sohbet) ek talimat: ajan bir sonraki adımda görür. Görev yoksa `false`. */
 export async function steerText(text) {
   if (!running || !session) return false;
-  const note = h('div', { class: 'steer-note' }, h('b', {}, 'Siz (sesli, görev sürerken): '), text);
+  const note = steerEl(text, true);
   if (live) live.block.body.insertBefore(note, live.status);
   else msgsEl.append(note);
   scrollBottom(true);
@@ -294,8 +336,8 @@ export async function steerText(text) {
     return false;
   }
 }
-export function answerApproval(id, answer) {
-  return S.rpc.call('chat.approve', { session, id, answer }).catch((e) => toast(e.message, 'err'));
+export function answerApproval(id, answer, via) {
+  return S.rpc.call('chat.approve', { session, id, answer, via }).catch((e) => toast(e.message, 'err'));
 }
 
 function setRunning(r) {
@@ -312,6 +354,7 @@ function setRunning(r) {
 
 function renderEmpty() {
   msgsEl.innerHTML = '';
+  showEarlier(0);
   const ex = (t) => h('div', { class: 'card', style: { padding: '9px 12px' }, onclick: () => { input.value = t; autosize(); input.focus(); } }, h('p', { style: { color: 'var(--fg-2)' } }, t));
   msgsEl.append(h('div', { class: 'chat-inner' }, h('div', { style: { padding: '30px 6px 10px', textAlign: 'center' } },
     h('div', { class: 'hero-setup', style: { padding: '10px 0' } }, h('div', { class: 'logo', style: { width: '48px', height: '48px', fontSize: '22px', borderRadius: '14px' } }, 'F')),
@@ -328,6 +371,8 @@ function renderEmpty() {
 
 export function newChat() {
   if (running) { toast('Önce çalışan görevi durdurun ya da bitmesini bekleyin.', 'warn'); }
+  loadSeq++;
+  live = null;
   session = null;
   meta = null;
   checkpoints = [];
@@ -340,15 +385,29 @@ export function newChat() {
 
 export async function reloadCurrent() { if (session) load(session); }
 
+/** Olay kaçırıldı (bağlantı yavaşladı): ekrandaki tur eksik olabilir. */
+export function markStale() { stale = true; }
+
 export async function load(id) {
+  const seq = ++loadSeq;
   let data;
-  try { data = await S.rpc.call('chat.load', { id }); } catch (e) { toast(e.message, 'err'); newChat(); return; }
+  try { data = await S.rpc.call('chat.load', { id, last: PAGE }); } catch (e) {
+    if (seq === loadSeq) { toast(e.message, 'err'); newChat(); }
+    return;
+  }
+  if (seq !== loadSeq) return; // bu arada başka bir sohbet açıldı
   session = id;
   store('session', id);
   meta = data.meta;
   checkpoints = data.checkpoints || [];
+  stale = false;
   titleEl.textContent = meta.title;
-  const unfinished = renderMessages(data.messages);
+  msgsEl.innerHTML = '';
+  live = null;
+  const { frag, cards, usage } = buildMessages(data.messages, data.turn_base || 0);
+  lastUsage = usage;
+  if (data.messages.length) { showEarlier(data.first || 0); msgsEl.append(frag); } else renderEmpty();
+  renderFoot();
   renderTodos(data.todos);
   setRunning(data.running);
   if (data.running) {
@@ -356,24 +415,55 @@ export async function load(id) {
     live.status.append(icon('loader', 'spin'), 'Çalışıyor…');
     // Sohbet sonradan açıldı (ör. görevi Claude Code verdi): süren araç adımları canlı akışa bağlanır (bitince
     // işaretlenir), yanıt bekleyen onay kartları gösterilir.
-    for (const [id, c] of unfinished) { c.st.innerHTML = ''; c.st.append(icon('loader', 'spin')); live.cards.set(id, c); }
+    for (const [cid, c] of cards) { c.st.innerHTML = ''; c.st.append(icon('loader', 'spin')); live.cards.set(cid, c); }
     for (const a of data.approvals || []) showApproval(a);
   }
   Sessions.refresh();
   scrollBottom(true);
 }
 
+/** Ekrandan önceki mesajlar varsa listenin başına düğme koyar (yaklaşınca kendiliğinden yüklenir). */
+function showEarlier(first) {
+  firstRow = first;
+  earlierEl?.remove();
+  earlierEl = null;
+  if (!first) return;
+  earlierEl = h('button', { class: 'btn sm ghost earlier', onclick: loadEarlier }, icon('chat'), 'Önceki mesajları göster');
+  msgsEl.prepend(earlierEl);
+  earlierSeen.observe(earlierEl);
+}
+const earlierSeen = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting && e.target === earlierEl)) loadEarlier(); });
+
+async function loadEarlier() {
+  if (earlierBusy || !earlierEl) return;
+  earlierBusy = true;
+  const seq = loadSeq;
+  try {
+    const d = await S.rpc.call('chat.load', { id: session, before: firstRow, last: PAGE });
+    if (seq !== loadSeq || !earlierEl) return;
+    const { frag } = buildMessages(d.messages, d.turn_base || 0);
+    const [height, top] = [msgsEl.scrollHeight, msgsEl.scrollTop];
+    // Tur ortadan bölünmüşse iki yarısı tek blokta birleşir.
+    const next = earlierEl.nextElementSibling;
+    const last = frag.lastElementChild;
+    if (last?.classList.contains('assistant') && next?.classList.contains('assistant') && next !== live?.block.el) {
+      last.lastElementChild.append(...next.lastElementChild.childNodes);
+      next.remove();
+    }
+    earlierEl.after(frag);
+    showEarlier(d.first || 0);
+    msgsEl.scrollTop = top + (msgsEl.scrollHeight - height); // okunan yer yerinde kalsın
+  } catch (e) { toast(e.message, 'err'); } finally { earlierBusy = false; }
+}
+
 // ---------------------------------------------------------------- geçmişi çiz
-function renderMessages(messages) {
-  msgsEl.innerHTML = '';
-  live = null;
-  lastUsage = null;
-  // Ajanın kendi eklediği kullanıcı mesajları (auto) tur sayılmaz.
-  const userTurns = messages.filter((m) => m.role === 'user' && !m.auto).length;
-  let turnNo = (meta?.turns || userTurns) - userTurns;
+/** Kayıtları çizer. `turnNo`: bunlardan önceki tur sayısı. */
+function buildMessages(messages, turnNo) {
+  const frag = document.createDocumentFragment();
+  let usage = null;
   let block = null;
   const cards = new Map();
-  const inBlock = (el) => { if (block) block.body.append(el); else msgsEl.append(el); };
+  const inBlock = (el) => { if (block) block.body.append(el); else frag.append(el); };
   for (const m of messages) {
     if (m.role === 'compaction') {
       inBlock(compactionEl(m));
@@ -381,19 +471,22 @@ function renderMessages(messages) {
       inBlock(noteEl(m.text));
     } else if (m.role === 'user' && m.auto) {
       inBlock(noteEl(AUTO_NOTE));
+    } else if (m.role === 'user' && m.steer) {
+      inBlock(steerEl(textOf(m.content), m.voice)); // görev sürerken yazılan ek talimat: yeni tur değil
     } else if (m.role === 'user') {
       turnNo += 1;
       block = null;
-      msgsEl.append(userBubble(m, turnNo));
+      frag.append(userBubble(m, turnNo));
     } else if (m.role === 'assistant') {
-      if (!block) { block = assistantBlock(); msgsEl.append(block.el); }
+      if (!block) { block = assistantBlock(); frag.append(block.el); }
       if (m.reasoning) block.body.append(reasoningEl(m.reasoning));
       if (m.content) block.body.append(renderMarkdown(typeof m.content === 'string' ? m.content : ''));
-      if (m.usage) { block.body.append(statsEl(m.usage, m.usage.seconds, typeof m.content === 'string' ? m.content : '')); lastUsage = m.usage; }
+      if (m.usage) { block.body.append(statsEl(m.usage, m.usage.seconds, typeof m.content === 'string' ? m.content : '')); usage = m.usage; }
       for (const tc of m.tool_calls || []) {
         let args = {};
         try { args = JSON.parse(tc.function.arguments || '{}'); } catch { /* */ }
-        const c = toolCard(tc.id, tc.function.name, summarize(tc.function.name, args), false);
+        const [name, real] = realCall(tc.function.name, args);
+        const c = toolCard(tc.id, name, summarize(name, real), false);
         cards.set(tc.id, c);
         block.body.append(c.el);
       }
@@ -402,11 +495,13 @@ function renderMessages(messages) {
       if (c) { finishCard(c, isOkOutput(m.content), m.content, null); cards.delete(m.tool_call_id); }
     }
   }
-  if (!messages.length) renderEmpty();
-  renderFoot();
-  // Sonucu henüz kaydedilmemiş araç çağrıları (ajan çalışıyorsa sürüyorlar).
-  return cards;
+  // cards: sonucu henüz kaydedilmemiş araç çağrıları (ajan çalışıyorsa sürüyorlar).
+  return { frag, cards, usage };
 }
+
+const textOf = (c) => (Array.isArray(c) ? c.filter((p) => p.type === 'text').map((p) => p.text).join('\n') : c);
+
+const steerEl = (text, voice) => h('div', { class: 'steer-note' }, h('b', {}, `Siz (${voice ? 'sesli, ' : ''}görev sürerken): `), text);
 
 const AUTO_NOTE = 'Yanıt uzunluk sınırına takılıp yarıda kesildi; ajan kaldığı yerden devam etti.';
 
@@ -418,10 +513,13 @@ function noteEl(text) {
 function compactionEl(c) {
   const what = c.kind === 'summary'
     ? 'Bağlam doldu; eski kısım bir çalışma özetiyle değiştirildi'
-    : 'Bağlam doldu; eski araç çıktıları ve dosya içerikleri kısaltıldı';
+    : c.kind === 'quick'
+      ? 'Uzun sohbet beklemeden açılsın diye eski kısmın yerine kısa bir dökümü geçti'
+      : 'Bağlam doldu; eski araç çıktıları ve dosya içerikleri kısaltıldı';
   const nums = c.before && c.after ? ` (~${fmtTok(c.before)} → ~${fmtTok(c.after)} token)` : '';
+  const end = c.kind === 'quick' ? 'Yazışmanın tamamı burada duruyor; Feride gerekince içinde arar.' : 'Görev kesintisiz sürdü.';
   return h('div', { class: 'compaction', title: 'Sohbet geçmişinin tamamı burada duruyor; model bundan sonra özeti ve son adımları görüyor. Görev durmadan devam etti.' },
-    h('div', { class: 'line' }, icon('layers'), h('span', {}, `${what}${nums}. Görev kesintisiz sürdü.`)),
+    h('div', { class: 'line' }, icon('layers'), h('span', {}, `${what}${nums}. ${end}`)),
     c.summary ? h('details', {}, h('summary', {}, 'Özeti göster'), h('div', { class: 'sum' }, renderMarkdown(c.summary))) : null);
 }
 
@@ -431,18 +529,46 @@ function isOkOutput(content) {
 }
 
 function userBubble(m, turnNo) {
-  let text = m.content;
+  const text = textOf(m.content);
   const imgs = [];
   if (Array.isArray(m.content)) {
-    text = m.content.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
-    for (const p of m.content) if (p.type === 'image_url') imgs.push(p.image_url.url);
+    for (const p of m.content) {
+      if (p.type === 'image_url') imgs.push(h('img', { src: p.image_url.url }));
+      else if (p.type === 'image_ref') imgs.push(refImage(p));
+    }
   }
-  const cp = checkpoints.find((c) => c.turn === turnNo);
   const foot = h('div', { class: 'turn-foot', style: { justifyContent: 'flex-end' } },
-    h('button', { class: 'btn sm ghost', title: 'Kopyala', onclick: () => copyText(text) }, icon('copy')),
-    cp ? h('button', { class: 'btn sm ghost', title: `Bu mesajdan sonra ajanın değiştirdiği ${cp.files.length}+ dosyayı geri al`, onclick: () => revert(turnNo) }, icon('undo'), 'Değişiklikleri geri al') : null);
-  return h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, m.voice ? icon('mic', 'voice-mark') : null, text), imgs.length ? h('div', { class: 'imgs' }, imgs.map((src) => h('img', { src }))) : null, foot);
+    h('button', { class: 'btn sm ghost', title: 'Kopyala', onclick: () => copyText(text) }, icon('copy')));
+  const el = h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, m.voice ? icon('mic', 'voice-mark') : null, text), imgs.length ? h('div', { class: 'imgs' }, imgs) : null, foot);
+  el.dataset.turn = turnNo;
+  addUndo(el);
+  return el;
 }
+
+/** Bu mesajın turunda ajan dosya değiştirdiyse "Değişiklikleri geri al" düğmesi. */
+function addUndo(bubble) {
+  const turn = Number(bubble.dataset.turn);
+  const cp = checkpoints.find((c) => c.turn === turn);
+  if (!cp || bubble.querySelector('.undo-btn')) return;
+  bubble.querySelector('.turn-foot').append(h('button', { class: 'btn sm ghost undo-btn', title: `Bu mesajdan sonra ajanın değiştirdiği ${cp.files.length}+ dosyayı geri al`, onclick: () => revert(turn) }, icon('undo'), 'Değişiklikleri geri al'));
+}
+
+/** Büyük görseller geçmişle birlikte gelmez; ekrana yaklaşınca ayrıca istenir. */
+function refImage(ref) {
+  const el = h('img', { class: 'lazy', alt: 'Görsel', decoding: 'async' });
+  lazyRefs.set(el, { id: session, n: ref.n, part: ref.part });
+  lazySeen.observe(el);
+  return el;
+}
+const lazyRefs = new WeakMap();
+const lazySeen = new IntersectionObserver((es) => {
+  for (const { isIntersecting, target } of es) {
+    if (!isIntersecting) continue;
+    lazySeen.unobserve(target);
+    S.rpc.call('chat.image', lazyRefs.get(target)).then((src) => { target.src = src; target.classList.remove('lazy'); })
+      .catch(() => { target.alt = 'Görsel yüklenemedi'; });
+  }
+}, { rootMargin: '200px' });
 
 async function revert(turn) {
   const files = checkpoints.filter((c) => c.turn >= turn).flatMap((c) => c.files);
@@ -474,6 +600,12 @@ const TOOL_LABEL = {
   remember: 'Hafızaya kaydedildi', recall: 'Hafıza', spawn_agent: 'Alt ajan', read_document: 'Belge okundu', edit_document: 'Belge', open_in_system: 'Açıldı',
   save_skill: 'Skill kaydedildi', process: 'Arka plan işlemi', browser: 'Tarayıcı', uzmana_danis: 'Uzman model',
 };
+
+/** `mcp` aracıyla yapılan çağrı, canlı görünümdeki gibi asıl aracın adı ve parametreleriyle gösterilir. */
+function realCall(name, a) {
+  if (name !== 'mcp' || !a?.tool) return [name, a];
+  return [`mcp__${String(a.tool).replace(/^mcp__/, '').replace(/[/.:]/, '__')}`, a.arguments || {}];
+}
 
 function summarize(name, a) {
   switch (name) {
@@ -561,13 +693,27 @@ function liveText() {
 
 function flushText() {
   if (!live?.textEl) return;
-  live.textEl.innerHTML = '';
-  live.textEl.append(renderMarkdown(live.text));
+  const t0 = performance.now();
+  live.textEl.replaceChildren(renderMarkdown(live.text));
+  live.drawMs = performance.now() - t0;
 }
 
+/** Metni düğümün sonuna ekler (uzun düşüncede her sözcükte bütün metin yeniden yazılmasın). */
+function appendText(el, text) {
+  if (el.lastChild?.nodeType === Node.TEXT_NODE) el.lastChild.appendData(text);
+  else el.append(text);
+}
+
+const nearBottom = () => msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 160;
+
 function scrollBottom(force) {
-  const near = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 160;
-  if (force || near) msgsEl.scrollTop = msgsEl.scrollHeight;
+  if (force || nearBottom()) msgsEl.scrollTop = msgsEl.scrollHeight;
+}
+
+/** Sık gelen olaylarda (her sözcük) sayfa düzeni kare başına en çok bir kez hesaplanır. */
+let scrollRaf = 0;
+function scrollSoon() {
+  if (!scrollRaf) scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; scrollBottom(); });
 }
 
 export function onAgentEvent(ev) {
@@ -584,7 +730,7 @@ export function onAgentEvent(ev) {
 function handleEvent(ev) {
   switch (ev.kind) {
     case 'start':
-      if (ev.title_needed) setTimeout(() => S.rpc.call('chat.load', { id: session }).then((d) => { meta = d.meta; titleEl.textContent = d.meta.title; }), 300);
+      if (ev.title_needed) setTimeout(syncInfo, 300);
       live.status.innerHTML = '';
       live.status.append(icon('loader', 'spin'), 'Düşünüyor…');
       break;
@@ -594,7 +740,7 @@ function handleEvent(ev) {
       break;
     case 'reasoning':
       if (!live.reasoningEl) { live.reasoningEl = reasoningEl(''); live.block.body.insertBefore(live.reasoningEl, live.status); }
-      live.reasoningEl.bodyEl.textContent += ev.text;
+      appendText(live.reasoningEl.bodyEl, ev.text);
       live.status.innerHTML = '';
       live.status.append(icon('brain'), 'Düşünüyor…');
       break;
@@ -611,7 +757,17 @@ function handleEvent(ev) {
     case 'content':
       liveText();
       live.text += ev.text;
-      if (!live.renderTimer) live.renderTimer = setTimeout(() => { live && (live.renderTimer = null, flushText(), scrollBottom()); }, 70);
+      // Uzun yanıtta çizim yavaşlar: aralığı ona göre açılır, ekran ve mikrofon hep akıcı kalır.
+      if (!live.renderTimer) {
+        const l = live;
+        l.renderTimer = setTimeout(() => {
+          if (live !== l) return;
+          l.renderTimer = null;
+          const near = nearBottom();
+          flushText();
+          if (near) scrollBottom(true);
+        }, Math.min(1500, Math.max(70, 8 * (l.drawMs || 0))));
+      }
       live.status.innerHTML = '';
       break;
     case 'tool_start': {
@@ -664,7 +820,21 @@ function handleEvent(ev) {
     default:
       break;
   }
-  scrollBottom();
+  if (ev.kind !== 'content') scrollSoon(); // yanıt metninde çizimden sonra kaydırılır
+}
+
+/** Başlığı ve geri alma düğmelerini günceller (tur bitince; geçmiş yeniden yüklenmez, ekran donmaz). */
+async function syncInfo() {
+  const id = session;
+  if (!id) return;
+  try {
+    const d = await S.rpc.call('chat.info', { id });
+    if (session !== id) return;
+    meta = d.meta;
+    checkpoints = d.checkpoints || [];
+    titleEl.textContent = meta.title;
+    msgsEl.querySelectorAll('.msg.user').forEach(addUndo);
+  } catch { /* sohbet silinmiş olabilir */ }
 }
 
 /** Dışarıdan başlatılan görevlerin bildirimi (sohbet açık değilse). */
@@ -753,26 +923,8 @@ async function finishLive(ev) {
     live = null;
     if (S.settings?.voice?.auto_speak && finalText && !ev.error && !Live.isActive()) speak(finalText);
   }
-  // Kalıcı geçmişle eşitle (geri alma düğmeleri, kimlikler). Hata ve durdurma notları geçmişe
-  // yazılmadığı için yeniden çizimden sonra tekrar eklenir.
-  const note = () => {
-    const parts = [];
-    if (ev.error) parts.push(h('div', { class: 'error-box' }, ev.error));
-    else if (reasons[ev.reason]) parts.push(h('div', { class: 'status-line' }, icon('info'), reasons[ev.reason]));
-    if (ev.usage && ev.reason !== 'completed' && ev.reason !== 'length') parts.push(statsEl(ev.usage, ev.seconds));
-    if (!parts.length) return;
-    let body = msgsEl.lastElementChild?.classList.contains('assistant') ? msgsEl.lastElementChild.lastElementChild : null;
-    if (!body) { const b = assistantBlock(); msgsEl.append(b.el); body = b.body; }
-    body.append(...parts);
-  };
-  setTimeout(() => session && S.rpc.call('chat.load', { id: session }).then((d) => {
-    meta = d.meta;
-    checkpoints = d.checkpoints || [];
-    titleEl.textContent = d.meta.title;
-    renderMessages(d.messages);
-    note();
-    scrollBottom(true);
-  }).catch(() => {}), 150);
+  if (stale && !ev.error) setTimeout(() => { if (!running) reloadCurrent(); }, 150);
+  else setTimeout(syncInfo, 150);
   if (document.hidden && 'Notification' in window && Notification.permission === 'granted') new Notification('FerIDE', { body: ev.error ? 'Görev hatayla bitti.' : 'Görev tamamlandı.' });
 }
 
@@ -798,7 +950,7 @@ async function send() {
 async function steer(text) {
   input.value = '';
   autosize();
-  const note = h('div', { class: 'steer-note' }, h('b', {}, 'Siz (görev sürerken): '), text);
+  const note = steerEl(text, false);
   if (live) live.block.body.insertBefore(note, live.status);
   else msgsEl.append(note);
   scrollBottom(true);
@@ -825,15 +977,17 @@ async function submit(text, images, voice) {
     return false;
   }
   if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
-  if (!session) msgsEl.innerHTML = '';
+  if (!session) { msgsEl.innerHTML = ''; showEarlier(0); }
   const content = images.length ? [{ type: 'text', text }, ...images.map((u) => ({ type: 'image_url', image_url: { url: u } }))] : text;
-  msgsEl.append(userBubble({ content, voice }, 0));
+  const bubble = userBubble({ content, voice }, 0);
+  msgsEl.append(bubble);
   setRunning(true);
   live = newLiveBlock();
   live.status.append(icon('loader', 'spin'), 'Gönderiliyor…');
   scrollBottom(true);
   try {
     const r = await S.rpc.call('chat.send', { session, text, images, voice });
+    bubble.dataset.turn = r.turn;
     if (!session) { session = r.session; store('session', session); Sessions.refresh(); }
     return true;
   } catch (e) {

@@ -38,7 +38,7 @@ pub struct McpConfig {
     pub other: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct McpTool {
     pub server: String,
     pub name: String,
@@ -47,6 +47,85 @@ pub struct McpTool {
     pub description: String,
     pub input_schema: Value,
     pub read_only: bool,
+}
+
+impl McpTool {
+    fn required(&self) -> Vec<&str> {
+        self.input_schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+    }
+
+    /// Kısa imza: `search_repositories(query*, page, perPage)`.
+    fn signature(&self) -> String {
+        let req = self.required();
+        let rest = self.input_schema["properties"].as_object().into_iter().flat_map(|p| p.keys()).filter(|k| !req.contains(&k.as_str()));
+        let params: Vec<String> = req.iter().map(|r| format!("{r}*")).chain(rest.cloned()).collect();
+        format!("{}({})", self.name, params.join(", "))
+    }
+
+    fn describe(&self) -> String {
+        let schema = crate::util::truncate_end(&self.input_schema.to_string(), 6000);
+        format!("{}/{}: {}\nParametreleri (JSON şeması): {schema}", self.server, self.name, self.description)
+    }
+}
+
+/// Araçların tanımları toplamda bundan kısaysa modele tek tek verilir.
+const DIRECT_LIMIT: usize = 6000;
+/// Tek araçlı sunumda listenin hedef uzunluğu: sığıyorsa açıklamalar da yazılır.
+const LIST_LIMIT: usize = 5000;
+
+/// Modele verilecek araç tanımları. Çok sayıda MCP aracı her sohbetin başında on binlerce karakter tutar ve yerel model
+/// hepsini okur; o zaman tek bir `mcp` aracı tanımlanır: açıklamasında araçların kısa imzaları durur, ayrıntı istenince
+/// verilir (bkz. `McpManager::resolve`).
+pub fn specs(tools: &[McpTool]) -> Vec<Value> {
+    let spec = |name: &str, desc: String, params: &Value| json!({"type": "function", "function": {"name": name, "description": desc, "parameters": params}});
+    let direct: Vec<Value> =
+        tools.iter().map(|t| spec(&t.full_name, format!("[MCP: {}] {}", t.server, t.description), &t.input_schema)).collect();
+    if direct.iter().map(|d| d.to_string().len()).sum::<usize>() < DIRECT_LIMIT {
+        return direct;
+    }
+    let list = |level: u8| {
+        let mut out = String::new();
+        let mut server = "";
+        for t in tools {
+            if t.server != server {
+                server = &t.server;
+                out.push_str(&format!("\n## {server}\n"));
+            }
+            let line = match level {
+                0 => {
+                    let first = t.description.lines().next().unwrap_or("").split(". ").next().unwrap_or("");
+                    format!("{}: {}", t.signature(), crate::util::truncate_end(first, 100))
+                }
+                1 => t.signature(),
+                _ => t.name.clone(),
+            };
+            out.push_str(&format!("- {line}\n"));
+        }
+        out
+    };
+    let text = (0..2).map(list).find(|l| l.len() <= LIST_LIMIT).unwrap_or_else(|| list(2));
+    let desc = format!(
+        "Bağlı MCP sunucularının araçlarını çalıştırır. Dosya, komut ve web işlerinde önce kendi araçlarını kullan; bunlar ek \
+         yetenekler içindir. Bir aracın parametrelerinden emin değilsen yalnızca `tool` ver: açıklaması döner. Araçlar \
+         (* zorunlu parametre):\n{text}"
+    );
+    let params = json!({"type": "object", "properties": {
+        "tool": {"type": "string", "description": "sunucu/araç, ör. github/search_repositories"},
+        "arguments": {"type": "object", "description": "Aracın parametreleri"}
+    }, "required": ["tool"]});
+    vec![spec("mcp", desc, &params)]
+}
+
+/// Bir sunucunun bilinen araçları (`cache/mcp_tools.json`): sunucu daha açılırken de listelenir, böylece modele giden
+/// araç listesi FerIDE açılırken değişmez (değişirse yerel model sabit metni baştan okur).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Known {
+    command: String,
+    tools: Vec<McpTool>,
+}
+
+fn command_line(sc: &ServerConfig) -> String {
+    format!("{} {}", sc.command, sc.args.join(" "))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -104,6 +183,9 @@ pub struct McpManager {
     events: EventBus,
     servers: Mutex<BTreeMap<String, ServerEntry>>,
     roots: Mutex<Vec<PathBuf>>,
+    known: Mutex<BTreeMap<String, Known>>,
+    /// Kapanmış bir sunucuyu aynı anda iki çağrı birden başlatmasın.
+    reviving: tokio::sync::Mutex<()>,
 }
 
 pub fn sanitize(s: &str) -> String {
@@ -112,7 +194,36 @@ pub fn sanitize(s: &str) -> String {
 
 impl McpManager {
     pub fn new(paths: Paths, events: EventBus) -> Self {
-        Self { paths, events, servers: Mutex::new(BTreeMap::new()), roots: Mutex::new(vec![]) }
+        let known = std::fs::read(known_file(&paths)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self {
+            paths,
+            events,
+            servers: Mutex::new(BTreeMap::new()),
+            roots: Mutex::new(vec![]),
+            known: Mutex::new(known),
+            reviving: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Sunucunun araçlarını sonraki açılış için saklar (`None`: sunucu açılamıyor, unutulur).
+    fn remember(&self, name: &str, tools: Option<Vec<McpTool>>) {
+        let cfg = self.load_config();
+        let new = tools.and_then(|tools| Some(Known { command: command_line(cfg.servers.get(name)?), tools }));
+        let mut g = self.known.lock().unwrap();
+        if g.get(name) == new.as_ref() {
+            return;
+        }
+        match new {
+            Some(k) => g.insert(name.to_string(), k),
+            None => g.remove(name),
+        };
+        let _ = crate::util::write_atomic(&known_file(&self.paths), &serde_json::to_vec(&*g).unwrap_or_default());
+    }
+
+    /// Sunucu açılıyor: araçları önceki açılıştan biliniyorsa hemen listelenir.
+    fn announce(&self, name: &str, sc: &ServerConfig) {
+        let known = self.known.lock().unwrap().get(name).filter(|k| k.command == command_line(sc)).map(|k| k.tools.clone());
+        self.set_status(name, "starting", None, None, known);
     }
 
     pub fn load_config(&self) -> McpConfig {
@@ -167,7 +278,7 @@ impl McpManager {
                 if sc.disabled {
                     st.state = "disabled".into();
                 }
-                st.command = format!("{} {}", sc.command, sc.args.join(" "));
+                st.command = command_line(sc);
                 st.description = sc.description.clone();
                 let cmd = resolve_command(&self.paths, &sc.command);
                 st.missing_runtime = if crate::proc::which_in(&cmd, &path_var).is_none() {
@@ -199,6 +310,7 @@ impl McpManager {
             if sc.disabled {
                 continue;
             }
+            self.announce(&name, &sc);
             let me = Arc::clone(self);
             tokio::spawn(async move {
                 if let Err(e) = me.start(&name, &sc).await {
@@ -215,6 +327,7 @@ impl McpManager {
         if sc.disabled {
             return Ok(());
         }
+        self.announce(name, &sc);
         self.start(name, &sc).await
     }
 
@@ -263,10 +376,10 @@ impl McpManager {
     }
 
     async fn start(self: &Arc<Self>, name: &str, sc: &ServerConfig) -> anyhow::Result<()> {
-        self.set_status(name, "starting", None, None, None);
         let res = self.start_inner(name, sc).await;
         if let Err(e) = &res {
             self.set_status(name, "error", Some(e.to_string()), None, Some(vec![]));
+            self.remember(name, None);
         }
         res
     }
@@ -384,10 +497,13 @@ impl McpManager {
                     }
                 }
             }
-            // Süreç kapandı
-            let still = me.servers.lock().unwrap().get(&rname).map(|e| e.status.state == "ready").unwrap_or(false);
+            // Süreç kapandı: yanıt bekleyenler zaman aşımını beklemesin. Araçlar listede kalır; sıradaki çağrı sunucuyu
+            // yeniden başlatır (bkz. `connected`).
+            pending.lock().unwrap().clear();
+            let ours = |e: &ServerEntry| e.status.state == "ready" && e.client.as_ref().is_some_and(|c| Arc::ptr_eq(&c.pending, &pending));
+            let still = me.servers.lock().unwrap().get(&rname).is_some_and(ours);
             if still {
-                me.set_status(&rname, "error", Some("Sunucu kapandı".into()), None, Some(vec![]));
+                me.set_status(&rname, "error", Some("Sunucu kapandı; gerekince yeniden başlatılır".into()), None, None);
             }
         });
         // Süreç bitince kaynakları bırak.
@@ -407,6 +523,7 @@ impl McpManager {
             )
             .await
             .map_err(|e| {
+                client.kill.kill_tree();
                 let tail = stderr_tail.lock().unwrap().join("\n");
                 anyhow::anyhow!("başlatma başarısız: {e}{}", if tail.is_empty() { String::new() } else { format!("\n{tail}") })
             })?;
@@ -451,23 +568,74 @@ impl McpManager {
                 }
             }
         }
-        self.set_status(name, "ready", None, None, Some(tools));
+        self.set_status(name, "ready", None, None, Some(tools.clone()));
+        self.remember(name, Some(tools));
+    }
+
+    /// Modelin `mcp` çağrısını (bkz. `specs`) asıl araca çevirir: (tam ad, parametreler). `Err`: modele verilecek yanıt
+    /// (araç yok, parametre eksik ya da yalnızca açıklaması istendi).
+    pub fn resolve(&self, args: &Value) -> Result<(String, Value), String> {
+        let tools = self.tools();
+        let key = |s: &str| sanitize(s).replace("__", "_").to_lowercase();
+        let raw = args["tool"].as_str().unwrap_or("").trim();
+        let want = key(raw.trim_start_matches("mcp__"));
+        let mut by_name = tools.iter().filter(|t| key(&t.name) == want);
+        let only = by_name.next().filter(|_| by_name.next().is_none());
+        let Some(t) = tools.iter().find(|t| key(&format!("{}/{}", t.server, t.name)) == want).or(only) else {
+            let words: Vec<&str> = want.split(['_', '-']).filter(|w| w.len() > 2).collect();
+            let mut near: Vec<(usize, String)> = tools
+                .iter()
+                .map(|t| format!("{}/{}", t.server, t.name))
+                .map(|n| (words.iter().filter(|w| n.to_lowercase().contains(*w)).count(), n))
+                .filter(|(score, _)| *score > 0)
+                .collect();
+            near.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let names: Vec<String> = near.into_iter().take(12).map(|(_, n)| n).collect();
+            let hint = if names.is_empty() { "Adı aracın açıklamasındaki listeden al.".into() } else { format!("Benzerleri: {}", names.join(", ")) };
+            return Err(format!("'{raw}' adında bir MCP aracı yok. {hint}"));
+        };
+        let given = match &args["arguments"] {
+            Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+            // Parametreler `arguments` yerine doğrudan yazılmış.
+            Value::Null => {
+                let rest = args.as_object().into_iter().flatten().filter(|(k, _)| *k != "tool" && *k != "arguments");
+                Value::Object(rest.map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
+            v => v.clone(),
+        };
+        let given = if given.is_object() { given } else { json!({}) };
+        let missing: Vec<&str> = t.required().into_iter().filter(|r| given[*r].is_null()).collect();
+        if !missing.is_empty() {
+            return Err(format!("Çağrılmadı; zorunlu parametreler: {}.\n{}", missing.join(", "), t.describe()));
+        }
+        Ok((t.full_name.clone(), given))
+    }
+
+    /// Sunucunun bağlantısı: açılıyorsa beklenir, kapandıysa yeniden başlatılır.
+    async fn connected(self: &Arc<Self>, server: &str) -> anyhow::Result<Arc<Client>> {
+        let state = || {
+            let g = self.servers.lock().unwrap();
+            g.get(server).map(|e| (e.status.state.clone(), e.client.clone())).unwrap_or_default()
+        };
+        // Açılış sınırlı sürer (bkz. `start_inner`): sonunda "ready" ya da "error" olur.
+        while state().0 == "starting" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let ("ready", Some(c)) = (state().0.as_str(), state().1) {
+            return Ok(c);
+        }
+        let _one = self.reviving.lock().await;
+        if state().0 != "ready" {
+            self.restart(server).await?;
+        }
+        state().1.ok_or_else(|| anyhow::anyhow!("MCP sunucusu çalışmıyor: {server}"))
     }
 
     /// MCP aracını çağırır; içerik metne çevrilir.
-    pub async fn call(&self, full_name: &str, args: Value) -> anyhow::Result<(String, bool)> {
-        let (client, tool) = {
-            let g = self.servers.lock().unwrap();
-            let mut found = None;
-            for e in g.values() {
-                if let Some(t) = e.tools.iter().find(|t| t.full_name == full_name) {
-                    found = Some((e.client.clone(), t.clone()));
-                    break;
-                }
-            }
-            found.ok_or_else(|| anyhow::anyhow!("MCP aracı bulunamadı: {full_name}"))?
-        };
-        let client = client.ok_or_else(|| anyhow::anyhow!("MCP sunucusu çalışmıyor: {}", tool.server))?;
+    pub async fn call(self: &Arc<Self>, full_name: &str, args: Value) -> anyhow::Result<(String, bool)> {
+        let tool = self.tools().into_iter().find(|t| t.full_name == full_name);
+        let tool = tool.ok_or_else(|| anyhow::anyhow!("MCP aracı bulunamadı: {full_name}"))?;
+        let client = self.connected(&tool.server).await?;
         let r = client
             .request("tools/call", json!({"name": tool.name, "arguments": args}), Duration::from_secs(180))
             .await
@@ -486,8 +654,16 @@ impl McpManager {
         if out.is_empty() && !r["structuredContent"].is_null() {
             out.push(r["structuredContent"].to_string());
         }
+        if is_error {
+            // Kısa imzayla çağrıldıysa model parametrelerin ayrıntısını görmemiş olabilir.
+            out.push(format!("[Aracın tanımı] {}", tool.describe()));
+        }
         Ok((out.join("\n"), is_error))
     }
+}
+
+fn known_file(paths: &Paths) -> PathBuf {
+    paths.cache().join("mcp_tools.json")
 }
 
 fn path_to_uri(p: &std::path::Path) -> String {
@@ -595,6 +771,54 @@ mod tests {
         assert_eq!(sanitize("my.server/x"), "my_server_x");
     }
 
+    fn tool(server: &str, name: &str, required: &[&str], optional: &[&str], desc: &str) -> McpTool {
+        let props: serde_json::Map<String, Value> = required.iter().chain(optional).map(|k| (k.to_string(), json!({"type": "string"}))).collect();
+        McpTool {
+            server: server.into(),
+            name: name.into(),
+            full_name: format!("mcp__{}__{}", sanitize(server), sanitize(name)),
+            description: desc.into(),
+            input_schema: json!({"type": "object", "properties": props, "required": required}),
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn many_tools_are_offered_through_one_short_tool() {
+        let few = [tool("fetch", "fetch", &["url"], &["raw"], "Sayfa okur.")];
+        assert_eq!(specs(&few)[0]["function"]["name"], "mcp__fetch__fetch");
+        assert!(specs(&[]).is_empty());
+
+        let mut many: Vec<McpTool> = (0..40).map(|i| tool("github", &format!("tool_{i}"), &["owner", "repo"], &["page"], &"Uzun açıklama. ".repeat(20))).collect();
+        many.push(tool("my.db", "search-rows", &["query"], &[], "Satır arar"));
+        many.push(tool("fetch", "fetch", &["url"], &["raw"], "Sayfa okur."));
+        let s = specs(&many);
+        assert_eq!((s.len(), s[0]["function"]["name"].as_str().unwrap()), (1, "mcp"));
+        let desc = s[0]["function"]["description"].as_str().unwrap();
+        assert!(desc.contains("## github\n") && desc.contains("- tool_7(owner*, repo*, page): Uzun açıklama\n"), "{desc}");
+        assert!(desc.len() < 6000 && s == specs(&many), "kısa ve her seferinde aynı olmalı");
+
+        let dir = tempfile::tempdir().unwrap();
+        let m = McpManager::new(Paths::with_data_dir(dir.path().to_path_buf()), EventBus::new());
+        m.set_status("hepsi", "ready", None, None, Some(many));
+        // Ad farklı biçimlerde yazılabilir; parametreler metin olarak ya da doğrudan verilebilir.
+        let want = ("mcp__github__tool_7".to_string(), json!({"owner": "a", "repo": "b"}));
+        for a in [
+            json!({"tool": "github/tool_7", "arguments": {"owner": "a", "repo": "b"}}),
+            json!({"tool": "mcp__github__tool_7", "arguments": "{\"owner\": \"a\", \"repo\": \"b\"}"}),
+            json!({"tool": "github.tool_7", "owner": "a", "repo": "b"}),
+            json!({"tool": "tool_7", "arguments": {"owner": "a", "repo": "b"}}),
+        ] {
+            assert_eq!(m.resolve(&a).unwrap(), want, "{a}");
+        }
+        assert_eq!(m.resolve(&json!({"tool": "my.db/search-rows", "arguments": {"query": "x"}})).unwrap().0, "mcp__my_db__search-rows");
+        // Eksik parametre ve yalnızca ad: aracın tanımı döner. Olmayan araç: benzerleri.
+        assert!(m.resolve(&json!({"tool": "github/tool_7", "arguments": {"owner": "a"}})).unwrap_err().contains("zorunlu parametreler: repo."));
+        assert!(m.resolve(&json!({"tool": "fetch/fetch"})).unwrap_err().contains("Sayfa okur."));
+        assert!(m.resolve(&json!({"tool": "github/search_rows"})).unwrap_err().contains("my.db/search-rows"));
+        assert!(m.resolve(&json!({})).is_err());
+    }
+
     /// Gerçek bir MCP sunucusuyla uçtan uca deneme (Python varsa).
     #[tokio::test]
     async fn python_sqlite_server_roundtrip() {
@@ -616,7 +840,7 @@ mod tests {
             },
         );
         std::fs::write(paths.mcp_config(), serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let m = Arc::new(McpManager::new(paths, EventBus::new()));
+        let m = Arc::new(McpManager::new(paths.clone(), EventBus::new()));
         m.restart("sql").await.unwrap();
         let tools = m.tools();
         assert!(!tools.is_empty(), "araç yok");
@@ -624,6 +848,24 @@ mod tests {
         if let Some(w) = write {
             let _ = m.call(&w, json!({"query": "CREATE TABLE t(x INTEGER)"})).await;
         }
+        // Sunucu çökerse araçlar listede kalır ve sıradaki çağrı onu yeniden başlatır.
+        let state = || m.servers.lock().unwrap()["sql"].status.state.clone();
+        m.servers.lock().unwrap()["sql"].client.as_ref().unwrap().kill.kill_tree();
+        for _ in 0..100 {
+            if state() == "error" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(state(), "error");
+        assert_eq!(m.tools(), tools);
+        let (text, failed) = m.call("mcp__sql__list_tables", json!({})).await.unwrap();
+        assert!(!failed && text.contains('t'), "{text}");
+        m.stop_all();
+        // Sonraki açılışta araçlar sunucu hazır olmadan bilinir.
+        let m = Arc::new(McpManager::new(paths, EventBus::new()));
+        m.start_all();
+        assert_eq!(m.tools(), tools);
         m.stop_all();
     }
 

@@ -1103,7 +1103,20 @@ impl Deps {
         };
         let dest = self.paths.tools().join("whisper");
         let exe = dest.join(if cfg!(windows) { "whisper-server.exe" } else { "whisper-server" });
-        if !exe.is_file() {
+        let d = dest.clone();
+        let genuine = tokio::task::spawn_blocking(move || crate::voice::genuine_server(&d, crate::voice::GENUINE_SERVER)).await?;
+        if genuine.is_none() {
+            // Yerine başka bir program konmuşsa o dosya silinmez, adı değiştirilir; özgünü yeniden indirilir.
+            if exe.is_file() {
+                let mut aside = dest.join("whisper-server-degistirilmis.exe");
+                let mut n = 2;
+                while aside.exists() {
+                    aside = dest.join(format!("whisper-server-degistirilmis-{n}.exe"));
+                    n += 1;
+                }
+                std::fs::rename(&exe, &aside)?;
+                tracing::warn!("değiştirilmiş konuşma tanıma programı kenara alındı: {}", aside.display());
+            }
             let file = self.paths.cache().join(asset);
             self.download("voice", &format!("{WHISPER_GPU_RELEASE}/{asset}"), &file, "GPU konuşma tanıma (whisper.cpp)").await?;
             let sums = self

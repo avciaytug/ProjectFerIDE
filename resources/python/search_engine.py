@@ -12,8 +12,9 @@ except ImportError:
 
 def search_web(query, max_results=5):
     try:
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=max_results))
+        # Varsayılan 5 sn'lik süre yavaş yanıtlarda "sonuç yok" dedirtiyordu.
+        with DDGS(timeout=12) as ddgs:
+            results = list(ddgs.text(query, region="tr-tr", max_results=max_results))
             print(json.dumps(results))
     except Exception as e:
         print(json.dumps([{"error": f"Arama hatası: {str(e)}"}]))

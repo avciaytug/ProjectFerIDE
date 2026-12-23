@@ -4,15 +4,36 @@ use std::path::Path;
 
 /// Dosyayı önce geçici dosyaya yazar, sonra yerine taşır (yarım yazılmış dosya kalmaz).
 pub fn write_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    replace_file(path, data, false)
+}
+
+/// [`write_atomic`] gibi, ama verinin diske inmesi de beklenir: elektrik kesilse bile dosya ya eski ya yeni haliyle kalır.
+/// Seyrek yazılan ve kaybı büyük olan dosyalar (ayarlar, sırlar) için.
+pub fn write_durable(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    replace_file(path, data, true)
+}
+
+fn replace_file(path: &Path, data: &[u8], sync: bool) -> anyhow::Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!(
-        "{}.tmp{}",
+        "{}.tmp{}-{}",
         path.extension().and_then(|e| e.to_str()).unwrap_or(""),
-        std::process::id()
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    std::fs::write(&tmp, data)?;
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        if sync { f.sync_all() } else { Ok(()) }
+    });
+    if let Err(e) = written {
+        // Disk doluysa yarım kalan geçici dosya bırakılmaz.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     // Windows'ta hedef açıksa rename başarısız olabilir; birkaç kez dene.
     let mut last = None;
     for _ in 0..5 {

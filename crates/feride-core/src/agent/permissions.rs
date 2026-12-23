@@ -4,8 +4,8 @@
 //! doğrudan çalışır, kullanıcıya sorulur ya da engellenir.
 //!
 //! * Yıkıcı komutlar (disk biçimlendirme, `rm -rf /`, gölge kopya silme…) HİÇBİR modda çalışmaz.
-//! * FerIDE'nin kendi ayarları ve sırları ajan tarafından değiştirilemez (izinlerini
-//!   kendisi yükseltemesin diye).
+//! * FerIDE'nin kendi ayarları, sırları ve program dosyaları ajan tarafından değiştirilemez (izinlerini
+//!   kendisi yükseltemesin, sesli sohbeti ya da model sunucusunu bozmasın diye).
 //! * Kimlik bilgisi klasörleri (.ssh, .aws…) ve başlangıç (autostart) konumları her
 //!   modda onaya tabidir.
 //! * Yerel ağ/loopback adreslerine istek her modda onaya tabidir (SSRF koruması).
@@ -49,6 +49,8 @@ static CATASTROPHIC: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\bchown\s+-R\s+\S+\s+/\s*($|[;&|])",
         r"(?i)\bformat(\.com)?\s+[a-z]:",
         r"(?i)Remove-Item\b.*-Recurse.*\s[A-Z]:\\?\*?\s*($|;|\|)",
+        // Kullanıcı klasörünün tamamı.
+        r#"(?i)\b(rm|rd|rmdir|Remove-Item|ri)\b[^\n;|&]*\s-?/?(r|s|rf|fr|recurse)\b[^\n;|&]*\s["']?(~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%|(/[a-z]|[a-z]:|/mnt/[a-z])[/\\]Users[/\\][^/\\\s"']+)[/\\]?\*?["']?\s*($|[\n;|&]|-)"#,
         r"(?i)\b(rd|rmdir)\s+/s\b.*\s[a-z]:\\?\s*($|&|\|)",
         r"(?i)\bdel\s+(/[a-z]\s+)*[a-z]:\\\*",
         r"(?i)\bdiskpart\b",
@@ -136,6 +138,89 @@ pub fn kills_own_processes(text: &str, model_pid: Option<u32>, model_port: Optio
     }
     if has_number(app_pid.into()) {
         return Some("FerIDE'nin kendi süreç numarasını hedefliyor");
+    }
+    None
+}
+
+/// Komut FerIDE'nin kendi program ya da ayar dosyalarını değiştiriyor mu? Değiştiriyorsa hangisini, ona göre metin döner.
+/// `text`: komut ve çalıştırdığı betiklerin içeriği; `data`: FerIDE'nin veri klasörü. Okumak ve oradaki programları
+/// çalıştırmak serbesttir.
+///
+/// Ajan, kullanıcının sesini ortamdan ayırmak isterken konuşma tanıma programının yerine kendi yazdığını koydu; o da
+/// kullanıcının söylediklerinin çoğunu atıyordu ve saatte ~18 GB bellek sızdırıyordu (2026-12-21).
+pub fn changes_own_files(text: &str, data: &Path) -> Option<&'static str> {
+    const PROGRAMS: &str = "program dosyalarını (konuşma tanıma, model sunucusu, yardımcı betikler)";
+    let name = regex::escape(&data.file_name()?.to_string_lossy());
+    let t = text.replace('\\', "/").replace("//", "/");
+    let re = |r: String| Regex::new(&format!("(?im){r}")).ok();
+    // Veri klasörünün kendisi siliniyor.
+    let whole = re(format!(r#"\b(rm|rmdir|rd|del|remove-item)\b[^\n;|&]*[/\s"'~]{name}/?\*?["']?\s*($|[;|&])"#))?;
+    if whole.is_match(&t) {
+        return Some("bütün verilerini (sohbetler, modeller, ayarlar)");
+    }
+    let own = format!(r"{name}/(?:tools|resources|bin/llama-cpp|cache/kv|config\.toml|secrets\.bin|state\.json|schedules\.json|telegram\.json)\b");
+    if !re(own.clone())?.is_match(&t) {
+        return None;
+    }
+    // Korunan bir yolla başlayan sözcük (tırnaklı ya da tırnaksız).
+    let arg = format!(r#"(?:"[^"\n]*{own}[^"\n]*"|'[^'\n]*{own}[^'\n]*'|[^\s"'|;&<>]*{own}[^\s"'|;&<>]*)"#);
+    let direct = [
+        // cat > yol · komut >> yol
+        format!(r">\s*{arg}"),
+        // rm/mv/sed -i/tee/Set-Content … yol
+        format!(
+            r"\b(?:rm|rmdir|rd|del|erase|mv|move|ren|rename|sed\s+-i\S*|truncate|touch|mkdir|tee|tee-object|unzip|expand-archive|remove-item|move-item|rename-item|set-content|add-content|out-file|new-item|clear-content)\s[^\n;|&]*?{own}"
+        ),
+        // cp kaynak yol (yol son sözcükse oraya yazılır)
+        format!(r"\b(?:cp|copy|xcopy|copy-item|cpi|rsync)\s[^\n;|&]*\s{arg}\s*(?:$|[;|&)]|\d?>)"),
+        format!(r"\brobocopy\s+\S+\s+{arg}"),
+        // curl -o yol · Copy-Item -Destination yol · tar -C yol (`python -c "…"` ve `git -C yol` yazma değildir)
+        format!(r"\s(?:-o|--output|--directory|-outfile|-destination|-destinationpath)[\s=]+{arg}"),
+        format!(r"\btar\s[^\n;|&]*\s(?-i:-C)[\s=]*{arg}"),
+        // Python / Node: open('yol', 'w') · shutil.copy(x, 'yol') · writeFileSync('yol'
+        format!(r#"\bopen\(\s*r?{arg}\s*,\s*["'][wax]"#),
+        format!(r"\bshutil\.(?:copy\w*|move)\([^\n]*,\s*r?{arg}\s*\)"),
+        format!(r"\b(?:os\.(?:remove|unlink|rename|replace)|shutil\.rmtree|writefile(?:sync)?|unlinksync|copyfilesync)\([^\n]*{own}"),
+        format!(r"\bpath\(\s*r?{arg}\s*\)\.(?:write_|unlink|rename|replace)"),
+    ];
+    if direct.into_iter().any(|r| re(r).is_some_and(|r| r.is_match(&t))) {
+        return Some(PROGRAMS);
+    }
+    // p = r"yol" … open(p, 'w')
+    for c in re(format!(r"\b(\w+)\s*=\s*(?:path\(\s*)?r?{arg}"))?.captures_iter(&t) {
+        let v = &c[1];
+        let writes = format!(
+            r#"\bopen\(\s*{v}\s*,\s*["'][wax]|\b{v}\.(?:write_|unlink|rename|replace\()|\bpath\(\s*{v}\s*\)\.(?:write_|unlink|rename)|\bshutil\.(?:copy\w*|move)\([^\n]*,\s*{v}\s*\)|\bos\.(?:remove|unlink|rename|replace)\([^\n]*\b{v}\b|>\s*"?\$\{{?{v}\b"#
+        );
+        // `metin.replace(a, b)` bir yazma değildir; yol değişkeninin kendisi yalnızca Path ise dosyayı taşır.
+        if re(writes).is_some_and(|r| r.is_match(&t)) {
+            return Some(PROGRAMS);
+        }
+    }
+    // cd yol && cp a b
+    for m in re(format!(r"\b(?:cd|pushd|set-location)\s+(?:/d\s+)?{arg}"))?.find_iter(&t) {
+        for seg in t[m.end()..].split([';', '&', '|', '\n']) {
+            let words: Vec<&str> = seg.split_whitespace().map(|w| w.trim_matches(['"', '\''])).collect();
+            let first = words.first().map(|w| w.to_lowercase()).unwrap_or_default();
+            if ["cd", "pushd", "popd", "set-location"].contains(&first.as_str()) {
+                break;
+            }
+            let here = |w: &&str| !w.starts_with(['/', '~', '$', '%']) && w.as_bytes().get(1) != Some(&b':');
+            let files: Vec<&str> = words.iter().skip(1).filter(|w| !w.starts_with('-')).copied().collect();
+            let changes = match first.as_str() {
+                "cp" | "copy" | "copy-item" | "cpi" => files.last().is_some_and(here),
+                "sed" => words.iter().any(|w| w.starts_with("-i")) && files.last().is_some_and(here),
+                "rm" | "mv" | "del" | "move" | "ren" | "rename" | "remove-item" | "move-item" | "rename-item" | "set-content" | "out-file" => {
+                    files.iter().any(here)
+                }
+                _ => false,
+            };
+            let redirect = words.windows(2).any(|w| w[0].ends_with('>') && !w[0].starts_with('2') && here(&w[1]) && !w[1].ends_with(".log"))
+                || words.iter().any(|w| w.strip_prefix(">").is_some_and(|f| f.len() > 1 && !f.starts_with('>') && here(&f) && !f.ends_with(".log")));
+            if changes || redirect {
+                return Some(PROGRAMS);
+            }
+        }
     }
     None
 }
@@ -340,10 +425,14 @@ pub struct Policy<'a> {
 }
 
 impl Policy<'_> {
-    /// Ajanın asla yazamayacağı yollar (FerIDE ayarları ve sırları).
+    /// Ajanın asla yazamayacağı yollar: FerIDE'nin ayarları, sırları ve kendi programları.
     fn is_protected(&self, p: &Path) -> bool {
         // Zamanlanmış görevler ve Telegram durumu yalnızca onaylı yoldan (schedule aracı, ayarlar) değişir.
         [
+            self.paths.tools(),
+            self.paths.llama_root(),
+            self.paths.resources(),
+            crate::kv::root(self.paths),
             self.paths.config_file(),
             self.paths.secrets_file(),
             self.paths.state_file(),
@@ -365,8 +454,6 @@ impl Policy<'_> {
         .map(|x| h.join(x))
         .collect();
         list.push(self.paths.mcp_config());
-        list.push(self.paths.llama_root());
-        list.push(self.paths.tools());
         // Skill'ler sonraki sohbetlerin talimatlarına girer (kalıcı talimat enjeksiyonu); tarayıcı profili çerez tutar.
         list.push(self.paths.skills());
         list.push(self.paths.data.join("browser"));
@@ -407,8 +494,16 @@ impl Policy<'_> {
                 return Decision::Deny("Bu komut sistemi geri dönülmez şekilde bozabilir; güvenlik nedeniyle hiçbir modda çalıştırılmaz.".into());
             }
         }
-        if risk == Risk::Read {
-            // Okuma: FerIDE'nin sırları hiç, kimlik bilgileri her modda onayla (ayar dosyasını okumak serbest).
+        if risk != Risk::Read && targets.iter().any(|p| self.is_protected(p)) {
+            return Decision::Deny(
+                "FerIDE'nin kendi ayar, sır ve program dosyaları ajan tarafından değiştirilemez. Bir iyileştirme deneyeceksen \
+                 çalışma klasöründe kendi kopyanla çalış."
+                    .into(),
+            );
+        }
+        if matches!(risk, Risk::Read | Risk::Execute) {
+            // Okuma (MCP araçlarına verilen yollar dahil): FerIDE'nin sırları hiç, kimlik bilgileri her modda onayla (ayar
+            // dosyasını okumak serbest).
             let mut ask = None;
             for p in targets {
                 match read_decision(self.paths, p) {
@@ -420,8 +515,6 @@ impl Policy<'_> {
             if let Some(d) = ask {
                 return d;
             }
-        } else if targets.iter().any(|p| self.is_protected(p)) {
-            return Decision::Deny("FerIDE'nin kendi ayar ve sır dosyaları ajan tarafından değiştirilemez.".into());
         }
         if private_network {
             return Decision::Ask("Yerel ağ / bu bilgisayardaki bir adrese istek".into());
@@ -543,8 +636,68 @@ mod tests {
     }
 
     #[test]
+    fn own_program_files_are_protected() {
+        let data = Path::new("C:\\Users\\Ay\\.feride");
+        // İlk altısı: ajanın 2026-12-21'de konuşma tanımayı değiştirirken çalıştırdığı komutların biçimleri.
+        for c in [
+            "cat > /c/Users/Ay/.feride/tools/whisper/whisper_preproc_proxy.py <<'EOF'\nprint(1)\nEOF",
+            "cat >> /c/Users/Ay/.feride/resources/python/stt_server.py <<'EOF'\nx\nEOF",
+            "cd /c/Users/Ay/.feride/tools/whisper && cp whisper-server.exe whisper-server-real.exe && echo oldu",
+            "taskkill //PID 13120 //F 2>&1; sleep 2; cd /c/Users/Ay/.feride/tools/whisper && cp /c/Users/Ay/proje/dist/whisper-server.exe whisper-server.exe",
+            "python - <<'PATCH'\nimport io\np = r\"C:\\Users\\Ay\\.feride\\tools\\whisper\\proxy.py\"\ns = open(p).read()\nopen(p, 'w').write(s)\nPATCH",
+            "cd /c/Users/Ay/.feride/bin/llama-cpp\ncp current.txt current.txt.bak && echo b12442 > current.txt",
+            "cp dist/x.exe \"C:/Users/Ay/.feride/tools/whisper/whisper-server.exe\"",
+            "Copy-Item .\\x.exe -Destination C:\\Users\\Ay\\.feride\\tools\\whisper",
+            "Remove-Item -Recurse $env:USERPROFILE\\.feride\\resources",
+            "sed -i 's/ask/full_auto/' ~/.feride/config.toml",
+            "curl -L https://x/y.zip -o ~/.feride/tools/y.zip",
+            "tar xzf y.tar.gz -C ~/.feride/tools/node",
+            "python -c \"import shutil; shutil.copy('a.py', r'C:\\Users\\Ay\\.feride\\resources\\python\\stt_server.py')\"",
+            "rm -rf ~/.feride",
+            "Remove-Item -Recurse -Force C:\\Users\\Ay\\.feride\\",
+        ] {
+            assert!(changes_own_files(c, data).is_some(), "engellenmeliydi: {c}");
+        }
+        // Okumak, oradaki programları çalıştırmak, dışarı kopyalamak ve başka dosyalara yazmak serbest.
+        for c in [
+            "ls -la /c/Users/Ay/.feride/tools/whisper/ 2>/dev/null",
+            "cd /c/Users/Ay/.feride/bin/llama-cpp/b13269-vulkan && ./llama-gguf-split.exe --merge a.gguf /c/Users/Ay/b.gguf > /tmp/x.txt 2>&1",
+            "cd /c/Users/Ay/.feride/tools/whisper && cp whisper-server.exe /c/Users/Ay/proje/",
+            "cp ~/.feride/resources/python/stt_server.py ./kopya.py",
+            "\"C:/Users/Ay/.feride/tools/node/node.exe\" derle.js > cikti.txt",
+            "/c/Users/Ay/.feride/pyenv/Scripts/python.exe -m pip install numpy",
+            "python -c \"import sys, wave; sys.path.insert(0, r'C:\\Users\\Ay\\.feride\\resources\\python'); wave.open('a.wav', 'wb')\"",
+            "p=~/.feride/tools/ffmpeg/ffmpeg.exe; $p -i a.mp4 b.mp3 && rm a.mp4",
+            "grep llama_tag ~/.feride/state.json; rm -f /tmp/x",
+            "git -C ~/.feride/tools/cosyvoice log",
+            "rm -rf ./build ~/.feride/trash/eski",
+            "cat ~/.feride/config.toml",
+        ] {
+            assert!(changes_own_files(c, data).is_none(), "engellenmemeliydi: {c}");
+        }
+        // Dosya araçları ve MCP araçlarına verilen yollar da aynı kurala uyar.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_data_dir(dir.path().join("data"));
+        let full = Policy { mode: PermissionMode::FullAuto, workspace: dir.path(), paths: &paths };
+        for t in [paths.tools().join("whisper/x.py"), paths.resources().join("python/stt_server.py"), paths.config_file()] {
+            for risk in [Risk::Write, Risk::Execute] {
+                assert!(matches!(full.evaluate(risk, None, &[t.clone()], false), Decision::Deny(_)), "{t:?}");
+            }
+            assert_eq!(full.evaluate(Risk::Read, None, &[t], false), Decision::Allow);
+        }
+        assert!(matches!(full.evaluate(Risk::Execute, None, &[paths.run().join("instance.json")], false), Decision::Deny(_)));
+        assert!(matches!(full.evaluate(Risk::Execute, None, &[paths.home.join(".ssh/id_rsa")], false), Decision::Ask(_)));
+        assert_eq!(full.evaluate(Risk::Execute, None, &[dir.path().join("a.txt")], false), Decision::Allow);
+    }
+
+    #[test]
     fn catastrophic_blocked() {
         for c in [
+            "rm -rf /c/Users/Ay",
+            "rm -rf \"C:/Users/Ay/\" ",
+            "Remove-Item -Recurse -Force $env:USERPROFILE",
+            "Remove-Item -Recurse -Force $HOME\\*",
+            "rd /s /q %USERPROFILE%",
             "rm -rf /",
             "rm -rf ~",
             "sudo rm -rf / ",
@@ -562,7 +715,8 @@ mod tests {
         ] {
             assert!(is_catastrophic(c), "engellenmeliydi: {c}");
         }
-        for c in ["rm -rf ./build", "rm -rf node_modules", "Remove-Item -Recurse .\\dist", "rd /s /q build", "git status"] {
+        for c in ["rm -rf ./build", "rm -rf node_modules", "Remove-Item -Recurse .\\dist", "rd /s /q build", "git status",
+            "rm -rf /c/Users/Ay/proje/build", "rm -rf ~/proje/dist", "Remove-Item -Recurse -Force $env:USERPROFILE\\proje\\bin", "ls -r ~"] {
             assert!(!is_catastrophic(c), "engellenmemeliydi: {c}");
         }
     }

@@ -39,6 +39,7 @@ Windows, Linux ve macOS'ta aynı davranış.
 - **Güvenlik:** dört izin modu (Plan · Sor · Düzenlemelere izin ver · Tam otonom), yıkıcı komut engeli,
   korumalı yollar, istem enjeksiyonuna karşı güvenilmeyen içerik ayrımı, her değişiklik için geri alma noktası.
   SSH anahtarları, bulut kimlik bilgileri, `.env` ve parola dosyaları ajana her modda sorulmadan okutulmaz.
+  Ajan FerIDE'nin kendi program ve ayar dosyalarını hiçbir modda değiştiremez.
   Tarayıcıda ajan şifre, kart ve doğrulama kodu yazamaz. Ödeme ve satın alma gibi para harcatan işlemler, banka
   sitelerindeki onay düğmeleri ve hesap silme her modda onayınıza gelir; gönderme, silme ve indirme gibi öbür işlemler
   "Tam otonom" dışındaki modlarda sorulur.
@@ -51,12 +52,16 @@ Windows, Linux ve macOS'ta aynı davranış.
 - **Uzun görevler:** bağlam dolunca görev durmaz. "Otomatik" bağlam bellek yettikçe modelin sınırına kadar büyür
   (ör. 128K → 256K) ve yeni sohbette küçülür; büyüyemezse eski konuşma görevin ortasında da kısaltılır ya da modelin
   yazdığı bir çalışma özetiyle değiştirilir. Sohbet geçmişi silinmez.
+- **Beklemeden devam:** modelin okuduğu sohbetler diskte saklanır. Başka bir sohbetten dönünce ya da FerIDE'yi yeniden
+  açınca uzun geçmiş baştan okunmaz; yanıt birkaç saniyede başlar.
 - **IDE:** gezgin, git durumu, CodeMirror düzenleyici, gerçek terminal, model günlüğü.
 - **Sohbet:** mesaj kutusunun altında düşünce seviyesi (En az → En yüksek; ayrıca düşünme bütçesi) ve model seçici;
   "hızlı cevap ver", "derin düşün", "maksimum doğruluk" o yanıtın düşünme süresini değiştirir. Her yanıtta girdi/çıktı
   tokenları, token/sn ve sesli okuma düğmesi.
 - **Canlı sesli sohbet (isteğe bağlı):** Gemini Live benzeri, araya girilebilen, tamamen yerel sesli konuşma
-  (`Ctrl+Shift+V`). Whisper ile sesle yazma, Türkçe sesli yanıt (Feride — Ahenk Cep; erkek ses — Piper DFKI).
+  (`Ctrl+Shift+V` ya da "Hey Feride" diye seslenerek). "Dur" ya da "sus" deyince hemen susar, onay sorularını sesle
+  yanıtlarsınız, uzun işlerde ne yaptığını kısaca söyler. Whisper ile sesle yazma, Türkçe sesli yanıt (Feride — Ahenk
+  Cep; erkek ses — Piper DFKI).
 
 ## Kurulum
 

@@ -3,11 +3,13 @@
 //! `sessions/<id>/meta.json`       başlık, çalışma alanı, model, zamanlar
 //! `sessions/<id>/messages.jsonl`  salt-ekleme mesaj günlüğü (çökmede kayıp olmaz)
 //! `sessions/<id>/todos.json`      ajanın yapılacaklar listesi
+//! `sessions/<id>/prompt.json`     sohbetin sistem istemi (sohbet sürerken değişmez, bkz. `agent::prompt::Kept`)
 //! `sessions/<id>/checkpoints/<tur>/` ajanın değiştirdiği dosyaların önceki halleri
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::io::Write;
+use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -48,6 +50,51 @@ struct CheckpointEntry {
     path: PathBuf,
     /// Önceki içeriğin yedeği; yoksa dosya ajan tarafından oluşturulmuştur.
     backup: Option<String>,
+}
+
+/// Geçmişin arayüze gönderilen parçası (bkz. [`Sessions::page`]).
+#[derive(Clone, Debug, Serialize)]
+pub struct Page {
+    pub messages: Vec<Value>,
+    /// Parçanın ilk kaydının dosyadaki sırası (0: sohbetin başı).
+    pub first: usize,
+    /// Parçadan önceki tur (kullanıcı mesajı) sayısı ve dosyadaki toplam tur sayısı.
+    pub turns_before: usize,
+    pub turns: usize,
+}
+
+/// Kaydın başı: içeriğe (büyük görseller, araç çıktıları) bakmadan rolü okur.
+#[derive(Deserialize)]
+struct Head<'a> {
+    #[serde(borrow, default)]
+    role: Cow<'a, str>,
+    #[serde(default)]
+    auto: bool,
+    #[serde(default)]
+    steer: bool,
+}
+
+impl Head<'_> {
+    /// Yeni bir turu başlatan kullanıcı mesajı mı (ajanın kendi eklediği ya da görev sürerken yazılan değil)?
+    fn starts_turn(&self) -> bool {
+        self.role == "user" && !self.auto && !self.steer
+    }
+}
+
+/// Bundan uzun görseller arayüze ayrı istekle gider (`chat.image`).
+const INLINE_IMAGE_MAX: usize = 4096;
+
+/// Dosyadaki kayıtlar (boş satırlar hariç).
+fn rows(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes.split(|b| *b == b'\n').map(|l| l.trim_ascii()).filter(|l| !l.is_empty()).collect()
+}
+
+/// Bir kaydı çözer. Yarım yazılmış satır (çökme) `None` döner; bozuk bir bayt kaydın geri kalanını götürmez.
+fn parse_row(row: &[u8]) -> Option<Value> {
+    serde_json::from_slice(row).ok().or_else(|| match String::from_utf8_lossy(row) {
+        Cow::Owned(fixed) => serde_json::from_str(&fixed).ok(),
+        Cow::Borrowed(_) => None,
+    })
 }
 
 pub struct Sessions {
@@ -112,26 +159,84 @@ impl Sessions {
     }
 
     pub fn append(&self, id: &str, msg: &Value) -> anyhow::Result<()> {
-        let _g = self.lock.lock().unwrap();
-        let d = self.dir(id)?;
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(d.join("messages.jsonl"))?;
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
+        let _g = self.lock.lock().unwrap();
+        let d = self.dir(id)?;
+        let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(d.join("messages.jsonl"))?;
+        // Son satır yarım kaldıysa (elektrik kesintisi) yeni kayıt ona yapışıp kaybolmasın.
+        if f.seek(SeekFrom::End(0))? > 0 {
+            let mut last = [0u8; 1];
+            f.seek(SeekFrom::End(-1))?;
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                line.insert(0, b'\n');
+            }
+        }
         f.write_all(&line)?;
         Ok(())
     }
 
+    fn raw(&self, id: &str) -> anyhow::Result<Vec<u8>> {
+        match std::fs::read(self.dir(id)?.join("messages.jsonl")) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]), // henüz mesaj yok
+            Err(e) => Err(anyhow::anyhow!("sohbet geçmişi okunamadı: {e}")),
+        }
+    }
+
     pub fn messages(&self, id: &str) -> anyhow::Result<Vec<Value>> {
-        let d = self.dir(id)?;
-        let text = std::fs::read_to_string(d.join("messages.jsonl")).unwrap_or_default();
-        // Yarım yazılmış son satır (çökme) sessizce atlanır.
-        Ok(text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+        Ok(rows(&self.raw(id)?).into_iter().filter_map(parse_row).collect())
+    }
+
+    /// Arayüz için geçmişin bir parçası: `before` sırasından (yoksa sondan) önceki en fazla `count` kayıt, olabildiğince bir
+    /// turun başından. Uzun sohbetlerde (binlerce kayıt, onlarca MB görsel) geçmişin tamamını göndermek ekranı ve sesli
+    /// sohbeti donduruyordu. Sıkıştırma kayıtlarının modele giden kopyası gönderilmez; büyük görsellerin yerine `image_ref`
+    /// konur (bkz. [`Sessions::image`]).
+    pub fn page(&self, id: &str, before: Option<usize>, count: usize) -> anyhow::Result<Page> {
+        let bytes = self.raw(id)?;
+        let rows = rows(&bytes);
+        let heads: Vec<Option<Head>> = rows.iter().map(|r| serde_json::from_slice(r).ok()).collect();
+        let turn_at = |i: usize| heads[i].as_ref().is_some_and(Head::starts_turn);
+        let end = before.unwrap_or(rows.len()).min(rows.len());
+        let from = end.saturating_sub(count.max(1));
+        // Bir turun başından başlar; tek tur istenenden uzunsa içinden bölünür (araç yanıtı çağrısından ayrılmaz).
+        let first = if from == 0 { Some(0) } else { (from..end).find(|i| turn_at(*i)) };
+        let first = first.unwrap_or_else(|| {
+            (0..=from).rev().find(|i| heads[*i].as_ref().is_some_and(|h| h.role != "tool")).unwrap_or(0)
+        });
+        let messages = (first..end)
+            .filter_map(|i| {
+                let mut m = parse_row(rows[i])?;
+                if m["role"] == "compaction" {
+                    m.as_object_mut()?.remove("messages");
+                }
+                for (k, p) in m["content"].as_array_mut().into_iter().flatten().enumerate() {
+                    if p["image_url"]["url"].as_str().is_some_and(|u| u.len() > INLINE_IMAGE_MAX) {
+                        *p = json!({"type": "image_ref", "n": i, "part": k});
+                    }
+                }
+                Some(m)
+            })
+            .collect();
+        let turns = (0..rows.len()).filter(|i| turn_at(*i)).count();
+        Ok(Page { messages, first, turns_before: (0..first).filter(|i| turn_at(*i)).count(), turns })
+    }
+
+    /// Bir kayıttaki görsel (`data:` adresi); bkz. [`Sessions::page`].
+    pub fn image(&self, id: &str, n: usize, part: usize) -> anyhow::Result<String> {
+        let bytes = self.raw(id)?;
+        rows(&bytes)
+            .get(n)
+            .and_then(|r| parse_row(r))
+            .and_then(|m| m["content"][part]["image_url"]["url"].as_str().map(String::from))
+            .ok_or_else(|| anyhow::anyhow!("görsel bulunamadı"))
     }
 
     /// Mesaj listesini baştan yazar (bağlam sıkıştırma, düzenleme sonrası).
     pub fn rewrite(&self, id: &str, msgs: &[Value]) -> anyhow::Result<()> {
-        let _g = self.lock.lock().unwrap();
         let d = self.dir(id)?;
+        let _g = self.lock.lock().unwrap();
         let mut buf = Vec::new();
         for m in msgs {
             buf.extend(serde_json::to_vec(m)?);
@@ -141,6 +246,8 @@ impl Sessions {
     }
 
     pub fn touch(&self, id: &str, f: impl FnOnce(&mut SessionMeta)) -> anyhow::Result<SessionMeta> {
+        // Kilitli: aynı anda iki değişiklik (ör. ajan ve başlık) birbirini silmesin.
+        let _g = self.lock.lock().unwrap();
         let mut m = self.meta(id)?;
         f(&mut m);
         m.updated_at = crate::util::now_iso();
@@ -154,6 +261,19 @@ impl Sessions {
         let _ = std::fs::remove_dir_all(&dest);
         std::fs::rename(&d, &dest).or_else(|_| std::fs::remove_dir_all(&d))?;
         Ok(())
+    }
+
+    pub fn prompt(&self, id: &str) -> Option<crate::agent::prompt::Kept> {
+        serde_json::from_slice(&std::fs::read(self.dir(id).ok()?.join("prompt.json")).ok()?).ok()
+    }
+
+    pub fn save_prompt(&self, id: &str, p: &crate::agent::prompt::Kept) -> anyhow::Result<()> {
+        crate::util::write_atomic(&self.dir(id)?.join("prompt.json"), &serde_json::to_vec(p)?)
+    }
+
+    /// Sohbetin mesaj dosyası (model eski bir ayrıntıyı orada arayabilsin).
+    pub fn messages_file(&self, id: &str) -> PathBuf {
+        self.root.join(id).join("messages.jsonl")
     }
 
     pub fn todos(&self, id: &str) -> Vec<Todo> {
@@ -360,6 +480,55 @@ mod tests {
         assert!(md.contains("_Bağlam büyütüldü: 128K → 256K._"));
         assert!(!md.contains("## Siz\n\n[FerIDE]"), "otomatik mesaj kullanıcı mesajı gibi görünmemeli");
         assert!(md.contains("## Feride\n\nbitti"));
+    }
+
+    #[test]
+    fn pages_long_chats_without_big_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Sessions::new(dir.path().join("sessions"));
+        let id = s.create(None, None).unwrap().id;
+        let img = format!("data:image/png;base64,{}", "A".repeat(9000));
+        for t in 0..5 {
+            s.append(&id, &json!({"role": "user", "content": [{"type": "text", "text": format!("soru {t}")}, {"type": "image_url", "image_url": {"url": img}}]})).unwrap();
+            s.append(&id, &json!({"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]})).unwrap();
+            s.append(&id, &json!({"role": "tool", "tool_call_id": "1", "content": "çıktı"})).unwrap();
+            s.append(&id, &json!({"role": "user", "content": "ek talimat", "steer": true})).unwrap();
+            s.append(&id, &json!({"role": "assistant", "content": format!("yanıt {t}")})).unwrap();
+        }
+        // Sondan parça bir turun başından başlar (ek talimat yeni tur sayılmaz); önceki parça onun başladığı yerde biter.
+        let p = s.page(&id, None, 12).unwrap();
+        assert_eq!((p.first, p.messages.len(), p.turns_before, p.turns), (15, 10, 3, 5));
+        assert_eq!(p.messages[5]["content"][1], json!({"type": "image_ref", "n": 20, "part": 1}), "büyük görsel ayrı istenir");
+        assert_eq!(s.image(&id, 20, 1).unwrap(), img);
+        assert!(s.image(&id, 21, 0).is_err());
+        assert!(s.image(&id, 999, 0).is_err());
+        let q = s.page(&id, Some(15), 100).unwrap();
+        assert_eq!((q.first, q.messages.len(), q.turns_before), (0, 15, 0));
+        // Tek tur istenenden uzunsa içinden bölünür; araç yanıtı çağrısından ayrılmaz.
+        let p = s.page(&id, None, 3).unwrap();
+        assert_eq!(p.messages[0]["tool_calls"][0]["id"], "1");
+        assert_eq!((p.first, p.turns_before), (21, 5));
+        // Boş sohbet.
+        let bos = s.create(None, None).unwrap().id;
+        assert!(s.page(&bos, None, 5).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_line_does_not_lose_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Sessions::new(dir.path().join("sessions"));
+        let id = s.create(None, None).unwrap().id;
+        s.append(&id, &json!({"role": "user", "content": "bir"})).unwrap();
+        let file = dir.path().join("sessions").join(&id).join("messages.jsonl");
+        // Bozuk bir bayt ve yarım kalmış bir satır (elektrik kesintisi).
+        let mut b = std::fs::read(&file).unwrap();
+        b.extend(b"{\"role\":\"assistant\",\"content\":\"i\xFFki\"}\n{\"role\":\"tool\",\"cont");
+        std::fs::write(&file, b).unwrap();
+        s.append(&id, &json!({"role": "user", "content": "üç"})).unwrap();
+        let m = s.messages(&id).unwrap();
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert_eq!(m[1]["content"], "i\u{FFFD}ki");
+        assert_eq!(m[2]["content"], "üç");
     }
 
     #[test]

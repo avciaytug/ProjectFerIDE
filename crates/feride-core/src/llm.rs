@@ -8,11 +8,13 @@ use futures::StreamExt;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub use crate::config::ThinkingLevel;
+pub use crate::kv::Cache;
+use crate::kv::{Keeper, Ready, Seat, Want};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ToolCall {
@@ -132,6 +134,42 @@ pub enum Delta<'a> {
     Progress { text: String, pct: i64, eta: u64 },
 }
 
+/// llama-server'ın istem işleme ilerlemesini (`return_progress`) arayüz bildirimine çevirir: yalnızca uzun istemlerde ve
+/// en çok 2 sn'de bir.
+#[derive(Default)]
+pub struct Progress {
+    last: Option<Instant>,
+    /// Sunucunun şimdiye kadar okuduğu token (önbellekten gelenler dahil).
+    pub read: u64,
+}
+
+impl Progress {
+    pub fn read(&mut self, chunk: &Value) -> Option<Delta<'static>> {
+        let p = chunk.get("prompt_progress").filter(|p| p.is_object())?;
+        self.read = p["processed"].as_u64().unwrap_or(0);
+        let cache = p["cache"].as_i64().unwrap_or(0);
+        let total = p["total"].as_i64().unwrap_or(0) - cache;
+        let done = self.read as i64 - cache;
+        if total < 4096 || done >= total || self.last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return None;
+        }
+        self.last = Some(Instant::now());
+        let secs = p["time_ms"].as_f64().unwrap_or(0.0) / 1000.0;
+        let eta = if done > 0 && secs > 1.0 { ((total - done) as f64 * secs / done as f64) as u64 } else { 0 };
+        let pct = done.max(0) * 100 / total;
+        Some(Delta::Progress {
+            text: format!(
+                "İstem işleniyor: {} / {} token (%{pct}){}",
+                fmt_k(done.max(0)),
+                fmt_k(total),
+                if eta >= 5 { format!(", ~{} kaldı", fmt_secs(eta)) } else { String::new() }
+            ),
+            pct,
+            eta,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     pub base_url: String,
@@ -139,6 +177,8 @@ pub struct LlmClient {
     pub api_key: Option<String>,
     /// Yerel modelin düşünme yetenekleri (sohbet şablonundan; bkz. `ThinkingCaps`).
     pub caps: ThinkingCaps,
+    /// Yerel sunucunun okuduğu sohbetleri saklayan bekçi (bkz. `kv`); uzak sağlayıcıda yok.
+    keeper: Option<Arc<Keeper>>,
     http: reqwest::Client,
 }
 
@@ -205,6 +245,8 @@ pub struct CompleteOptions<'a> {
     /// Tekrara karşı örnekleme: 0 yok, 1 hafif, 2 güçlü. Model aynı şeyi tekrar tekrar yazıp takıldıktan sonraki
     /// yeniden denemede kullanılır (`degenerate_tail`).
     pub anti_repeat: u8,
+    /// Yerel sunucuda sohbetin okunmuş durumunun saklanması (bkz. `kv`).
+    pub cache: Cache<'a>,
 }
 
 impl LlmClient {
@@ -214,12 +256,26 @@ impl LlmClient {
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .expect("http istemcisi");
-        Self { base_url: base_url.trim_end_matches('/').to_string(), model: model.to_string(), api_key, caps: ThinkingCaps::default(), http }
+        Self { base_url: base_url.trim_end_matches('/').to_string(), model: model.to_string(), api_key, caps: ThinkingCaps::default(), keeper: None, http }
     }
 
     pub fn with_caps(mut self, caps: ThinkingCaps) -> Self {
         self.caps = caps;
         self
+    }
+
+    pub fn with_keeper(mut self, keeper: Option<Arc<Keeper>>) -> Self {
+        self.keeper = keeper;
+        self
+    }
+
+    /// Bu istek gönderilse ne kadarı baştan okunmayacak? Bekçi yoksa (uzak sağlayıcı, desteklemeyen sunucu) `None`.
+    pub fn prepared(&self, messages: &[Value], tools: &[Value], thinking: Thinking, cache: Cache<'_>) -> Option<Ready> {
+        let k = self.keeper.as_ref()?;
+        let mut body = json!({});
+        self.thinking_fields(thinking, &mut body);
+        let want = Want { cache, messages, tools, kwargs: &body["chat_template_kwargs"] };
+        Some(k.prepared(&want))
     }
 
     /// Yerel sunucuya giden düşünme alanları (`complete_once` istek gövdesine ekler).
@@ -237,7 +293,7 @@ impl LlmClient {
         }
     }
 
-    /// Bir tur tamamlama. Geçici hatalarda (503 model yükleniyor, 5xx, 429) yeniden dener.
+    /// Bir tur tamamlama. Yerel sunucuda önce bu sohbetin okunmuş durumu hazırlanır (bkz. `kv`).
     pub async fn complete(
         &self,
         messages: &[Value],
@@ -245,10 +301,31 @@ impl LlmClient {
         cancel: &CancellationToken,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Turn, LlmError> {
+        let Some(keeper) = &self.keeper else { return self.attempts(messages, opts, &mut None, cancel, on_delta).await };
+        let mut body = json!({});
+        self.thinking_fields(opts.thinking, &mut body);
+        let want = Want { cache: opts.cache, messages, tools: opts.tools, kwargs: &body["chat_template_kwargs"] };
+        let mut seat = Some(keeper.enter(&want, cancel, on_delta).await?);
+        let res = self.attempts(messages, opts, &mut seat, cancel, on_delta).await;
+        if let Some(s) = seat {
+            s.finish(&res);
+        }
+        res
+    }
+
+    /// Geçici hatalarda (503 model yükleniyor, 5xx, 429) yeniden dener.
+    async fn attempts(
+        &self,
+        messages: &[Value],
+        opts: &CompleteOptions<'_>,
+        seat: &mut Option<Seat>,
+        cancel: &CancellationToken,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<Turn, LlmError> {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            match self.complete_once(messages, opts, cancel, on_delta).await {
+            match self.complete_once(messages, opts, seat, cancel, on_delta).await {
                 Ok(t) => return Ok(t),
                 Err(LlmError::Http { status, message }) => {
                     let transient = matches!(status, 500 | 502 | 503 | 504 | 429);
@@ -276,6 +353,7 @@ impl LlmClient {
         &self,
         messages: &[Value],
         opts: &CompleteOptions<'_>,
+        seat: &mut Option<Seat>,
         cancel: &CancellationToken,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Turn, LlmError> {
@@ -348,7 +426,7 @@ impl LlmClient {
         let mut first_token: Option<Instant> = None;
         let mut predicted_ms: Option<f64> = None;
         let mut got_chunk = false;
-        let mut last_progress: Option<Instant> = None;
+        let mut progress = Progress::default();
         // Tekrar denetimi: metin her ~256 bayt büyüdüğünde sonu incelenir.
         let (mut checked_c, mut checked_r) = (0usize, 0usize);
 
@@ -378,26 +456,11 @@ impl LlmClient {
                     break 'outer;
                 }
                 let Ok(j) = serde_json::from_str::<Value>(data) else { continue };
-                // İstem işleme ilerlemesi (llama-server `return_progress`): yalnızca uzun istemlerde ve ~2 sn'de bir göster.
-                if let Some(p) = j.get("prompt_progress").filter(|p| p.is_object()) {
-                    let total = p["total"].as_i64().unwrap_or(0) - p["cache"].as_i64().unwrap_or(0);
-                    let done = p["processed"].as_i64().unwrap_or(0) - p["cache"].as_i64().unwrap_or(0);
-                    if total >= 4096 && done < total && last_progress.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                        last_progress = Some(Instant::now());
-                        let secs = p["time_ms"].as_f64().unwrap_or(0.0) / 1000.0;
-                        let eta = if done > 0 && secs > 1.0 { ((total - done) as f64 * secs / done as f64) as u64 } else { 0 };
-                        let pct = done.max(0) * 100 / total;
-                        on_delta(Delta::Progress {
-                            text: format!(
-                                "İstem işleniyor: {} / {} token (%{pct}){}",
-                                fmt_k(done.max(0)),
-                                fmt_k(total),
-                                if eta >= 5 { format!(", ~{} kaldı", fmt_secs(eta)) } else { String::new() }
-                            ),
-                            pct,
-                            eta,
-                        });
-                    }
+                if let Some(d) = progress.read(&j) {
+                    on_delta(d);
+                }
+                if let Some(s) = seat.as_mut() {
+                    s.read = progress.read;
                 }
                 if let Some(u) = j.get("usage").filter(|u| u.is_object()) {
                     turn.prompt_tokens = u["prompt_tokens"].as_u64().or(turn.prompt_tokens);
@@ -533,7 +596,7 @@ impl LlmClient {
 
     /// Araçsız, akışsız kısa tamamlama (özetleme, başlık üretme).
     pub async fn simple(&self, messages: &[Value], max_tokens: u32, cancel: &CancellationToken) -> Result<String, LlmError> {
-        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking: Thinking::none(), anti_repeat: 0 };
+        let opts = CompleteOptions { tools: &[], temperature: 0.3, max_tokens, thinking: Thinking::none(), anti_repeat: 0, cache: Cache::default() };
         let mut sink = |_d: Delta| {};
         let t = self.complete(messages, &opts, cancel, &mut sink).await?;
         Ok(if t.content.trim().is_empty() { t.reasoning } else { t.content })

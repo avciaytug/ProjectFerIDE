@@ -22,6 +22,11 @@ fn p_path(p: &Value, k: &str) -> Result<PathBuf> {
     fsops::sanitize_ui_path(p_str(p, k)?)
 }
 
+/// Ajanın dosya değiştirdiği turlar (arayüzde "Değişiklikleri geri al").
+fn checkpoints(core: &feride_core::Core, id: &str) -> Vec<Value> {
+    core.sessions.checkpoints(id).into_iter().map(|(t, f)| json!({"turn": t, "files": f})).collect()
+}
+
 const SECRET_KEYS: &[&str] = &["provider_api_key", "hf_token", feride_core::telegram::TOKEN_KEY];
 
 /// `conn`: isteğin geldiği bağlantı kapanınca iptal edilir (uzun bekleyen istekler o zaman biter).
@@ -427,23 +432,34 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
         }
         "chat.load" => {
             let id = p_str(&p, "id")?;
-            let cps: Vec<Value> = core.sessions.checkpoints(id).into_iter().map(|(t, f)| json!({"turn": t, "files": f})).collect();
-            // Sıkıştırma kayıtlarının modele giden kopyası arayüze gönderilmez (geçmişin tamamı zaten listede).
-            let mut messages = core.sessions.messages(id)?;
-            for m in messages.iter_mut().filter(|m| m["role"] == "compaction") {
-                if let Some(o) = m.as_object_mut() {
-                    o.remove("messages");
-                }
-            }
+            // Parça parça: `last: n` son n kayıt, `before: k` k. kayıttan öncesi (verilmezse geçmişin tamamı).
+            let before = p["before"].as_u64().map(|n| n as usize);
+            let count = p["last"].as_u64().map_or(usize::MAX, |n| n as usize);
+            let (c, sid) = (Arc::clone(core), id.to_string());
+            let page = tokio::task::spawn_blocking(move || c.sessions.page(&sid, before, count)).await??;
+            let meta = core.sessions.meta(id)?;
             json!({
-                "meta": core.sessions.meta(id)?,
-                "messages": messages,
+                // İlk kullanıcı mesajının tur numarası (kontrol noktaları bununla eşleşir).
+                "turn_base": (meta.turns as i64 - page.turns as i64 + page.turns_before as i64).max(0),
+                "first": page.first,
+                "meta": meta,
+                "messages": page.messages,
                 "todos": core.sessions.todos(id),
-                "checkpoints": cps,
+                "checkpoints": checkpoints(core, id),
                 "running": core.runs.lock().unwrap().contains_key(id),
                 // Sohbet sonradan açıldıysa (ör. görevi Claude Code başlattı) yanıt bekleyen onay kartları.
                 "approvals": agent::pending_approvals(core, id),
             })
+        }
+        // Tur bitince ekrandaki sohbetin güncellenmesi gerekenleri (geçmiş yeniden gönderilmez).
+        "chat.info" => {
+            let id = p_str(&p, "id")?;
+            json!({"meta": core.sessions.meta(id)?, "checkpoints": checkpoints(core, id)})
+        }
+        "chat.image" => {
+            let (c, sid) = (Arc::clone(core), p_str(&p, "id")?.to_string());
+            let (n, part) = (p["n"].as_u64().unwrap_or(0) as usize, p["part"].as_u64().unwrap_or(0) as usize);
+            json!(tokio::task::spawn_blocking(move || c.sessions.image(&sid, n, part)).await??)
         }
         "chat.new" => {
             let ws = core.workspace();
@@ -476,7 +492,15 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
                 .map(String::from);
             let (sid, turn) = agent::start_with(
                 core,
-                agent::StartOptions { session: p["session"].as_str().map(String::from), text, images, voice, workspace, origin },
+                agent::StartOptions {
+                    session: p["session"].as_str().map(String::from),
+                    text,
+                    images,
+                    voice,
+                    typed: origin.is_none(),
+                    workspace,
+                    origin,
+                },
             )?;
             json!({"session": sid, "turn": turn})
         }
@@ -501,13 +525,17 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
         "chat.stop" => json!(agent::stop(core, p_str(&p, "session")?)),
         // Sesli komut "diğer işi durdur": verilen sohbet dışındaki görevler (ve ön ısıtmalar) durur.
         "chat.stop_others" => json!(agent::stop_others(core, p["session"].as_str().unwrap_or(""))),
+        // Canlı sohbet kapandı: bekleyen görevler modeli hemen kullanabilir.
+        "voice.released" => {
+            core.flights.release_voice();
+            json!(true)
+        }
         "chat.prewarm" => {
             let c = Arc::clone(core);
             let sid = p["session"].as_str().map(String::from);
-            let voice = p["voice"].as_bool().unwrap_or(false);
-            // live: canlı sohbet şu an açık (model yeniden yüklenince yapılan ön ısıtmada değil).
-            let hold = p["live"].as_bool().unwrap_or(false);
-            tokio::spawn(async move { agent::prewarm(&c, sid, voice, hold).await });
+            // live: canlı sohbet şu an açık (model yüklenince ya da yazmaya başlayınca yapılan hazırlıkta değil).
+            let live = p["live"].as_bool().unwrap_or(false);
+            tokio::spawn(async move { agent::prewarm(&c, sid, live).await });
             json!(true)
         }
         "chat.approve" => {
@@ -516,7 +544,8 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
                 "session" => ApprovalAnswer::AllowSession,
                 _ => ApprovalAnswer::Deny(p["message"].as_str().map(String::from)),
             };
-            json!(agent::answer_approval(core, p_str(&p, "session")?, p_str(&p, "id")?, answer))
+            let via = if p["via"].as_str() == Some("voice") { "ses" } else { "ekran" };
+            json!(agent::answer_approval(core, p_str(&p, "session")?, p_str(&p, "id")?, answer, via))
         }
         // Görev sürerken ek talimat: ajan bir sonraki adımda görür.
         "chat.steer" => {
@@ -535,6 +564,14 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             let id = p_str(&p, "id")?;
             agent::stop(core, id);
             core.sessions.delete(id, &core.paths.trash())?;
+            // Modelin sakladığı okunmuş hali de silinir (yuva meşgulse beklenir; kullanıcı beklemez).
+            let (keeper, root, id) = (core.llama.keeper(), feride_core::kv::root(&core.paths), id.to_string());
+            tokio::spawn(async move {
+                if let Some(k) = keeper {
+                    k.forget(&id).await;
+                }
+                feride_core::kv::forget(&root, &id);
+            });
             json!(true)
         }
         "chat.rename" => serde_json::to_value(core.sessions.touch(p_str(&p, "id")?, |m| {
@@ -651,25 +688,38 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
 
         // ------------------------------------------------------------ ses
         "voice.status" => serde_json::to_value(core.voice.status())?,
-        "voice.warmup" => {
-            core.voice.warmup().await?;
-            serde_json::to_value(core.voice.status())?
-        }
+        "voice.warmup" => serde_json::to_value(core.voice.warmup().await?)?,
         "voice.transcribe" => {
             let quality = p["quality"].as_str().map(String::from).unwrap_or_else(|| core.settings().voice.stt_quality);
             let mime = p["mime"].as_str().unwrap_or("audio/webm");
+            // speech (kullanıcının bitmiş sözü) | early (duraklamada erken çeviri) | check (konuşma sürerken ara denetim) |
+            // wake ("Hey Feride" denetimi)
+            let purpose = feride_core::voice::Purpose::parse(p["purpose"].as_str().unwrap_or_default());
             // GPU, model sunucusuyla meşgul olduğu için gecikirse işlemci motoru ayrı görevde hazırlanır.
-            let c = Arc::clone(core);
+            let (c, q) = (Arc::clone(core), quality.clone());
             let start_cpu = move || {
-                let c = Arc::clone(&c);
-                tokio::spawn(async move { c.voice.start_cpu().await });
+                let (c, q) = (Arc::clone(&c), q.clone());
+                tokio::spawn(async move { c.voice.start_cpu(purpose, &q).await });
             };
             let audio = p_str(&p, "audio")?;
-            json!(core.voice.transcribe_with(audio, mime, p["vad"].as_bool().unwrap_or(true), &quality, &start_cpu).await?)
+            let vad = p["vad"].as_bool().unwrap_or(true);
+            let busy = core.flights.reading_long();
+            let t = core.voice.transcribe_with(audio, mime, vad, &quality, purpose, busy, &start_cpu).await?;
+            // `info`: metnin yanında hangi motorla çevrildiği de döner.
+            if p["info"] == true {
+                serde_json::to_value(t)?
+            } else {
+                json!(t.text)
+            }
         }
         "voice.speak" => {
             let s = core.settings();
-            json!(core.voice.speak(p_str(&p, "text")?, &s.voice.voice, s.voice.speed).await?)
+            let text = p_str(&p, "text")?;
+            if p["keep"] == true {
+                json!(core.voice.speak_kept(text, &s.voice.voice, s.voice.speed).await?)
+            } else {
+                json!(core.voice.speak(text, &s.voice.voice, s.voice.speed).await?)
+            }
         }
 
         // ------------------------------------------------------------ tarayıcı

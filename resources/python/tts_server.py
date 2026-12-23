@@ -14,17 +14,21 @@ API:
   GET  /health  {"status": "ok", "voices": {"female": bool, "male": bool}, ...}
 
 İstenen ses kurulu değilse diğer sese düşer; kullanılan ses X-Voice yanıt başlığında bildirilir.
-Hiçbir istek bilgisayarın dışına çıkmaz.
+Hiçbir istek bilgisayarın dışına çıkmaz. FerIDE her başlatmada rastgele bir anahtar verir (FERIDE_VOICE_KEY); /tts
+isteği bu anahtarı X-Feride-Key başlığında taşımalıdır. Seslendirilen metin günlüğe yazılmaz.
 """
 
 import os as _os
 _os.environ.setdefault("HF_HUB_OFFLINE", "1")  # çalışma anında ağ yok: modeller yalnızca kurulumda iner
 _os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+import hmac
 import io
 import json
 import logging
 import os
 import re
+import select
+import socket
 import sys
 import threading
 import wave
@@ -45,6 +49,7 @@ if not os.path.isfile(PIPER_MODEL) and os.path.isfile(os.path.join(MODELS, "pipe
     PIPER_MODEL = os.path.join(MODELS, "piper", "tr_TR-fahrettin-medium.onnx")
 AHENK_DIR = os.path.join(MODELS, "ahenk_cep")
 PORT = int(os.environ.get("FERIDE_TTS_PORT", "5050"))
+KEY = os.environ.get("FERIDE_VOICE_KEY", "")
 
 
 # ----------------------------------------------------------------- metin
@@ -155,12 +160,14 @@ def load_engines():
         log.info("ℹ️ Kadın ses modeli (models/ahenk_cep) kurulu değil; erkek sese düşülecek.")
 
 
-def synthesize(text: str, voice: str, speed: float):
+def synthesize(text: str, voice: str, speed: float, gone=lambda: False):
+    """(wav, ses adı); sıra beklerken istemci vazgeçtiyse None."""
     engine = ENGINES.get(voice) or ENGINES.get("female") or ENGINES.get("male")
     if engine is None:
         raise RuntimeError("Hiçbir ses modeli yüklenemedi.")
     with LOCK:  # modeller iş parçacığı güvenli değil
-        return engine.synth(text, speed), engine.name
+        # Kullanıcı sözü kestiyse eski yanıtın kalan cümleleri seslendirilmez: yeni yanıt onları beklemesin.
+        return None if gone() else (engine.synth(text, speed), engine.name)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -172,6 +179,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _gone(self) -> bool:
+        """İstemci bağlantıyı kapattı mı (sesi artık bekleyen yok)?"""
+        try:
+            ready, _, _ = select.select([self.connection], [], [], 0)
+            return bool(ready) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
 
     def _read_body(self) -> bytes:
         """Content-Length veya chunked aktarım kodlamasıyla gelen gövdeyi okur."""
@@ -204,6 +219,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.startswith("/tts"):
             self._json(404, {"error": "bulunamadı"})
             return
+        if KEY and not hmac.compare_digest(self.headers.get("X-Feride-Key", "").encode("utf-8", "replace"), KEY.encode()):
+            self._json(403, {"error": "yetkisiz"})
+            return
         try:
             data = json.loads(self._read_body() or b"{}")
         except Exception:  # noqa: BLE001
@@ -219,12 +237,15 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             speed = 1.0
         try:
-            wav, used = synthesize(text, voice, speed)
+            done = synthesize(text, voice, speed, self._gone)
         except Exception as e:  # noqa: BLE001
             log.exception("TTS hatası")
             self._json(500, {"error": str(e)})
             return
-        log.info("🔊 (%s) %s", used, text[:80])
+        if done is None:
+            return
+        wav, used = done
+        log.info("🔊 (%s) %d karakter", used, len(text))
         self.send_response(200)
         self.send_header("Content-Type", "audio/wav")
         self.send_header("Content-Length", str(len(wav)))

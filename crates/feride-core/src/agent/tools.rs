@@ -105,7 +105,7 @@ pub fn builtin_specs(explore: bool, can_spawn: bool, docs: bool) -> Vec<Value> {
         ),
         spec(
             "web_search",
-            "İnternette arama yapar (DuckDuckGo). Başlık, adres ve özet döndürür.",
+            "İnternette arama yapar. Başlık, adres ve özet döndürür.",
             obj(json!({"query": {"type": "string"}, "max_results": {"type": "integer"}}), &["query"]),
         ),
         spec(
@@ -377,15 +377,35 @@ pub fn assess(ctx: &ToolCtx, name: &str, a: &Value) -> Assessment {
                 asm.self_confirm = true;
             }
         }
+        "mcp" => asm.summary = format!("MCP: {}", s(a, "tool")),
         n if n.starts_with("mcp__") => {
             let ro = ctx.core.mcp.tools().iter().find(|t| t.full_name == n).map(|t| t.read_only).unwrap_or(false);
             asm.risk = if ro { Risk::Read } else { Risk::Execute };
+            // Dosyalara dokunan sunucular (ör. filesystem) da FerIDE'nin sır ve kimlik bilgisi kurallarına uyar.
+            path_args(ctx, a, &mut asm.targets);
             asm.summary = format!("MCP: {}", n.trim_start_matches("mcp__").replacen("__", " → ", 1));
             asm.command = None;
         }
         _ => asm.summary = name.to_string(),
     }
     asm
+}
+
+/// Bir MCP çağrısının parametrelerindeki mutlak yollar (`C:\…`, `/…`, `~/…`, `file://…`).
+fn path_args(ctx: &ToolCtx, v: &Value, out: &mut Vec<PathBuf>) {
+    match v {
+        Value::String(t) if t.len() < 1000 && !t.contains('\n') => {
+            let file = url::Url::parse(t).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok());
+            if let Some(p) = file {
+                out.push(p);
+            } else if t.starts_with(['/', '~']) || t.as_bytes().get(1..3).is_some_and(|b| b == b":\\" || b == b":/") {
+                out.push(resolve_path(ctx, t));
+            }
+        }
+        Value::Array(l) => l.iter().for_each(|x| path_args(ctx, x, out)),
+        Value::Object(o) => o.values().for_each(|x| path_args(ctx, x, out)),
+        _ => {}
+    }
 }
 
 pub fn unified_diff(old: &str, new: &str, path: &Path) -> String {
@@ -538,12 +558,24 @@ impl SeenFiles {
 
 // ----------------------------------------------------------------- yürütme
 
+/// Aracı çalıştırır. Kullanıcı durdurunca ağ ve MCP istekleri beklenmeden bırakılır; ötekiler kendi temizliğini yapar
+/// (komut kapatılır, tarayıcı ve alt ajan durur) ya da başladığı yazma işini bitirir.
 pub async fn execute(ctx: &ToolCtx, name: &str, a: &Value) -> ToolResult {
+    if !matches!(name, "web_search" | "fetch_url" | "read_document") && !name.starts_with("mcp__") {
+        return run(ctx, name, a).await;
+    }
+    tokio::select! {
+        r = run(ctx, name, a) => r,
+        _ = ctx.cancel.cancelled() => ToolResult::err("İptal edildi."),
+    }
+}
+
+async fn run(ctx: &ToolCtx, name: &str, a: &Value) -> ToolResult {
     let r = match name {
         "read_file" => read_file(ctx, a),
-        "list_directory" => list_directory(ctx, a),
-        "glob" => glob_tool(ctx, a),
-        "grep" => grep_tool(ctx, a),
+        "list_directory" => on_disk(|| list_directory(ctx, a)),
+        "glob" => on_disk(|| glob_tool(ctx, a)),
+        "grep" => on_disk(|| grep_tool(ctx, a)),
         "write_file" | "edit_file" => {
             let r = if name == "write_file" { write_file(ctx, a) } else { edit_file(ctx, a) };
             return match r {
@@ -610,6 +642,11 @@ pub async fn execute(ctx: &ToolCtx, name: &str, a: &Value) -> ToolResult {
         "edit_document" => return edit_document(ctx, a).await,
         "spawn_agent" => return super::run_subagent(ctx, s(a, "task"), s(a, "mode") != "general").await,
         "uzmana_danis" => return super::run_expert(ctx, s(a, "gorev"), s(a, "alan"), s(a, "seviye")).await,
+        // Çözülemeyen `mcp` çağrısı: hangi aracın nasıl çağrılacağı anlatılır (çözülebilen buraya asıl adıyla gelir).
+        "mcp" => match ctx.core.mcp.resolve(a) {
+            Err(e) => Err(e),
+            Ok(_) => Err("Araç listesi az önce değişti; çağrıyı yinele.".into()),
+        },
         n if n.starts_with("mcp__") => {
             return match ctx.core.mcp.call(n, a.clone()).await {
                 Ok((text, is_err)) => {
@@ -662,6 +699,18 @@ fn read_file(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
     Ok(ToolResult::ok(out))
 }
 
+/// Büyük klasörlerde uzun sürebilen araç: o sırada öbür işler (ses, ekran, başka görevler) başka iş parçacıklarında sürer.
+fn on_disk<T>(tool: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::current().runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(tool),
+        _ => tool(),
+    }
+}
+
+/// Klasör taraması en çok bu kadar sürer (ör. bütün diskte arama).
+const SCAN_LIMIT: Duration = Duration::from_secs(60);
+const SCAN_NOTE: &str = "\n[Klasör çok büyük: arama 60 sn sonra kesildi, sonuçlar eksik olabilir. Daha dar bir klasör (path) ver.]";
+
 fn list_directory(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
     let raw = s(a, "path");
     let root = if raw.is_empty() { ctx.workspace.clone() } else { resolve_path(ctx, raw) };
@@ -701,7 +750,13 @@ fn glob_tool(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
     let pat = if pat.contains('/') || pat.starts_with("**") { pat } else { format!("**/{pat}") };
     let m = globset::GlobBuilder::new(&pat).literal_separator(true).build().map_err(|e| e.to_string())?.compile_matcher();
     let mut hits: Vec<(std::time::SystemTime, PathBuf)> = vec![];
+    let since = std::time::Instant::now();
+    let mut cut = false;
     for e in ignore::WalkBuilder::new(&root).hidden(false).filter_entry(|e| e.file_name() != ".git").build().flatten() {
+        cut = since.elapsed() > SCAN_LIMIT;
+        if cut || ctx.cancel.is_cancelled() {
+            break;
+        }
         let p = e.path();
         if !p.is_file() {
             continue;
@@ -716,15 +771,16 @@ fn glob_tool(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
         }
     }
     hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+    let note = if cut { SCAN_NOTE } else { "" };
     if hits.is_empty() {
-        return Ok(ToolResult::ok("Eşleşen dosya yok."));
+        return Ok(ToolResult::ok(format!("Eşleşen dosya yok.{note}")));
     }
     let n = hits.len();
     let mut out: Vec<String> = hits.into_iter().take(300).map(|(_, p)| p.display().to_string()).collect();
     if n > 300 {
         out.push(format!("… toplam {n} dosya (ilk 300)"));
     }
-    Ok(ToolResult::ok(out.join("\n")))
+    Ok(ToolResult::ok(out.join("\n") + note))
 }
 
 fn grep_tool(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
@@ -747,13 +803,19 @@ fn grep_tool(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
             .collect();
         return Ok(ToolResult::ok(if out.is_empty() { "Eşleşme yok.".into() } else { out.join("\n") }));
     }
-    let mut hits = crate::fsops::search(&root, s(a, "pattern"), true, !a["case_insensitive"].as_bool().unwrap_or(false), include, max)
+    let since = std::time::Instant::now();
+    let stop = || ctx.cancel.is_cancelled() || since.elapsed() > SCAN_LIMIT;
+    let mut hits = crate::fsops::search(&root, s(a, "pattern"), !a["case_insensitive"].as_bool().unwrap_or(false), include, max, &stop)
         .map_err(|e| format!("geçersiz düzenli ifade: {e}"))?;
+    let cut = since.elapsed() > SCAN_LIMIT;
     // Klasör taramasında kimlik bilgisi/anahtar dosyaları ve FerIDE'nin sırları atlanır (okumaları ayrıca onay ister).
     let before = hits.len();
     hits.retain(|h| super::permissions::read_decision(&ctx.core.paths, &h.path).is_none());
     let skipped = before - hits.len();
-    let note = if skipped > 0 { format!("\n({skipped} eşleşme gizli/kimlik bilgisi dosyasında olduğu için gösterilmedi.)") } else { String::new() };
+    let mut note = if skipped > 0 { format!("\n({skipped} eşleşme gizli/kimlik bilgisi dosyasında olduğu için gösterilmedi.)") } else { String::new() };
+    if cut {
+        note.push_str(SCAN_NOTE);
+    }
     if hits.is_empty() {
         return Ok(ToolResult::ok(format!("Eşleşme yok.{note}")));
     }
@@ -806,8 +868,8 @@ fn edit_file(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
     Ok(ToolResult::ok(msg).with_ui(json!({"path": p, "diff": diff})))
 }
 
-/// Komut (ve çalıştırdığı .ps1/.bat/.cmd/.sh/.py betikleri) FerIDE'yi ya da ajanın model sunucusunu kapatır mı?
-fn own_process_kill(ctx: &ToolCtx, command: &str, cwd: &Path) -> Option<&'static str> {
+/// Komut ve çalıştırdığı .ps1/.bat/.cmd/.sh/.py betiklerinin içeriği.
+fn with_scripts(command: &str, cwd: &Path) -> String {
     static SCRIPT: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)[^\s'"]+\.(ps1|bat|cmd|sh|py)\b"#).unwrap());
     let mut text = command.to_string();
@@ -829,10 +891,15 @@ fn own_process_kill(ctx: &ToolCtx, command: &str, cwd: &Path) -> Option<&'static
             }
         }
     }
+    text
+}
+
+/// Komut FerIDE'yi ya da ajanın model sunucusunu kapatır mı? `text`: bkz. `with_scripts`.
+fn own_process_kill(ctx: &ToolCtx, text: &str) -> Option<&'static str> {
     // Ana model sunucusu da uzman model sunucusu da korunur (orkestratör + uzman).
     let app = std::process::id();
-    super::permissions::kills_own_processes(&text, ctx.core.llama.server_pid(), ctx.core.llama.status().port, app)
-        .or_else(|| super::permissions::kills_own_processes(&text, ctx.core.expert.server_pid(), ctx.core.expert.status().port, app))
+    super::permissions::kills_own_processes(text, ctx.core.llama.server_pid(), ctx.core.llama.status().port, app)
+        .or_else(|| super::permissions::kills_own_processes(text, ctx.core.expert.server_pid(), ctx.core.expert.status().port, app))
 }
 
 async fn run_command(ctx: &ToolCtx, a: &Value) -> ToolResult {
@@ -852,8 +919,16 @@ async fn run_command(ctx: &ToolCtx, a: &Value) -> ToolResult {
     if !cwd.is_dir() {
         return ToolResult::err(format!("çalışma klasörü yok: {}", cwd.display()));
     }
+    let text = with_scripts(command, &cwd);
+    if let Some(what) = super::permissions::changes_own_files(&text, &ctx.core.paths.data) {
+        return ToolResult::err(format!(
+            "Bu komut çalıştırılmadı: FerIDE'nin kendi {what} değiştiriyor ya da siliyor; seni çalıştıran FerIDE bozulurdu. Bir \
+             iyileştirme deneyeceksen dosyaları çalışma klasörüne kopyala ve orada çalış; FerIDE'nin kendisinde değişiklik \
+             gerekiyorsa kullanıcıya öner. (Bu dosyaları okumak ve oradaki programları çalıştırmak serbest.)"
+        ));
+    }
     // FerIDE'yi ya da ajanın kendi model sunucusunu kapatacak komut çalıştırılmaz (konuşma kopardı).
-    if let Some(why) = own_process_kill(ctx, command, &cwd) {
+    if let Some(why) = own_process_kill(ctx, &text) {
         let server = if ctx.expert { &ctx.core.expert } else { &ctx.core.llama };
         let pid = server.server_pid();
         let port = server.status().port;
@@ -1113,39 +1188,86 @@ async fn process_tool(ctx: &ToolCtx, a: &Value) -> Result<ToolResult, String> {
     }
 }
 
+/// Arama sitesi robot denetimi gösterdiyse bu süre boyunca ona yeniden sorulmaz: her arama boşuna beklemesin, site de
+/// zorlanmasın.
+const SEARCH_PAUSE: Duration = Duration::from_secs(15 * 60);
+
 async fn web_search(ctx: &ToolCtx, a: &Value) -> ToolResult {
-    let q = s(a, "query");
+    static REFUSED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let q = s(a, "query").trim();
+    if q.is_empty() {
+        return ToolResult::err("query boş: ne aranacağını yaz");
+    }
     let max = a["max_results"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36")
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap();
-    let res = client.post("https://html.duckduckgo.com/html/").form(&[("q", q), ("kl", "tr-tr")]).send().await;
-    let html = match res {
-        Ok(r) => r.text().await.unwrap_or_default(),
-        Err(e) => return ToolResult::err(format!("arama yapılamadı: {e}")),
-    };
-    let results = parse_ddg(&html, max);
-    if results.is_empty() {
+    let mut found = vec![];
+    let mut why = String::new();
+    let mut refused = REFUSED.lock().unwrap().is_some_and(|t| t.elapsed() < SEARCH_PAUSE);
+    if !refused {
+        let client = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36")
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap();
+        match client.post("https://html.duckduckgo.com/html/").form(&[("q", q), ("kl", "tr-tr")]).send().await {
+            Ok(r) => {
+                let code = r.status().as_u16();
+                found = parse_ddg(&r.text().await.unwrap_or_default(), max);
+                // Robot denetimi 202 ile gelir; 403 ve 429 da "şimdilik arama yapma" demektir.
+                refused = found.is_empty() && matches!(code, 202 | 403 | 429);
+                if refused {
+                    *REFUSED.lock().unwrap() = Some(std::time::Instant::now());
+                }
+            }
+            Err(e) => why = format!("arama sitesine ulaşılamadı: {e}"),
+        }
+    }
+    if found.is_empty() {
         // Yedek: Python ddgs (belge paketi kuruluysa).
         let py = ctx.core.paths.pyenv_python();
         let script = ctx.core.paths.resources().join("python").join("search_engine.py");
         if py.is_file() && script.is_file() {
-            let mut c = crate::proc::command(&ctx.core.paths, &py.to_string_lossy(), &[script.to_string_lossy().into(), q.to_string()]);
+            let args = [script.to_string_lossy().into(), q.to_string(), max.to_string()];
+            let mut c = crate::proc::command(&ctx.core.paths, &py.to_string_lossy(), &args);
             if let Ok((Some(0), out, _, _)) = crate::proc::run_capture(&mut c, Duration::from_secs(40)).await {
-                return ToolResult::ok(truncate_middle(&out, 12_000)).untrusted();
+                match parse_ddgs(&out, max) {
+                    Ok(r) => found = r,
+                    Err(e) if why.is_empty() => why = e,
+                    Err(_) => {}
+                }
             }
         }
-        return ToolResult::err("Sonuç alınamadı (arama motoru yanıt vermedi ya da engelledi).");
     }
-    let text = results
+    if found.is_empty() {
+        let mut msg = String::from("Arama sonuç vermedi");
+        if refused {
+            msg += "; arama sitesi bu bilgisayardan gelen aramaları şu an robot denetimine alıyor (bir süre sonra geçer)";
+        }
+        if !why.is_empty() {
+            msg += &format!(" ({})", crate::util::truncate_end(&why, 200));
+        }
+        msg += ". Daha kısa ve genel sözcüklerle bir kez daha dene; olmazsa bilginin bulunduğu sitenin adresini fetch_url ile oku";
+        if ctx.depth == 0 && ctx.core.browser.available(&ctx.settings.browser) {
+            msg += " ya da browser aracıyla o siteyi aç";
+        }
+        return ToolResult::err(msg + ".");
+    }
+    let text = found
         .iter()
         .enumerate()
-        .map(|(i, (t, u, sn))| format!("{}. {t}\n   {u}\n   {sn}", i + 1))
+        .map(|(i, (t, u, sn))| format!("{}. {t}\n   {u}\n   {}", i + 1, crate::util::truncate_end(sn, 600)))
         .collect::<Vec<_>>()
         .join("\n\n");
     ToolResult::ok(text).untrusted()
+}
+
+/// `search_engine.py` çıktısı: başlık, adres, özet listesi ya da hata.
+fn parse_ddgs(out: &str, max: usize) -> Result<Vec<(String, String, String)>, String> {
+    let rows: Vec<Value> = out.lines().rev().find_map(|l| serde_json::from_str(l.trim()).ok()).ok_or("yedek arama anlaşılmaz yanıt verdi")?;
+    if let Some(e) = rows.iter().find_map(|r| r["error"].as_str()) {
+        return Err(e.to_string());
+    }
+    let text = |r: &Value, k: &str| r[k].as_str().unwrap_or("").trim().to_string();
+    Ok(rows.iter().map(|r| (text(r, "title"), text(r, "href"), text(r, "body"))).filter(|r| r.1.starts_with("http")).take(max).collect())
 }
 
 pub fn parse_ddg(html: &str, max: usize) -> Vec<(String, String, String)> {
@@ -1412,5 +1534,10 @@ mod tests {
         assert_eq!(r[0].0, "Rust Dili");
         assert_eq!(r[0].1, "https://www.rust-lang.org/tr");
         assert_eq!(r[0].2, "Güvenilir & hızlı");
+        // Yedek arama: sonuçlar okunur biçimde gelir, hatası sonuç sanılmaz.
+        let r = parse_ddgs("uyarı\n[{\"title\": \"\\u0130stanbul\", \"href\": \"https://a.example\", \"body\": \"Ya\\u011fmur\"}, {\"title\": \"adressiz\"}, {\"title\": \"yarım adres\", \"href\": \"/go/x\"}]\n", 5);
+        assert_eq!(r.unwrap(), [("İstanbul".to_string(), "https://a.example".to_string(), "Yağmur".to_string())]);
+        assert!(parse_ddgs("[{\"error\": \"Arama hatası: No results found.\"}]", 5).unwrap_err().contains("No results"));
+        assert!(parse_ddgs("", 5).is_err());
     }
 }

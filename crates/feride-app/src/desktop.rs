@@ -70,11 +70,22 @@ pub fn run(
         .with_inner_size(LogicalSize::new(spec.size.0, spec.size.1))
         .with_min_inner_size(LogicalSize::new(spec.min_size.0, spec.min_size.1))
         .with_window_icon(Some(app_icon()));
-    // Test kancası: pencere ekranın dışında ve odaksız açılır (otomatik denemeler kullanıcının çalışmasını bölmesin).
-    if std::env::var("FERIDE_TEST_WINDOW").as_deref() == Ok("offscreen") {
-        wb = wb.with_position(tao::dpi::LogicalPosition::new(-6000.0, -6000.0)).with_focused(false);
+    // Test kancası: pencere ekranın dışında, odaksız ve görev çubuğunda simgesiz açılır (otomatik denemeler kullanıcının
+    // çalışmasını bölmesin). tao ekran dışındaki bir başlangıç konumunu yok sayıp pencereyi ekrana koyar; bu yüzden
+    // pencere gizli oluşturulur, taşındıktan sonra gösterilir.
+    let offscreen = std::env::var("FERIDE_TEST_WINDOW").as_deref() == Ok("offscreen");
+    if offscreen {
+        wb = wb.with_visible(false).with_focused(false);
+        #[cfg(windows)]
+        {
+            wb = tao::platform::windows::WindowBuilderExtWindows::with_skip_taskbar(wb, true);
+        }
     }
     let window = wb.build(&event_loop)?;
+    if offscreen {
+        window.set_outer_position(tao::dpi::PhysicalPosition::new(-10000, -10000));
+        window.set_visible(true);
+    }
 
     let mut ctx = WebContext::new(Some(data_dir));
     // Sesler (ör. "Hey Feride" duyulunca verilen yanıt) pencereye tıklanmadan da çalabilmeli. Aynı veri klasörünü
@@ -128,6 +139,8 @@ pub fn run(
                 window.set_focus();
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(UserEvent::Quit) => {
+                // Temizlik (modelin okuduğu sohbetin diske yazılması dahil) birkaç saniye sürebilir: pencere donmuş görünmesin.
+                window.set_visible(false);
                 if let Some(f) = on_exit.take() {
                     f();
                 }

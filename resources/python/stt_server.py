@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-FerIDE STT (Speech-to-Text) Sunucusu (v5.3.8 — Linux / Windows / macOS)
-=======================================================================
-1) PyAV `metadata_errors` uyumsuzluğundan %100 bağımsız: gelen her türlü ses
-   verisini (WAV, WebM, M4A, MP3, OGG, 48kHz/44.1kHz/16kHz, stereo/mono)
-   doğrudan 16kHz mono float32 NumPy dizisine çevirip Whisper'a besler.
-2) Sıfır internet (Offline) hazır başlangıç: Paket içindeki gömülü
-   `models/whisper/base` modelini 0.5 saniyede açar; diskte `small` önbelleği
-   varsa onu kullanır, yoksa arka planda sessizce `small` modelini indirip
-   canlı geçiş (hot-swap) yapar.
-3) ThreadingHTTPServer (Port 5052): /health ve /transcribe eşzamanlı çalışır.
+FerIDE konuşma tanıma sunucusu (işlemci motoru) — tamamen yerel — yalnızca 127.0.0.1
+====================================================================================
+Ekran kartı motoru (whisper.cpp) yoksa, "hızlı" kip seçiliyse ya da ekran kartı meşgulken kullanılır.
+
+* Gelen her biçimi (WAV, WebM, M4A, MP3, OGG; her örnekleme hızı) 16 kHz tek kanala çevirip faster-whisper'a verir.
+* İki model: small (çabuk) ve large-v3-turbo (doğru). Başlangıçta yalnızca gereken yüklenir (FERIDE_STT_PRELOAD),
+  öbürü ilk istendiğinde.
+* Aynı anda tek kayıt çevrilir. Yanıtı artık beklenmeyen (bağlantısı kapanmış) istekler çevrilmeden atlanır.
+* FerIDE her başlatmada rastgele bir anahtar verir (FERIDE_VOICE_KEY); anahtarı bilmeyen istek geri çevrilir.
 """
 
 import os as _os
 _os.environ.setdefault("HF_HUB_OFFLINE", "1")  # çalışma anında ağ yok: modeller yalnızca kurulumda iner
 _os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 import argparse
+import hmac
+import importlib.util
 import io
 import json
 import logging
 import os
 import re
+import select
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -33,19 +36,10 @@ import numpy as np
 
 HOME_DIR = os.path.expanduser("~")
 FERIDE_DIR = os.path.join(HOME_DIR, ".feride")
-LOG_DIR = os.path.join(FERIDE_DIR, "logs")
 CACHE_DIR = os.path.join(FERIDE_DIR, "cache", "whisper")
-os.makedirs(LOG_DIR, exist_ok=True)
-os.makedirs(CACHE_DIR, exist_ok=True)
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [STT] %(message)s",
-    handlers=[
-        logging.FileHandler(os.path.join(LOG_DIR, "stt_server.log"), encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
-)
+# Çıktıyı FerIDE logs/stt_server.log dosyasına yönlendirir.
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [STT] %(message)s")
 log = logging.getLogger("feride-stt")
 
 parser = argparse.ArgumentParser(description="FerIDE STT Server")
@@ -60,6 +54,8 @@ BUNDLED_SMALL_DIR = os.path.join(APP_ROOT, "models", "whisper", "small")
 BUNDLED_TURBO_DIR = os.path.join(APP_ROOT, "models", "whisper", "large-v3-turbo")
 # CTranslate2 varsayılan olarak 4 iş parçacığı kullanır; çok çekirdekli işlemcilerde biraz artır.
 CPU_THREADS = int(os.environ.get("FERIDE_STT_THREADS", "0")) or max(4, min(16, (os.cpu_count() or 8) // 2))
+KEY = os.environ.get("FERIDE_VOICE_KEY", "")
+MAX_BODY = 60 << 20
 BEAM_SIZE = int(os.environ.get("FERIDE_STT_BEAM", "5"))
 # "auto" kipinde hızlı modelin sonucu bu ortalama log-olasılığın altındaysa doğru modelle yeniden çevrilir.
 AUTO_LOGPROB = float(os.environ.get("FERIDE_STT_AUTO_LOGPROB", "-0.28"))
@@ -70,7 +66,11 @@ _model_label = "initializing"
 _model = None
 # İkinci, daha doğru (ve daha yavaş) model: large-v3-turbo. "auto" ve "accurate" kiplerinde kullanılır.
 _accurate = None
-_accurate_label = None
+# faster-whisper modellerinin yolları (yüklenmemiş olanlar ilk istendiğinde yüklenir).
+_small_path = None
+_turbo_path = None
+# Aynı anda tek çeviri: üst üste binen işler birbirini yavaşlatıyordu.
+_work_lock = threading.Lock()
 
 
 def _find_cached_hf_snapshot(repo_folder_name: str):
@@ -101,11 +101,33 @@ def _background_upgrade_to_small():
         log.info("Arka plan 'small' yükseltmesi atlandı (gömülü base aktif kalmaya devam ediyor): %s", e)
 
 
+def _load(path, label):
+    from faster_whisper import WhisperModel
+
+    log.info("faster-whisper-%s yükleniyor (%d iş parçacığı): %s", label, CPU_THREADS, path)
+    m = WhisperModel(path, device="cpu", compute_type="int8", cpu_threads=CPU_THREADS)
+    log.info("✅ faster-whisper (%s) hazır!", label)
+    return m
+
+
+def _get(accurate: bool):
+    """İstenen model (yüklü değilse yükler); o model kurulu değilse öbürü."""
+    global _model, _accurate, _model_label
+    with _model_lock:
+        if accurate and _accurate is None and _turbo_path:
+            _accurate = _load(_turbo_path, "large-v3-turbo")
+            _model_label = "faster-whisper-large-v3-turbo"
+        if not accurate and _model is None and _small_path:
+            _model = _load(_small_path, "small")
+            _model_label = "faster-whisper-small"
+        return (_accurate or _model) if accurate else (_model or _accurate)
+
+
 def _init_model():
-    global _backend, _model, _model_label
+    global _backend, _model, _model_label, _small_path, _turbo_path
 
     # 1. İsteğe bağlı: openai-whisper + torch (özel GPU ses ortamı kuruluysa)
-    if os.environ.get("FERIDE_FORCE_FASTER_WHISPER") != "1":
+    if os.environ.get("FERIDE_FORCE_FASTER_WHISPER") != "1" and importlib.util.find_spec("whisper") is not None:
         try:
             import torch
             import whisper
@@ -121,32 +143,18 @@ def _init_model():
             pass
 
     # 2. Yerleşik hızlı motor: faster-whisper (CTranslate2 int8 — tüm işletim sistemlerinde çalışır)
-    from faster_whisper import WhisperModel
-
-    global _accurate, _accurate_label
-
     def has(path):
         return os.path.isfile(os.path.join(path, "model.bin"))
 
-    def load(path, label):
-        log.info("faster-whisper-%s yükleniyor (%d iş parçacığı): %s", label, CPU_THREADS, path)
-        m = WhisperModel(path, device="cpu", compute_type="int8", cpu_threads=CPU_THREADS)
-        log.info("✅ faster-whisper (%s) hazır!", label)
-        return m
-
     # Hızlı model: small (~1 sn). Doğru model: large-v3-turbo (~3 sn, Türkçede belirgin biçimde daha iyi).
-    small = BUNDLED_SMALL_DIR if has(BUNDLED_SMALL_DIR) else _find_cached_hf_snapshot("models--Systran--faster-whisper-small")
-    if has(BUNDLED_TURBO_DIR):
-        _accurate = load(BUNDLED_TURBO_DIR, "large-v3-turbo")
-        _accurate_label = "faster-whisper-large-v3-turbo"
-    if small:
-        _model = load(small, "small")
+    _small_path = BUNDLED_SMALL_DIR if has(BUNDLED_SMALL_DIR) else _find_cached_hf_snapshot("models--Systran--faster-whisper-small")
+    _turbo_path = BUNDLED_TURBO_DIR if has(BUNDLED_TURBO_DIR) else None
+    if _small_path or _turbo_path:
         _backend = "faster-whisper"
-        _model_label = "faster-whisper-small"
+        _get(os.environ.get("FERIDE_STT_PRELOAD", "accurate") != "fast")
         return
-    if _accurate is not None:
-        _model, _backend, _model_label = _accurate, "faster-whisper", _accurate_label
-        return
+
+    from faster_whisper import WhisperModel
 
     if os.path.isfile(os.path.join(BUNDLED_BASE_DIR, "model.bin")):
         log.info("Gömülü çevrimdışı faster-whisper-base yükleniyor: %s", BUNDLED_BASE_DIR)
@@ -159,6 +167,7 @@ def _init_model():
 
     preferred = os.environ.get("FERIDE_WHISPER_MODEL", "base")
     log.info("faster-whisper (%s) indiriliyor/yükleniyor...", preferred)
+    os.makedirs(CACHE_DIR, exist_ok=True)
     _model = WhisperModel(preferred, device="cpu", compute_type="int8", download_root=CACHE_DIR)
     _backend = "faster-whisper"
     _model_label = f"faster-whisper-{preferred}"
@@ -275,12 +284,6 @@ def decode_audio_bytes_to_16k_float32(audio_bytes: bytes) -> np.ndarray:
     return samples.astype(np.float32)
 
 
-HALLUCINATION_RE = re.compile(
-    r"(?i)\b(altyazı m\.k\.?|altyazı|altya|m\.k\.?|amara\.org|abone olmayı unutmayın|"
-    r"izlediğiniz için teşekkürler|çeviri[:\s]*|mbc|altyazı ekleyen[:\s]*)\b"
-)
-
-
 # Whisper'a bağlam ipucu: asistanın adını doğru yazması için.
 INITIAL_PROMPT = "Bu Türkçe bir konuşmadır. Feride bir yapay zeka asistanıdır. Feride, evet, hayır, tamam."
 
@@ -327,7 +330,7 @@ def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool):
 
 
 def _clean(text: str) -> str:
-    text = HALLUCINATION_RE.sub("", text.strip())
+    # Whisper'ın uydurduğu cümleleri FerIDE siler (voice.rs, clean_transcript).
     text = re.sub(r"\s+", " ", text).strip()
     return re.sub(r"^[\.,\?!\s]+", "", text)
 
@@ -356,11 +359,8 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
         gain = min(20.0, 0.6 / peak)
         audio_f32 = np.clip(audio_f32 * gain, -1.0, 1.0)
 
-    with _model_lock:
-        fast, accurate, backend = _model, _accurate, _backend
-
-    if backend == "openai-whisper":
-        result = fast.transcribe(audio_f32, language=lang or "tr", task="transcribe",
+    if _backend == "openai-whisper":
+        result = _model.transcribe(audio_f32, language=lang or "tr", task="transcribe",
                                  condition_on_previous_text=False, initial_prompt=INITIAL_PROMPT)
         text = " ".join(g.get("text", "") for g in result.get("segments", []) if g.get("no_speech_prob", 0.0) < 0.65)
         return _clean(text)
@@ -370,22 +370,38 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
     # "auto" (varsayılan) ve "accurate": en doğru model. Gerçek konuşmada small, sentetik testlerde iyi görünse
     # de Türkçede belirgin hata yapıyor ("beni duyabiliyor musun" → "benim diyebiliyor musun").
     # "hybrid": önce small, emin değilse turbo (eski "auto").
-    if quality in ("auto", "accurate") and accurate is not None:
-        text, lp = _faster(accurate, audio_f32, lang, vad)
-        used = "turbo"
+    if quality in ("auto", "accurate"):
+        text, lp = _faster(_get(True), audio_f32, lang, vad)
+        used = "doğru"
     else:
-        text, lp = _faster(fast, audio_f32, lang, vad)
+        text, lp = _faster(_get(False), audio_f32, lang, vad)
         used = "hızlı"
         # Belirsiz ya da boş sonuç: doğru modelle bir kez daha dene.
-        if quality == "hybrid" and accurate is not None and accurate is not fast and (lp < AUTO_LOGPROB or not _clean(text)):
+        if quality == "hybrid" and _turbo_path and (lp < AUTO_LOGPROB or not _clean(text)):
             log.info("Hızlı model emin değil (logprob=%.3f, %d karakter) — turbo ile yeniden çevriliyor", lp, len(text))
-            text, lp = _faster(accurate, audio_f32, lang, vad)
-            used = "hızlı→turbo"
+            text, lp = _faster(_get(True), audio_f32, lang, vad)
+            used = "hızlı→doğru"
     log.info("Çeviri: %s, %.2f sn, logprob=%.3f", used, _t.time() - t0, lp)
     return _clean(text)
 
 
 class STTRequestHandler(BaseHTTPRequestHandler):
+    def _gone(self) -> bool:
+        """İstemci bağlantıyı kapattı mı (sonucu artık bekleyen yok)?"""
+        try:
+            ready, _, _ = select.select([self.connection], [], [], 0)
+            return bool(ready) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
+    def _refuse(self, code: int, text: str):
+        payload = json.dumps({"error": text}, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self):
         if self.path.startswith("/health"):
             body = json.dumps(
@@ -401,9 +417,15 @@ class STTRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if KEY and not hmac.compare_digest(self.headers.get("X-Feride-Key", "").encode("utf-8", "replace"), KEY.encode()):
+            self._refuse(403, "yetkisiz")
+            return
         if self.path.startswith("/transcribe"):
             try:
                 content_length = int(self.headers.get("Content-Length", 0))
+                if not 0 <= content_length <= MAX_BODY:
+                    self._refuse(413, "ses kaydı çok büyük")
+                    return
                 raw_body = self.rfile.read(content_length)
                 ctype = self.headers.get("Content-Type", "")
                 audio_data = raw_body
@@ -420,7 +442,11 @@ class STTRequestHandler(BaseHTTPRequestHandler):
                 lang = self.headers.get("X-Language", "tr").strip() or "tr"
                 vad = self.headers.get("X-Vad", "on").strip().lower() != "off"
                 quality = self.headers.get("X-Quality", "auto").strip().lower()
-                text = transcribe_audio_bytes(audio_data, lang=lang, vad=vad, quality=quality)
+                with _work_lock:
+                    if self._gone():
+                        log.info("İstemci beklemiyor; kayıt atlandı")
+                        return
+                    text = transcribe_audio_bytes(audio_data, lang=lang, vad=vad, quality=quality)
                 # Gizlilik: söylenenler günlüğe yazılmaz ("Hey Feride" açıkken ortamdaki konuşmalar da çevrilir).
                 log.info("Deşifre tamamlandı (%d bayt) -> %d karakter", len(audio_data), len(text))
                 payload = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
@@ -429,14 +455,11 @@ class STTRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+            except ConnectionError:
+                pass  # istemci beklemeyi bıraktı
             except Exception as e:
                 log.exception("Deşifre hatası")
-                payload = json.dumps({"error": str(e)}, ensure_ascii=False).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                self._refuse(500, str(e))
         else:
             self.send_response(404)
             self.end_headers()

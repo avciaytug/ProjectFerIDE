@@ -18,6 +18,8 @@ use crate::config::{ComputeMode, Settings};
 use crate::events::EventBus;
 use crate::gguf::{self, GgufInfo};
 use crate::hardware::{self, HardwareInfo};
+use crate::kv::{self, Keeper};
+use crate::llm::LlmClient;
 use crate::paths::Paths;
 use crate::planner::{self, LaunchPlan, PlanInput};
 use crate::proc::{self, KillHandle};
@@ -237,12 +239,23 @@ struct Inner {
     generation: u64,
 }
 
+/// Çalışan sunucuya bağlantı. Anahtar her başlatmada yenidir ve yalnızca bellekte durur: sunucu yerel ağa kapalı olsa da
+/// bu bilgisayardaki her program (ve tarayıcıdaki her sayfa) ona ulaşabilir; anahtarsız istek reddedilir.
+struct Conn {
+    port: u16,
+    key: Option<String>,
+    /// Okunan sohbetleri saklayan bekçi (yalnızca ana modelde).
+    keeper: Option<Arc<Keeper>>,
+    rt: tokio::runtime::Handle,
+}
+
 pub struct LlamaManager {
     paths: Paths,
     events: EventBus,
     /// Olay adlarının öneki: ana model "model" (model.status, model.log), uzman model "expert".
     topic: &'static str,
     inner: Mutex<Inner>,
+    conn: Mutex<Option<Conn>>,
     status_tx: watch::Sender<ModelStatus>,
     op: tokio::sync::Mutex<()>,
     log: Mutex<VecDeque<String>>,
@@ -275,6 +288,7 @@ impl LlamaManager {
             events,
             topic,
             inner: Mutex::new(Inner { kill: None, generation: 0 }),
+            conn: Mutex::new(None),
             status_tx,
             op: tokio::sync::Mutex::new(()),
             log: Mutex::new(VecDeque::with_capacity(500)),
@@ -286,6 +300,18 @@ impl LlamaManager {
 
     pub fn status(&self) -> ModelStatus {
         self.status_tx.borrow().clone()
+    }
+
+    /// `st` durumundaki sunucunun istemcisi: adres, erişim anahtarı ve (ana modelde) okunan sohbetleri saklayan bekçi.
+    pub fn client(&self, st: &ModelStatus) -> Option<LlmClient> {
+        let conn = self.conn.lock().unwrap();
+        let c = conn.as_ref().filter(|c| Some(c.port) == st.port);
+        let client = LlmClient::new(st.base_url.as_deref()?, st.model_name.as_deref().unwrap_or("local"), c.and_then(|c| c.key.clone()));
+        Some(client.with_caps(st.caps.clone()).with_keeper(c.and_then(|c| c.keeper.clone())))
+    }
+
+    pub fn keeper(&self) -> Option<Arc<Keeper>> {
+        self.conn.lock().unwrap().as_ref()?.keeper.clone()
     }
 
     /// Çalışan llama-server'ın süreç numarası (ajanın onu kapatmasını önlemek için).
@@ -471,7 +497,10 @@ impl LlamaManager {
         // Hızlandırma: model kendi MTP katmanını taşıyorsa (ek dosya yok). Bu sürümde/modelde sunucu onunla açılamazsa
         // hızlandırmasız yeniden denenir.
         let mut mtp = use_mtp(settings, info.as_ref(), &flags) && plan.placement != "cpu";
-        let (mut child, kill, generation, port, base_url, started, ready, deadline) = 'attempt: loop {
+        let key = has("--api-key").then(|| format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
+        // Okunan sohbetlerin saklanması (bkz. `kv`); sunucu bu seçenekle açılamazsa onsuz yeniden denenir.
+        let mut keep = self.topic == "model" && flags.contains("--slot-save-path");
+        let (mut child, kill, generation, port, base_url, started, ready, deadline, kv_dir) = 'attempt: loop {
         let port = free_port().ok_or_else(|| anyhow::anyhow!("boş port bulunamadı"))?;
 
         let mut args: Vec<String> = vec!["-m".into(), req.model.to_string_lossy().into()];
@@ -507,12 +536,25 @@ impl LlamaManager {
         if mtp {
             args.extend(["--spec-type".into(), "draft-mtp".into()]);
         }
+        if flags.contains("--cors-origins") {
+            args.extend(["--cors-origins".into(), "localhost".into()]);
+        }
+        let kv_dir = keep
+            .then(|| kv_dir(&self.paths, &name, &req.model, &server, mmproj.as_deref(), mtp))
+            .filter(|d| std::fs::create_dir_all(d).is_ok());
+        if let Some(d) = &kv_dir {
+            args.extend(["--slot-save-path".into(), format!("{}{}", d.display(), std::path::MAIN_SEPARATOR)]);
+        }
 
         self.log.lock().unwrap().clear();
         self.push_log(format!("$ {} {}", server.display(), args.join(" ")));
         let mut cmd = proc::command(&self.paths, &server.to_string_lossy(), &args);
         if let Some(dir) = server.parent() {
             cmd.current_dir(dir);
+        }
+        // Komut satırı günlükte ve görev yöneticisinde görünür; anahtar ortam değişkeniyle verilir.
+        if let Some(k) = &key {
+            cmd.env("LLAMA_API_KEY", k);
         }
         cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         let (mut child, kill) = match proc::spawn(&mut cmd) {
@@ -579,6 +621,12 @@ impl LlamaManager {
                 let unrelated = ["unknown model architecture", "unknown pre-tokenizer", "unknown tokenizer", "error loading model vocabulary", "failed to open", "no such file", "invalid magic"]
                     .iter()
                     .any(|k| output.contains(k));
+                if kv_dir.is_some() && output.contains("slot-save-path") {
+                    tracing::warn!("sunucu sohbet durumu klasörüyle açılamadı; onsuz yeniden deneniyor");
+                    self.inner.lock().unwrap().kill = None;
+                    keep = false;
+                    continue 'attempt;
+                }
                 if mtp && !unrelated {
                     tracing::warn!("MTP hızlandırmasıyla açılamadı; hızlandırmasız yeniden deneniyor");
                     self.inner.lock().unwrap().kill = None;
@@ -604,7 +652,7 @@ impl LlamaManager {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
-        break (child, kill, generation, port, base_url, started, ready, deadline);
+        break (child, kill, generation, port, base_url, started, ready, deadline, kv_dir);
         };
         if !ready {
             kill.kill_tree();
@@ -619,7 +667,11 @@ impl LlamaManager {
 
         // Gerçek bağlam ve görsel desteği.
         let (mut ctx, mut vision) = (plan.ctx, mmproj.is_some());
-        if let Ok(r) = self.http.get(format!("{base_url}/props")).send().await {
+        let mut props = self.http.get(format!("{base_url}/props"));
+        if let Some(k) = &key {
+            props = props.bearer_auth(k);
+        }
+        if let Ok(r) = props.send().await {
             if let Ok(j) = r.json::<serde_json::Value>().await {
                 if let Some(n) = j["default_generation_settings"]["n_ctx"].as_i64().or(j["n_ctx"].as_i64()) {
                     ctx = n;
@@ -629,6 +681,11 @@ impl LlamaManager {
                 }
             }
         }
+        let size = info.clone();
+        let ubatch = plan.ubatch.clamp(64, 2048) as u64;
+        let size = move |n: u64| size.as_ref().map_or(n * 100_000, |i| i.kv_bytes(n, ubatch) + 8 * i.checkpoint_bytes());
+        let keeper = kv_dir.and_then(|d| Keeper::open(kv::root(&self.paths), d, &base_url, key.clone(), ctx.max(0) as u64, Box::new(size)));
+        *self.conn.lock().unwrap() = Some(Conn { port, key, keeper, rt: tokio::runtime::Handle::current() });
         let st = ModelStatus {
             state: "ready".into(),
             model_path: Some(req.model.clone()),
@@ -687,10 +744,14 @@ impl LlamaManager {
             g.generation += 1;
             g.kill.take()
         };
+        let keeper = self.conn.lock().unwrap().take().and_then(|c| c.keeper);
         if let Some(k) = kill {
             let mut s = self.status();
             s.state = "stopping".into();
             self.set_status(s);
+            if let Some(keeper) = keeper {
+                keeper.close().await;
+            }
             k.kill_tree();
             // Portun ve belleğin boşalması için kısa bekleme.
             tokio::time::sleep(Duration::from_millis(600)).await;
@@ -710,6 +771,7 @@ impl LlamaManager {
             }
             g.kill = None;
         }
+        *self.conn.lock().unwrap() = None;
         let s = self.status();
         let logs = self.logs();
         let msg = format!("Model sunucusu beklenmedik şekilde kapandı. {}", explain_failure(&logs.join("\n"), code));
@@ -728,12 +790,34 @@ impl LlamaManager {
         });
     }
 
-    /// Uygulama kapanırken: beklemeden öldür.
+    /// Uygulama kapanırken: okunan sohbeti sakla (çoğu zaman zaten saklıdır) ve öldür. Tokio iş parçacığı dışından ya da
+    /// `block_on` içinden çağrılabilir.
     pub fn shutdown(&self) {
-        if let Some(k) = self.inner.lock().unwrap().kill.take() {
+        let kill = self.inner.lock().unwrap().kill.take();
+        let conn = self.conn.lock().unwrap().take();
+        if let Some((keeper, rt)) = conn.and_then(|c| c.keeper.map(|k| (k, c.rt))) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rt.spawn(async move {
+                keeper.close().await;
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(Duration::from_secs(14));
+        }
+        if let Some(k) = kill {
             k.kill_tree();
         }
     }
+}
+
+/// Bu model ve sunucuyla geçerli durumların klasörü: model dosyası, llama.cpp derlemesi, görsel adaptör ya da hızlandırma
+/// değişince eski durumlar kullanılmaz.
+fn kv_dir(paths: &Paths, name: &str, model: &Path, server: &Path, mmproj: Option<&Path>, mtp: bool) -> PathBuf {
+    let stamp = |p: &Path| {
+        let m = std::fs::metadata(p).ok();
+        format!("{}|{:?}|{:?}", p.display(), m.as_ref().map(|m| m.len()), m.and_then(|m| m.modified().ok()))
+    };
+    let adapter = mmproj.map(stamp).unwrap_or_default();
+    kv::dir_for(&kv::root(paths), name, &[&stamp(model), &stamp(server), &adapter, if mtp { "mtp" } else { "" }, "q8_0"])
 }
 
 pub fn free_port() -> Option<u16> {

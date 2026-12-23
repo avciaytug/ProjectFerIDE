@@ -336,6 +336,7 @@ async function boot() {
       n.onclick = open;
     }
   });
+  S.rpc.on('lagged', () => Chat.markStale());
   S.rpc.on('agent', (ev) => {
     if (ev.kind === 'usage') { S.usage = ev; renderStatusbar(); }
     if (ev.kind === 'done') refreshGit();

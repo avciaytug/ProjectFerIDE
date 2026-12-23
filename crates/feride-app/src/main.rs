@@ -301,8 +301,8 @@ fn main() {
                     _ = tokio::signal::ctrl_c() => {}
                     _ = s.quit.notified() => {}
                 }
-                core.shutdown();
                 let _ = std::fs::remove_file(instance_file(&paths));
+                core.shutdown();
             });
         }
         None => run_desktop(rt, paths),
@@ -316,7 +316,14 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths) {
             std::thread::spawn(move || feride_core::install::adopt_legacy(&info));
         }
     }
-    let lock = instance_lock(&paths);
+    let mut lock = instance_lock(&paths);
+    // Kilit dolu ama adres dosyası yok: önceki FerIDE kapanıyor (modelin okuduğu sohbeti diske yazıyor) ya da daha yeni
+    // açılıyor. Birincisinde kilidi bırakması, ikincisinde adresini yazması beklenir.
+    let since = std::time::Instant::now();
+    while lock.is_none() && !instance_file(&paths).exists() && since.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        lock = instance_lock(&paths);
+    }
     if lock.is_none() {
         // Zaten açık bir FerIDE var: ona yeni bir pencere aç.
         if let Ok(b) = std::fs::read(instance_file(&paths)) {
@@ -349,8 +356,9 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths) {
     let core_hotkey = core.clone();
     let summon: SummonEnabled = Arc::new(move || core_hotkey.settings().voice.summon_hotkey);
     let used_browser = open_window_or_browser(&paths, url, origin, Some(core.browser.clone()), Some(summon), quit.clone(), move || {
-        core_exit.shutdown();
+        // Adres dosyası önce silinir: bu sırada açılan bir FerIDE kapanmakta olana bağlanmaz, kapanmasını bekler.
         let _ = std::fs::remove_file(&inst);
+        core_exit.shutdown();
     });
     if used_browser {
         // Pencere açılamadı: tarayıcı modunda "Kapat"a basılana kadar çalış.
@@ -360,9 +368,9 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths) {
                 _ = tokio::signal::ctrl_c() => {}
             }
         });
+        let _ = std::fs::remove_file(instance_file(&paths));
         core.shutdown();
     }
-    let _ = std::fs::remove_file(instance_file(&paths));
     drop(lock);
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
     std::process::exit(0);

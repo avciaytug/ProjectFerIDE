@@ -95,6 +95,15 @@ pub fn for_turn(settings: &Settings, text: &str, voice: bool) -> Thinking {
     Thinking { level, budget }
 }
 
+/// Sesli turun ilk adımında düşünme sınırı (token): kullanıcı yanıtın ilk sözcüğünü sessizlikte bekler. Araç kullanılan
+/// sonraki adımlarda turun kendi bütçesi geçerlidir; "derin düşün" denmişse ilk adımda da.
+const FIRST_VOICE_STEP: i32 = 256;
+
+pub fn first_step(t: Thinking, settings: &Settings, voice: bool) -> Thinking {
+    let usual = for_turn(settings, "", true).budget;
+    Thinking { budget: if voice && t.budget == usual { smaller(usual, FIRST_VOICE_STEP) } else { t.budget }, ..t }
+}
+
 /// Uzman işinin düşünme ayarı: orkestratörün verdiği seviye (yoksa ayardaki uzman seviyesi). Uzmanın sunucusu ayrı
 /// olduğundan şablon seviyesi de bu seviyedir.
 pub fn for_expert(settings: &Settings, level: Option<ThinkingLevel>) -> Thinking {
@@ -134,6 +143,10 @@ mod tests {
         // Sesli turda varsayılan kısa; açıkça istenirse derin.
         assert_eq!(for_turn(&s, "nasılsın", true).budget, 1024);
         assert_eq!(for_turn(&s, "derin düşün", true).budget, 16384);
+        // Sesli turun ilk adımında sessizlik kısa tutulur; yazılı turda ve istenince sınır yoktur.
+        assert_eq!(first_step(for_turn(&s, "nasılsın", true), &s, true).budget, 256);
+        assert_eq!(first_step(for_turn(&s, "derin düşün", true), &s, true).budget, 16384);
+        assert_eq!(first_step(for_turn(&s, "nasılsın", false), &s, false).budget, 4096);
         // "En az" seviyesinde bile istenince düşünülür; şablon seviyesi aynı kalır (önbellek korunur).
         s.agent.thinking_level = Some(ThinkingLevel::Minimal);
         let t = for_turn(&s, "derin düşün", false);
