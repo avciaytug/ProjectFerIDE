@@ -1,5 +1,33 @@
 # Sürüm notları
 
+## v5.4.37 beta — Feride yalnızca sizi dinleyebiliyor ve sözünüzü yarıda kesmiyor
+
+**Yalnızca sizi dinleme (isteğe bağlı)**
+
+- Feride sesinizi tanıyabiliyor: televizyondaki konuşma, sokaktaki ya da odadaki başka biri mesaja dönüşmüyor. Canlı
+  sohbeti ilk açtığınızda ekrandaki kısa metni okumanızı önerir (yarım dakika). Atlayabilir, sonra Ayarlar → Ses'ten ya da
+  "sesimi tanı" diyerek yapabilirsiniz.
+- Tanınan ses, FerIDE'yi o cihazda kullanan kişininkidir; her cihazda ayrıca tanıtılır. Ses kaydı saklanmaz; ses izi
+  yalnızca o cihazda, şifreli durur, hiçbir yere gönderilmez ve tek tıkla silinir. Ek program kurulmaz.
+- Hiçbir söz sessizce atılmaz. Feride emin değilse dinler; başkasının sözü sayarsa ekranda "Başka biri konuştu, yok saydım"
+  yazar ve tek tıkla gönderebilirsiniz. Sizi art arda tanıyamazsa bu özelliği kendisi duraklatır ve söyler.
+- "Dur" ve "sus" kimden gelirse gelsin çalışır. İzin sorusuna verilen "evet" ise yalnızca sizin sesinizden sayılır; emin
+  değilse yeniden sorar.
+- Sesle açılıp kapanır: "yalnızca beni dinle", "herkesi dinle".
+
+**Başkasıyla konuştuğunuzu anlama**
+
+- Sesinizi tanıttıysanız Feride odadaki birine söylediklerinizi ("Anne, yemek hazır mı?") üstüne alınmaz ve susar. Sözün
+  içeriğine, adının geçip geçmediğine ve konuşmanın akışına bakar. Emin değilse yanıt verir; "sana söylüyorum" derseniz son
+  sözünüzü yanıtlar.
+
+**Sözünüzü yarıda kesmeme**
+
+- Cümlenin ortasında düşünmek için durduğunuzda Feride artık yanıta başlamıyor: söylediğinizin bitip bitmediğine metinden
+  bakıyor, cümle yarımsa ("ve", "ama", "çünkü", "bana bir…") sizi bekliyor. Bitmiş cümlede eskisi kadar çabuk yanıt veriyor.
+- Feride yanıta hazırlanırken ya da yanıta tam başlarken sözünüzü sürdürürseniz iki parça tek mesaj oluyor; ilk parçaya
+  verilen yarım yanıt sohbette kalmıyor.
+
 ## v5.4.36 beta — Sesli sohbet duyuyor ve bekletmiyor, sohbet geçmişi saniyeler içinde hazır
 
 **Sesli sohbet**

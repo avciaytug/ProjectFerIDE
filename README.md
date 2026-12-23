@@ -60,8 +60,9 @@ Windows, Linux ve macOS'ta aynı davranış.
   tokenları, token/sn ve sesli okuma düğmesi.
 - **Canlı sesli sohbet (isteğe bağlı):** Gemini Live benzeri, araya girilebilen, tamamen yerel sesli konuşma
   (`Ctrl+Shift+V` ya da "Hey Feride" diye seslenerek). "Dur" ya da "sus" deyince hemen susar, onay sorularını sesle
-  yanıtlarsınız, uzun işlerde ne yaptığını kısaca söyler. Whisper ile sesle yazma, Türkçe sesli yanıt (Feride — Ahenk
-  Cep; erkek ses — Piper DFKI).
+  yanıtlarsınız, uzun işlerde ne yaptığını kısaca söyler. İsterseniz sesinizi tanıtırsınız; o zaman televizyonu ve odadaki
+  başkalarını değil yalnızca sizi dinler. Whisper ile sesle yazma, Türkçe sesli yanıt (Feride — Ahenk Cep; erkek ses —
+  Piper DFKI).
 
 ## Kurulum
 
@@ -292,6 +293,7 @@ ikisinin de önüne geçer. Kullanılan klasör Ayarlar → Genel'de ve `feride 
 | `sessions/` | Sohbetler (JSONL) ve geri alma noktaları |
 | `memory.db` | Kalıcı hafıza |
 | `mcp_config.json` | MCP sunucuları |
+| `voice_print.bin` | Sesinizin izi (tanıttıysanız; şifreli, ses kaydı içermez) |
 | `schedules.json` | Zamanlanmış görevler |
 | `telegram.json` | Telegram bağlantı durumu (bot anahtarı burada değil, şifreli saklanır) |
 | `browser/webview/` | FerIDE'nin içindeki tarayıcının oturumları ve çerezleri (Windows) |
@@ -304,6 +306,7 @@ ikisinin de önüne geçer. Kullanılan klasör Ayarlar → Genel'de ve `feride 
 ```
 crates/feride-core   Rust çekirdek (model, ajan, araçlar, güvenlik, MCP, kurulum)
 crates/feride-app    Masaüstü penceresi, yerel sunucu, komut satırı
+crates/feride-voiceprint  Ses izi: sözü kimin söylediğini bulan küçük ağ
 ui/                  Arayüz (HTML/CSS/JS, derleme adımı yok; ikiliye gömülür)
 resources/           Gömülü kaynaklar: Python belge/ses betikleri, varsayılan skill'ler
 docs/                Mimari ve güvenlik belgeleri
