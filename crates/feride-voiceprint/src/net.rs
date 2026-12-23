@@ -634,8 +634,8 @@ mod tests {
     /// PyTorch'un küçük, rastgele ağırlıklı bir ağda verdiği sonuç (`scripts/ses_izi_modeli.py --deneme` üretir).
     #[test]
     fn matches_the_reference_implementation() {
-        let net = Net::open(include_bytes!("../../model/deneme.bin")).unwrap();
-        let want: Vec<f32> = serde_json::from_str(include_str!("../../model/deneme.json")).unwrap();
+        let net = Net::open(include_bytes!("../model/deneme.bin")).unwrap();
+        let want: Vec<f32> = serde_json::from_str(include_str!("../model/deneme.json")).unwrap();
         // Betikteki yapay ses: iki sesli ve biraz gürültü.
         let mut seed = 1u32;
         let audio: Vec<f32> = (0..20000)

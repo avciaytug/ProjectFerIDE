@@ -1,4 +1,4 @@
-// Ses tanıtma: kullanıcı ekrandaki metni okur, sesinin izi yalnızca bu cihazda şifreli saklanır (bkz. speaker/mod.rs).
+// Ses tanıtma: kullanıcı ekrandaki metni okur, sesinin izi yalnızca bu cihazda şifreli saklanır (bkz. speaker.rs).
 // Canlı sohbet ilk açıldığında bir kez önerilir; Ayarlar > Ses'ten yinelenir ya da silinir.
 import { S, saveSettings } from '../app.js';
 import { h, icon, modal } from '../util.js';

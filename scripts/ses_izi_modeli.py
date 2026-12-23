@@ -1,10 +1,10 @@
 """Ses izi ağının ağırlık dosyasını üretir (geliştirici aracı; FerIDE çalışırken kullanılmaz).
 
-  python -I scripts/ses_izi_modeli.py b3-vb2+vox2+cnc2_v0-lm.pt crates/feride-core/model/ses-izi.bin
+  python -I scripts/ses_izi_modeli.py b3-vb2+vox2+cnc2_v0-lm.pt crates/feride-voiceprint/model/ses-izi.bin
       Palabra.ai'nin ReDimNet2 ağırlıklarını (MIT; github.com/PalabraAI/redimnet2, v1.0.0) FerIDE'nin biçimine çevirir:
       toplu normalleştirmeler komşu katmanlara katılır, sayılar 16 bite indirilir.
-  python -I scripts/ses_izi_modeli.py --deneme <redimnet2 kaynak klasörü> crates/feride-core/model
-      Küçük, rastgele bir ağı ve PyTorch'un onunla verdiği sonucu yazar (speaker/net.rs denemesi).
+  python -I scripts/ses_izi_modeli.py --deneme <redimnet2 kaynak klasörü> crates/feride-voiceprint/model
+      Küçük, rastgele bir ağı ve PyTorch'un onunla verdiği sonucu yazar (net.rs denemesi).
 
 Biçim: "FSP1", başlık uzunluğu (u32), JSON başlık, 16 bit kayan noktalı sayılar. Diziler satır satır; adları net.rs okur.
 """

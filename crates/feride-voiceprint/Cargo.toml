@@ -1,0 +1,12 @@
+[package]
+name = "feride-voiceprint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Bir sözü, sesini tanıtan kişinin mi başkasının mı söylediğini bulur"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+matrixmultiply = "0.3"

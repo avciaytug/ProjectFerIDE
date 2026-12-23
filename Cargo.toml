@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/feride-core", "crates/feride-app"]
+members = ["crates/feride-core", "crates/feride-app", "crates/feride-voiceprint"]
 
 [workspace.package]
 version = "5.4.36-beta"
@@ -29,3 +29,9 @@ panic = "unwind"
 
 [profile.dev.package."*"]
 opt-level = 1
+
+# Ses izi ağı en iyi hız olmadan canlı sohbete yetişemez.
+[profile.dev.package.feride-voiceprint]
+opt-level = 3
+[profile.dev.package.matrixmultiply]
+opt-level = 3
