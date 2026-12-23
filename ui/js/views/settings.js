@@ -416,7 +416,7 @@ function ownVoice(v, sp) {
   if (!sp) return [];
   const introduce = async () => { await (await import('./live.js')).introduce(); if (el?.isConnected && tab === 'voice') render(); };
   const forget = async () => {
-    if (!(await confirmBox('Ses izini sil', 'Feride bu cihazda sesini unutacak ve canlı sohbette herkesi dinleyecek. İstediğin zaman yeniden tanıtabilirsin.', 'Sil', true))) return;
+    if (!(await confirmBox('Ses izini sil', 'Feride bu cihazda sesinizi unutacak ve canlı sohbette herkesi dinleyecek. İstediğiniz zaman yeniden tanıtabilirsiniz.', 'Sil', true))) return;
     try {
       await S.rpc.call('voice.forget');
       await saveSettings({ voice: { only_me: false } });
@@ -431,11 +431,11 @@ function ownVoice(v, sp) {
     field('Yalnızca beni dinle', about, h('div', { class: 'col', style: { gap: '6px' } },
       check(v.only_me, (x) => saveSettings({ voice: { only_me: x } }).then(render), 'Etkin'),
       h('div', { class: 'row', style: { gap: '6px' } },
-        h('span', { class: 'small muted' }, `Sesin tanıtıldı (${relTime(sp.at)})`),
+        h('span', { class: 'small muted' }, `Sesiniz tanıtıldı (${relTime(sp.at)})`),
         h('button', { class: 'btn sm', onclick: introduce }, 'Yeniden tanıt'),
         h('button', { class: 'btn sm', onclick: forget }, icon('trash'), 'Ses izini sil')))),
-    v.only_me ? field('Başkasıyla konuşurken sus', 'Odadaki birine seslendiğinde ya da onunla konuştuğunda Feride bunun kendisine söylenmediğini anlamaya çalışır ve susar. '
-      + 'Emin değilse yanıt verir; adını söylersen her zaman seni dinler.', check(v.addressee !== false, (x) => saveSettings({ voice: { addressee: x } }), 'Etkin')) : null,
+    v.only_me ? field('Başkasıyla konuşurken sus', 'Odadaki birine seslendiğinizde ya da onunla konuştuğunuzda Feride bunun kendisine söylenmediğini anlamaya çalışır ve susar. '
+      + 'Emin değilse yanıt verir; adını söylerseniz her zaman sizi dinler.', check(v.addressee !== false, (x) => saveSettings({ voice: { addressee: x } }), 'Etkin')) : null,
   ];
 }
 
