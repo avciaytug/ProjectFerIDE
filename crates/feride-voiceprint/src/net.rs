@@ -631,11 +631,11 @@ mod tests {
         assert_eq!(y.iter().sum::<f32>(), 45.0);
     }
 
-    /// PyTorch'un küçük, rastgele ağırlıklı bir ağda verdiği sonuç (`scripts/ses_izi_modeli.py --deneme` üretir).
+    /// Özgün programın aynı ağırlıklarla aynı yapay ses için verdiği iz (`scripts/ses_izi_modeli.py` yazar).
     #[test]
     fn matches_the_reference_implementation() {
-        let net = Net::open(include_bytes!("../model/deneme.bin")).unwrap();
-        let want: Vec<f32> = serde_json::from_str(include_str!("../model/deneme.json")).unwrap();
+        let net = Net::open(include_bytes!("../model/ses-izi.bin")).unwrap();
+        let want: Vec<f32> = serde_json::from_str(include_str!("../model/ses-izi.json")).unwrap();
         // Betikteki yapay ses: iki sesli ve biraz gürültü.
         let mut seed = 1u32;
         let audio: Vec<f32> = (0..20000)

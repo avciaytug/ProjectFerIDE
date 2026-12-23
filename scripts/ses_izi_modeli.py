@@ -1,10 +1,10 @@
 """Ses izi ağının ağırlık dosyasını üretir (geliştirici aracı; FerIDE çalışırken kullanılmaz).
 
-  python -I scripts/ses_izi_modeli.py b3-vb2+vox2+cnc2_v0-lm.pt crates/feride-voiceprint/model/ses-izi.bin
-      Palabra.ai'nin ReDimNet2 ağırlıklarını (MIT; github.com/PalabraAI/redimnet2, v1.0.0) FerIDE'nin biçimine çevirir:
-      toplu normalleştirmeler komşu katmanlara katılır, sayılar 16 bite indirilir.
-  python -I scripts/ses_izi_modeli.py --deneme <redimnet2 kaynak klasörü> crates/feride-voiceprint/model
-      Küçük, rastgele bir ağı ve PyTorch'un onunla verdiği sonucu yazar (net.rs denemesi).
+  python -I scripts/ses_izi_modeli.py b3-vb2+vox2+cnc2_v0-lm.pt <redimnet2 kaynak klasörü> crates/feride-voiceprint/model
+
+Palabra.ai'nin ReDimNet2 ağırlıklarını (MIT; github.com/PalabraAI/redimnet2, v1.0.0) FerIDE'nin biçimine çevirir (`ses-izi.bin`):
+toplu normalleştirmeler komşu katmanlara katılır, sayılar 16 bite indirilir. `ses-izi.json`: özgün programın aynı ağırlıklarla
+yapay bir ses için verdiği iz; net.rs denemesi onunla karşılaştırır.
 
 Biçim: "FSP1", başlık uzunluğu (u32), JSON başlık, 16 bit kayan noktalı sayılar. Diziler satır satır; adları net.rs okur.
 """
@@ -130,35 +130,21 @@ def test_audio(n=20000):
     return 0.3 * np.sin(2 * math.pi * 180 * t) * (1 + np.sin(9 * t)) + 0.1 * np.sin(2 * math.pi * 1330 * t) + 0.02 * noise
 
 
-def fixture(source, folder):
+def reference(source, ckpt):
+    """Özgün programın yapay ses için verdiği iz."""
     sys.path.insert(0, source)
     from redimnet2.redimnet2 import ReDimNet2Wrap
 
-    cfg = {**{k: v for k, v in EXPECTED.items()}, "C": 4, "F": 8, "causal": "none", "out_channels": 5, "feat_type": "tf", "embed_dim": 16, "emb_bn": False,
-           "spec_params": {"do_preemph": True, "do_spec_aug": False, "norm_signal": True},
-           "stages_setup": [((1, 1), 1, 2, [(3, 3)], 2), ((2, 1), 1, 1, [(3, 3)], 2), ((1, 2), 1, 3, [(3, 3)], 2), ((2, 2), 1, 1, [(3, 3)], 2)]}
-    torch.manual_seed(7)
-    net = ReDimNet2Wrap(**cfg).eval()
+    net = ReDimNet2Wrap(**ckpt["model_config"]).eval()
+    net.load_state_dict(ckpt["state_dict"])
     with torch.no_grad():
-        for name, p in net.state_dict().items():
-            if name.endswith("running_mean"):
-                p.normal_(0, 0.3)
-            elif name.endswith("running_var"):
-                p.uniform_(0.5, 2)
-            elif name.endswith(".w"):
-                p.normal_()
-            elif not name.startswith("spec.") and p.ndim == 1 and p.is_floating_point():
-                p.add_(torch.randn_like(p) * 0.2)
         x = net(torch.tensor(test_audio(), dtype=torch.float32)[None])[0].double()
-    head, tensors = convert(cfg, net.state_dict())
-    write(f"{folder}/deneme.bin", head, tensors)
-    with open(f"{folder}/deneme.json", "w") as f:
-        json.dump([round(v, 6) for v in (x / x.norm()).tolist()], f)
+    return [round(v, 6) for v in (x / x.norm()).tolist()]
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--deneme":
-        fixture(*sys.argv[2:4])
-    else:
-        ckpt = torch.load(sys.argv[1], map_location="cpu", weights_only=True)
-        write(sys.argv[2], *convert(ckpt["model_config"], ckpt["state_dict"]))
+    weights, source, folder = sys.argv[1:]
+    ckpt = torch.load(weights, map_location="cpu", weights_only=True)
+    write(f"{folder}/ses-izi.bin", *convert(ckpt["model_config"], ckpt["state_dict"]))
+    with open(f"{folder}/ses-izi.json", "w", newline="\n") as f:
+        json.dump(reference(source, ckpt), f)
