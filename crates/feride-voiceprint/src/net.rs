@@ -1,5 +1,5 @@
 //! Ses izi ağı: bir konuşmadan kimin konuştuğunu anlatan 192 sayılık bir vektör çıkarır. Mimari ReDimNet2'dir (Palabra.ai ve
-//! ID R&D, MIT; bkz. `model/LICENSE`). Bütün hesap bu süreçte, işlemcide yapılır: ayrı bir program ya da kitaplık gerekmez.
+//! ID R&D, MIT; bkz. `ui/vendor/redimnet2.LICENSE`). Bütün hesap bu süreçte, işlemcide yapılır: ayrı bir program ya da kitaplık gerekmez.
 //! Ağırlık dosyasını `scripts/ses_izi_modeli.py` özgün dosyadan üretir.
 //!
 //! Diziler satır satır tutulur: iki boyutlu katmanlarda `[kanal × frekans × zaman]`, bir boyutlularda `[kanal × zaman]`.
