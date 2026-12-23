@@ -615,13 +615,15 @@ await scenario('tanıtma: canlı sohbet ilk açılışta bir kez önerir, sonra 
   }
 });
 await scenario('tanıtma: sesle istenince pencere açılır, bitince sohbet sürer', async () => {
-  for (const t of ['sesimi tanı', 'yalnızca beni dinle']) {
-    await open({ enrolled: false });
+  for (const [t, wake] of [['sesimi tanı', false], ['yalnızca beni dinle', false], ['sesimi tanı', true]]) {
+    await open({ enrolled: false, wake });
     await say(t);
     await advance(2000);
     check(sim.introduced.length === 1 && !sim.onFrame, `"${t}": ${JSON.stringify(sim.introduced)}`);
     await advance(31000);
-    check(!!sim.onFrame && guard() === 'Yalnızca seni dinliyor', guard());
+    check(!!sim.onFrame && Live.isActive() && guard() === 'Yalnızca seni dinliyor', guard());
+    S.settings.voice.wake_word = false;
+    Live.close();
   }
 });
 await scenario('dinleme: "herkesi dinle" yalnızca kullanıcıdan kabul edilir, "yalnızca beni dinle" geri döndürür', async () => {

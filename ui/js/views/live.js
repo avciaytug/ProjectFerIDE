@@ -124,7 +124,7 @@ let ownerMic = null;
 /** Bu cihazda tanıtılan ses ({ enrolled }); ses ayırma bu bilgisayarda çalışmıyorsa null. */
 let speaker = null;
 /** Ses tanıtma penceresi açık: mikrofon ona bırakılır. */
-let held = false;
+let micLent = false;
 
 /** Canlı sohbet ekranı açık mı (bekleme kipi sayılmaz). */
 export const isActive = () => !!L && L.mode === 'active';
@@ -140,29 +140,28 @@ export const wakeErrorText = () => wakeError;
 
 /** Canlı sohbeti açar (düğme, Ctrl+Shift+V ya da her yerden çağırma kısayolu). */
 export async function open({ via = 'manual' } = {}) {
-  if (L?.mode === 'active' || held) return;
+  if (L?.mode === 'active' || micLent) return;
   if (via === 'manual' && !store('live.introduced') && await ready(true)) {
     // İlk açılış: sesini tanıtması bir kez önerilir.
     store('live.introduced', true);
     if (speaker && !speaker.enrolled) await introduce(true);
-    if (L?.mode === 'active') return;
   }
-  if (L?.mode === 'standby') { activate({ via }); return; } // ses motorları hâlâ yükleniyorsa da: ilk söz bekletilir
-  if (!(await ready(true))) return;
-  await boot('active', via);
+  if (!L && !(await ready(true))) return;
+  if (L) activate({ via }); // bekleme kipinden; ses motorları hâlâ yükleniyorsa da: ilk söz bekletilir
+  else await boot('active', via);
 }
 
 /** Ses tanıtma penceresini açar; canlı sohbet o sırada kapalıdır. Dönüş: ses tanıtıldı mı. */
 export async function introduce(first = false) {
-  if (held) return false;
-  held = true;
+  if (micLent) return false;
+  micLent = true;
   if (L) teardown();
   try {
     const done = await (await import('./enroll.js')).open({ first });
     if (done) speakerChanged({ enrolled: true });
     return done;
   } finally {
-    held = false;
+    micLent = false;
     syncStandby();
   }
 }
@@ -208,7 +207,7 @@ export function summon() {
 export function syncStandby() {
   if (syncing) { syncing.again = true; return syncing.p; }
   const run = async () => {
-    if (!S.settings?.voice?.wake_word || held) {
+    if (!S.settings?.voice?.wake_word || micLent) {
       wakeError = '';
       if (L?.mode === 'standby') teardown();
       renderStatusbar();
@@ -217,7 +216,8 @@ export function syncStandby() {
     if (L) { if (L.warm) prepareClips(); renderStatusbar(); return; }
     wakeError = '';
     renderStatusbar();
-    if (await ready(false)) {
+    // Bu arada canlı sohbet açıldıysa ya da ses tanıtılıyorsa mikrofon oradadır.
+    if (await ready(false) && !L && !micLent) {
       if (await boot('standby', 'wake')) retry.n = 0;
       else retryStandby();
     }
