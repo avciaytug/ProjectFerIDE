@@ -669,13 +669,15 @@ await scenario('ortam: uğultuyla aynı kayıtta çevrilen gerçek söz elenmez'
   check(/hava nasıl olacak/.test(users().at(-1)) && !skips().length, JSON.stringify([users(), skips().map((x) => x.textContent)]));
 });
 await scenario('ortam: "dur" kalabalıkta da geçerlidir', async () => {
-  await open({ model: () => ({ say: 'Bir varmış bir yokmuş, evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş. Dinleyen uyurmuş.' }) });
-  await say('bana uzun bir masal anlat');
-  await advance(5000);
-  check(sim.player.busy, 'masal okunmalı');
-  await say('dur', { speech: 0.8, turkish: 0.001 });
-  await advance(1500);
-  check(!sim.player.busy || /Durdurdum/.test(answers().at(-1).text), JSON.stringify(answers().at(-1)));
+  for (const words of ['dur', 'feride dur', 'feride dur artık', 'sus']) {
+    await open({ model: () => ({ say: 'Bir varmış bir yokmuş, evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş. Dinleyen uyurmuş.' }) });
+    await say('bana uzun bir masal anlat');
+    await advance(5000);
+    check(sim.player.busy, `${words}: masal okunmalı`);
+    await say(words, { speech: 0.8, turkish: 0.001 });
+    await advance(6000);
+    check(!skips().length && !answers().slice(-1).some((a) => /masal|uyurmuş/.test(a.text) && a.at > T - 5000), `${words}: ${JSON.stringify([answers().slice(-2), skips().map((x) => x.textContent)])}`);
+  }
 });
 await scenario('sıra: belirsiz ses, ondan sonraki sözden geç çevrilirse o söze karışmaz', async () => {
   await open({ sttMs: 2500, gpuBusy: true });

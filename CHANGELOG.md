@@ -38,6 +38,7 @@
   sizinse tek tıkla gönderirsiniz.
 - Konuşma tanıma meşgulken söyledikleriniz tek tek değil, sırası gelince bir arada yazıya dökülüyor. İzin sorusuna verdiğiniz
   yanıt hiçbir sözle birleştirilmiyor.
+- "Dur" ve "sus"un doğal söylenişleri de hemen uygulanıyor: "Feride dur", "dur artık", "bir dakika dur", "sus Feride".
 - Sesi gecikmeli veren hoparlörlerde (Bluetooth, televizyon) Feride kendi son sözcüğünü sizin sözünüz sanıp kendi kendine
   konuşmayı sürdürebiliyordu; artık tanıyor.
 

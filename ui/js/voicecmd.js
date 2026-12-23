@@ -191,8 +191,9 @@ export function voiceCommand(text) {
   const s = norm(text);
   if (!s || s.split(' ').length > 8) return null;
   if (isStopOthers(s)) return { kind: 'stop_others' };
-  if (/^(tamam |hayir |lutfen )?(du+r+( du+r+)*|durdur|durun|iptal|iptal et|vazgec|vazgectim|birak|yeter|stop|gorevi durdur|isi durdur|durdur onu|hemen dur)( lutfen)?$/.test(s)) return { kind: 'stop' };
-  if (/^(tamam )?(su+s+( su+s+)*|sessiz ol|sesini kes|kes sesini|biraz sus|sus artik|konusma)( lutfen)?$/.test(s)) return { kind: 'hush' };
+  const bare = s.split(' ').filter((w) => !/^(hey|feride|tamam|artik|lutfen|hadi|haydi|hemen)$/.test(w)).join(' '); // "Feride dur artık"
+  if (/^(hayir )?((bir |bi )?(dakika )?du+r+(sana)?( du+r+| (bir |bi )?dakika| bekle| yapma| orada| hele| bakalim)*|durdur|durun|iptal|iptal et|vazgec|vazgectim|birak|yeter|stop|gorevi durdur|isi durdur|durdur onu)$/.test(bare)) return { kind: 'stop' };
+  if (/^((bir |bi |biraz )?su+s+(sana)?( su+s+)*|sessiz ol|sesini kes|kes sesini|konusma)$/.test(bare)) return { kind: 'hush' };
   if (isBye(s)) return { kind: 'bye' };
   if (/^(yeni (bir )?sohbet( ac| baslat| olustur)?|sohbeti sifirla|yeni konusma( baslat| ac)?)$/.test(s)) return { kind: 'new_chat' };
   // Kimin dinleneceği ve "sana söyledim": Feride'nin yok saydığı son söz gönderilir.

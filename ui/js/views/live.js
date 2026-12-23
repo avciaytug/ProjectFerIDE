@@ -1274,30 +1274,30 @@ function runQueue() {
 function heard(u, r) {
   const me = L;
   const who = u.who || r.who;
-  const words = r.ambient || r.text;
+  const words = r.text || r.ambient || '';
   const echo = !r.error && ((u.overPlay && isEcho(words)) || (u.tail && isTail(words)));
   const asked = !!u.approval && me.approval?.id === u.approval;
-  if (r.ambient && !echo) {
+  if (r.ambient && !echo && !isStop(words)) { // "dur" ve "sus" nereden gelirse gelsin geçerlidir
     if (weak(u)) weakMiss();
     showSkip(r.ambient, 'ambient', !asked);
     nothingHeard();
     if (asked && approvalAnswer(r.ambient) === 'allow') unsureApproval();
     return;
   }
-  if (r.error || echo || !meaningful(r.text, u.voicedMs)) {
+  if (r.error || echo || !meaningful(words, u.voicedMs)) {
     if (weak(u)) weakMiss();
     if (echo) { if (u.overPlay && !u.ducked) me.cuts = 2; } else if (!u.foreign && who !== 'other') missedSpeech(r.error, u);
     nothingHeard();
     return;
   }
-  u.text = r.text;
+  u.text = words;
   u.who = judge(who, u);
-  if (u.who === 'other' && !isStop(r.text)) { skipOther(r.text, u); return; }
+  if (u.who === 'other' && !isStop(words)) { skipOther(words, u); return; }
   if (weak(u)) {
     me.weakN = 0;
     if (u.who !== 'me') u.who = 'unsure';
     // Ondan sonra söylenen söz çoktan işlendi: araya ya da sona eklenirse o sözü bozar.
-    if (u.startAt < me.heardEnd && !isStop(r.text)) { showSkip(r.text, 'late'); nothingHeard(); return; }
+    if (u.startAt < me.heardEnd && !isStop(words)) { showSkip(words, 'late'); nothingHeard(); return; }
   }
   me.heardEnd = Math.max(me.heardEnd, u.endAt);
   if (me.ducked || u.foreign) hold();
@@ -1305,8 +1305,8 @@ function heard(u, r) {
   me.missedSaid = false;
   me.note = null;
   // Türkçe konuşmaya pek benzemeyen bir ses izin veremez.
-  if (asked) voiceApproval(r.text, r.turkish < 0.05 && u.who !== 'me' ? 'unsure' : u.who);
-  else handleText(r.text, u);
+  if (asked) voiceApproval(words, r.turkish < 0.05 && u.who !== 'me' ? 'unsure' : u.who);
+  else handleText(words, u);
 }
 
 /** Söz çıkmadı: bekletilen metin varsa gönderilir, Feride'nin yarım kalan sözü sürer, ekran önceki duruma döner. */

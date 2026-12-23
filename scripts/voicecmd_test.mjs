@@ -41,6 +41,9 @@ eq('c2', voiceCommand('Durdur lütfen'), { kind: 'stop' });
 // Kısa sözün uzatılması ya da biraz yanlış yazılması
 for (const t of ['Duuur!', 'Dürr.', 'Dur dur.', 'Durr, dur']) eq(`dur ${t}`, voiceCommand(t), { kind: 'stop' });
 for (const t of ['Süs.', 'Suuss', 'Sus sus.']) eq(`sus ${t}`, voiceCommand(t), { kind: 'hush' });
+for (const t of ['Feride dur.', 'Dur artık.', 'Feride, dur artık!', 'Dur bir dakika.', 'Tamam, yeter artık.', 'Hemen dur.', 'Dursana Feride.']) eq(`dur ${t}`, voiceCommand(t), { kind: 'stop' });
+for (const t of ['Feride sus.', 'Artık sus.', 'Bir sus lütfen.', 'Sus artık Feride.']) eq(`sus ${t}`, voiceCommand(t), { kind: 'hush' });
+for (const t of ['Feride.', 'Tamam.', 'Bir konuşma.', 'Dur bakalım, yarın hava nasıl?', 'Arabayı durdur.', 'Hata çıkarsa dur.', 'Bir dakika.']) eq(`komut değil ${t}`, voiceCommand(t), null);
 for (const t of ['Durum', 'Dürüm', 'Süslü', 'Durum nedir?', 'Susadım']) eq(`değil ${t}`, voiceCommand(t), null);
 eq('ret Dürr', approvalAnswer('Dürr.'), 'deny');
 eq('c3', voiceCommand('İptal et'), { kind: 'stop' });
