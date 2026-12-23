@@ -390,6 +390,11 @@ select.pill:focus { box-shadow: 0 0 0 3px var(--accent-bg); }
 .live-you { color: var(--fg-2); font-size: 13px; text-align: right; }
 .live-you:not(:empty)::before { content: "Sen: "; color: var(--fg-3); }
 .live-her { font-size: 15px; line-height: 1.55; overflow: auto; max-height: 26vh; white-space: pre-wrap; }
+.live-skips { width: 100%; max-width: 640px; max-height: 108px; overflow: auto; display: flex; flex-direction: column; gap: 4px; margin-top: 8px; flex: none; }
+.live-skips:empty { display: none; }
+.live-skip { display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 10px; border: 1px dashed var(--border); border-radius: 8px; }
+.live-skip > span { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.live-skip .btn { flex: none; }
 .live-approval { width: 100%; max-width: 560px; border: 1px solid rgba(251, 191, 36, .45); background: rgba(251, 191, 36, .07); border-radius: 10px; padding: 10px 12px; margin-top: 10px; flex: none; }
 .live-approval .q { display: flex; align-items: center; gap: 7px; font-weight: 600; margin-bottom: 4px; }
 .live-approval .acts { display: flex; gap: 6px; margin-top: 8px; }
@@ -400,6 +405,8 @@ select.pill:focus { box-shadow: 0 0 0 3px var(--accent-bg); }
 .live-btn.off { background: rgba(248, 113, 113, .12); color: var(--err); border-color: rgba(248, 113, 113, .4); }
 .live-btn.end { background: var(--err); border-color: var(--err); color: #fff; }
 .live-btn.end:hover { filter: brightness(1.1); }
+.live-guard { padding: 1px 8px; border-radius: 99px; border: 1px solid var(--accent); background: none; color: var(--accent); cursor: pointer; flex: none; }
+.live-guard.off { border-color: var(--border); color: var(--fg-2); }
 .live-opt { margin-top: 12px; flex: none; }
 .live-wake { padding: 1px 8px; border-radius: 99px; border: 1px solid var(--border); color: var(--fg-2); flex: none; }
 .live-hint { margin-top: 10px; max-width: 460px; text-align: center; line-height: 1.45; flex: none; }

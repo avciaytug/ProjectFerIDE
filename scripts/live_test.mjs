@@ -57,6 +57,7 @@ class Mic {
   async start(cb) { sim.onFrame = cb; }
   setMuted(m) { sim.muted = m; }
   stop() { sim.onFrame = null; }
+  get label() { return sim.mic; }
 }
 class Player {
   constructor() { this.queue = []; this.playing = null; this.gen = 0; sim.player = this; }
@@ -81,9 +82,11 @@ class Player {
   stop() {
     this.gen++;
     this.queue = [];
+    this.ducked = false;
     if (this.playing) { this.playing.rec.end = T; this.playing.rec.cut = true; }
     this.playing = null;
   }
+  duck(on) { if (on !== !!this.ducked) sim.ducks.push([Math.round(T), on]); this.ducked = on; }
   chime() { return 0; }
   level() { return -20; }
   close() { this.stop(); }
@@ -92,6 +95,7 @@ async function rpc(method, p) {
   if (method === 'voice.status') return { installed: true };
   if (method === 'voice.speak') { await wait(p.keep ? 1 : sim.ttsMs); return { text: p.text, keep: !!p.keep }; }
   if (method === 'voice.transcribe') return transcribe(p);
+  if (method === 'voice.who') { sim.probes++; await wait(100); return { who: speaker(p.audio, true) }; }
   if (method === 'voice.warmup') return { voices: { female: true } };
   await wait(3);
   return sim.rpc?.(method, p) ?? {};
@@ -105,7 +109,16 @@ async function transcribe({ audio, purpose }) {
   await wait(sim.sttMs + audio.length * FRAME * 0.02);
   let text = words.map((w) => w.text).join(' ');
   if (text) { text = text[0].toLocaleUpperCase('tr') + text.slice(1); if (!/[.!?,…]$/.test(text)) text += '.'; }
-  return { text, engine: 'gpu', ...sim.verdict?.(words, purpose) };
+  return { text, engine: 'gpu', ...(S.settings.voice.only_me && { who: speaker(audio, false) }) };
+}
+/** Ses ayırmanın taklidi: kısa kayıtta emin olamaz; uzun kayıtta kullanıcının sesi bir yerde yeterince duyulduysa tanır. */
+function speaker(audio, probe) {
+  const heard = audio.filter((f) => f.w);
+  const mine = heard.filter((f) => f.w.who === 'ben').length * FRAME;
+  const all = heard.length * FRAME;
+  if (all < (probe ? 600 : 700)) return 'unsure';
+  if (mine >= (probe ? 0.65 * all : 1000)) return 'me';
+  return mine <= 0.25 * all ? 'other' : 'unsure';
 }
 const Chat = {
   currentId: () => 's1',
@@ -185,8 +198,9 @@ function endRun(reason) {
   run.resume?.('stop');
   emit({ kind: 'done', reason, unsent: run.steer });
 }
+const S = { settings: { voice: { voice: 'female', wake_word: false, only_me: false }, model: { selected: 'm' }, provider: { kind: 'local' } }, model: { state: 'ready', model_name: 'm' }, rpc: { call: rpc } };
 globalThis.__sim = {
-  S: { settings: { voice: { voice: 'female', wake_word: false }, model: { selected: 'm' }, provider: { kind: 'local' } }, model: { state: 'ready', model_name: 'm' }, rpc: { call: rpc } },
+  S,
   renderStatusbar() {}, saveSettings: async () => {},
   h: (tag, attrs, ...kids) => new El(tag, attrs || {}, kids), icon: () => null, basename: (p) => p, confirmBox: async () => true,
   toast: (t) => sim.toasts.push(t), store: (k, v) => (v === undefined ? stored[k] : (stored[k] = v)),
@@ -206,9 +220,11 @@ rmSync(dir, { recursive: true });
 function reset(opt = {}) {
   sim = {
     track: [], log: [], audio: [], stt: [], toasts: [], answers: [], run: null, turn: 0, amends: 0, onFrame: null, muted: false, gpuBusy: false,
-    sttMs: 120, ttsMs: 150, thinkMs: 600, tokenMs: 25, model: () => ({}), ...opt,
+    sttMs: 120, ttsMs: 150, thinkMs: 600, tokenMs: 25, model: () => ({}), onlyMe: false, wake: false, probes: 0, ducks: [], mic: `mikrofon ${++mics}`, ...opt,
   };
+  Object.assign(S.settings.voice, { only_me: sim.onlyMe, wake_word: sim.wake });
 }
+let mics = 0;
 const quiet = { db: -70, v: 0, w: null };
 /** Konuşmanın düzeyi hecelerle dalgalanır (yoksa gürültü tabanı konuşmanın düzeyine çıkardı). */
 const voice = (s) => { const dip = Math.abs(Math.cos(((T - s.at) / 170) * Math.PI)) ** 3; return { db: s.db - 22 * dip, v: dip < 0.6 ? s.v : 0.3, w: s.w }; };
@@ -222,22 +238,33 @@ async function advance(ms) {
       due.fn();
       await flush();
     }
-    const seg = sim.track.find((s) => T >= s.at && T < s.end);
+    sim.track = sim.track.filter((s) => T < s.end);
+    const seg = sim.track.filter((s) => T >= s.at).sort((a, b) => b.db - a.db)[0];
     sim.onFrame?.(sim.muted ? { db: -100, v: 0, w: null } : seg ? voice(seg) : sim.noise?.(T) || quiet);
     await flush();
   }
 }
 /** Kullanıcı (ya da `who`) şimdi konuşmaya başlar; söz bitene kadar ilerler. */
-async function say(text, { who = 'ben', db = -28 } = {}) {
-  let at = T;
+async function say(text, opt) {
+  await advance(speak(text, T, opt) - T);
+  return T;
+}
+/** Sözü zaman çizelgesine koyar; bittiği anı döndürür. */
+function speak(text, at, { who = 'ben', db = -28 } = {}) {
   for (const t of text.split(' ')) {
     const ms = 140 + 55 * t.replace(/\W/gu, '').length;
     const w = { text: t, who, frames: Math.floor(ms / FRAME) };
     sim.track.push({ at, end: at + ms, w, db, v: 0.85, who });
     at += ms + 45;
   }
-  await advance(at - T);
-  return T;
+  return at;
+}
+const TV = ['akşam haberlerine hoş geldiniz', 'bugün ülke genelinde yağmur bekleniyor', 'ankara ile istanbul arasında yeni bir tren hattı açıldı',
+  'uzmanlar vatandaşları uyarıyor', 'maçın ilk yarısı golsüz bitti', 'piyasalar güne yükselişle başladı', 'köprüde trafik durma noktasına geldi'];
+/** Televizyon `ms` boyunca aralıksız konuşur (cümleler arasında kısa duraklar). */
+function television(ms, db) {
+  let at = T;
+  for (let i = 0; at < T + ms; i++) at = speak(TV[i % TV.length], at, { who: 'tv', db }) + 150 + (i * 137) % 350;
 }
 async function open(opt) {
   reset(opt);
@@ -248,7 +275,8 @@ async function open(opt) {
 const low = (t) => t.toLocaleLowerCase('tr');
 const users = () => sim.log.filter((m) => m.role === 'user').map((m) => m.text);
 const answers = () => sim.audio.filter((a) => !a.clip);
-const screen = () => panel.all((e) => e.cls.has('live')).map((e) => e.textContent).join(' ');
+const skips = () => panel.all((e) => e.cls.has('live-skip'));
+const guard = () => panel.all((e) => e.cls.has('live-guard'))[0].textContent;
 
 let failed = 0;
 let ran = 0;
@@ -412,6 +440,149 @@ await scenario('onay: evet beklemeden izin verir', async () => {
   await advance(1200);
   check(sim.answers[0]?.a === 'allow' && T - end < 1300, JSON.stringify(sim.answers));
   await advance(3000);
+});
+
+// ---------------------------------------------------------------- yalnızca kullanıcıyı dinleme
+await scenario('başkası: sözü mesaj olmaz, ekranda kalır, tek dokunuşla gönderilir', async () => {
+  await open({ onlyMe: true });
+  await say('bana bir fıkra anlat lütfen');
+  await advance(5000);
+  await say('akşam yemeğinde ne yapsak acaba', { who: 'eş' });
+  await advance(3000);
+  check(users().length === 1, `yalnızca kullanıcının sözü gitmeli: ${JSON.stringify(users())}`);
+  check(skips().length === 1 && /Başka biri konuştu, yok saydım: Akşam yemeğinde/.test(skips()[0].textContent), skips().map((x) => x.textContent).join('|'));
+  skips()[0].all((e) => e.tag === 'button')[0].attrs.onclick();
+  await advance(3000);
+  check(users().length === 2 && /yemeğinde/.test(users()[1]) && !skips().length, `gönder: ${JSON.stringify(users())}`);
+});
+await scenario('başkası: dur ve sus herkesten geçerlidir', async () => {
+  for (const [t, tv] of [['dur', 0], ['sus', 0], ['dur', 1]]) {
+    await open({ onlyMe: true, model: () => ({ say: 'Bir varmış bir yokmuş, evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş. Dinleyen uyurmuş.' }) });
+    await say('bana uzun bir masal anlat');
+    if (tv) television(20000, -44);
+    await advance(5000);
+    check(sim.player.busy, 'masal okunmalı');
+    await say(t, { who: 'eş' });
+    await advance(1500);
+    check(!sim.player.busy || /Durdurdum/.test(answers().at(-1).text), `"${t}" susturmalı: ${JSON.stringify(answers().at(-1))}`);
+  }
+});
+await scenario('başkası: kullanıcı hiç tanınmadıysa iki söz sonra süzgeç duraklar, tanınınca sürer', async () => {
+  await open({ onlyMe: true });
+  await say('bugün hava çok güzel olacak', { who: 'kısık ben' });
+  await advance(2500);
+  check(guard() === 'Yalnızca seni dinliyor' && !answers().length, 'ilk sözde duraklamamalı');
+  await say('bugün hava nasıl olacak söylesene', { who: 'kısık ben' });
+  await advance(9000);
+  check(guard() === 'Herkesi dinliyor' && /herkesi dinliyorum/.test(answers()[0]?.text), `${guard()} ${JSON.stringify(answers())}`);
+  check(users().length === 0 && skips().length === 2, 'ikisi de ekranda olmalı');
+  await say('bugün hava nasıl olacak söylesene', { who: 'kısık ben' });
+  await advance(5000);
+  check(users().length === 1, `duraklatılmışken söz geçmeli: ${JSON.stringify(users())}`);
+  await say('bana kısa bir masal anlatır mısın');
+  await advance(4000);
+  check(users().length === 2 && guard() === 'Yalnızca seni dinliyor', `tanınınca sürmeli: ${guard()}`);
+});
+await scenario('başkası: kullanıcı tanındıysa televizyon süzgeci duraklatmaz', async () => {
+  await open({ onlyMe: true });
+  await say('bana bir fıkra anlat lütfen');
+  await advance(5000);
+  television(60000, -30);
+  await advance(64000);
+  check(users().length === 1 && guard() === 'Yalnızca seni dinliyor', `${guard()} ${JSON.stringify(users())}`);
+  check(skips().length >= 3, `televizyonun sözleri ekranda görünmeli: ${skips().length}`);
+});
+await scenario('başkası: televizyon açıkken soru anlaşılır, yanıt kesilmez', async () => {
+  for (const db of [-50, -44, -38, -34, -31]) {
+    await open({ onlyMe: true });
+    television(26000, db);
+    await advance(6000);
+    const end = await say('yarın ankarada hava nasıl olacak');
+    await advance(9000);
+    const said = low(users().join(' '));
+    check(users().length === 1 && /yarın.*hava nasıl olacak/.test(said), `${db} dB: ${JSON.stringify(users())}`);
+    const mine = said.split(' ').filter((w) => /yarın|ankarada|hava|nasıl|olacak/.test(w)).length;
+    check(said.split(' ').length - mine <= (db < -36 ? 1 : 4), `${db} dB: televizyonun sözleri karışmamalı: "${said}"`);
+    const a = answers().filter((x) => x.at > end);
+    check(a.length > 0 && a[0].at - end < (db < -32 ? 2600 : 5500), `${db} dB: yanıt ${a.length ? Math.round(a[0].at - end) : 'yok'} ms sonra`);
+    check(a.every((x) => !x.cut), `${db} dB: yanıt kesilmemeli: ${JSON.stringify(a)}`);
+  }
+});
+await scenario('başkası: Feride\'nin sözünü kesmez; kullanıcı keser', async () => {
+  const story = 'Bir varmış bir yokmuş, evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş. Dinleyen uyurmuş.';
+  for (const who of ['eş', 'ben']) {
+    await open({ onlyMe: true, model: () => ({ say: story }) });
+    await say('bana bir masal anlat lütfen');
+    await advance(4000);
+    const n = answers().length;
+    const from = T;
+    await say(who === 'ben' ? 'şimdi kısa kes de hava durumuna bak' : 'akşam yemeğine misafir gelecek haberin olsun', { who, db: -26 });
+    await advance(6000);
+    const cut = answers().filter((x) => x.cut);
+    if (who === 'eş') {
+      check(!cut.length && answers().length === 2, `başkası kesmemeli: ${JSON.stringify(answers())}`);
+      check(sim.ducks.length === 2 && sim.ducks[1][0] - sim.ducks[0][0] < 1600, `ses kısa süre kısılmalı: ${JSON.stringify(sim.ducks)}`);
+      check(users().length === 1, JSON.stringify(users()));
+    } else {
+      check(cut.length === 1 && cut[0].end - from < 1900, `kullanıcı kesmeli: ${Math.round(cut[0]?.end - from)} ms`);
+      check(users().length === 2 && /kısa kes/.test(low(users()[1])), JSON.stringify(users()));
+    }
+    check(n > 0, 'masal başlamış olmalı');
+  }
+});
+await scenario('başkası: aynı mesafede sırayla konuşanlar ayrılır', async () => {
+  await open({ onlyMe: true });
+  let at = speak('dün akşamki maçı izledin mi sen', T, { who: 'eş' });
+  at = speak('bana yarın için bir alarm kurar mısın', at + 100);
+  at = speak('ben de çok yoruldum artık uyuyalım mı', at + 100, { who: 'eş' });
+  await advance(at - T + 6000);
+  const said = low(users().join(' '));
+  check(users().length === 1 && /alarm kurar mısın/.test(said), JSON.stringify(users()));
+  check(!/izledin|yoruldum artık/.test(said), `başkasının sözü karışmamalı: ${said}`);
+});
+await scenario('başkası: izin ancak tanınan sesin "evet"iyle verilir', async () => {
+  const ask = async () => {
+    await open({ onlyMe: true, model: () => ({ tool: 'dosyayı sil', approval: 'o1', toolMs: 300 }) });
+    await say('şu eski dosyayı siler misin');
+    await advance(6000);
+  };
+  await ask();
+  await say('evet izin veriyorum tabii ki', { who: 'eş' });
+  await advance(2000);
+  check(!sim.answers.length && /Sesini tam tanıyamadım/.test(answers().at(-1).text), `başkası: ${JSON.stringify(sim.answers)} ${answers().at(-1).text}`);
+  await advance(7000);
+  await say('hayır istemiyorum yapma bunu', { who: 'eş' });
+  await advance(2000);
+  check(!sim.answers.length && skips().length === 1, `başkasının hayırı: ${JSON.stringify(sim.answers)}`);
+  await say('evet');
+  await advance(1500);
+  check(!sim.answers.length, 'kısa "evet"ten emin olunamaz');
+  await advance(7000);
+  await say('evet bunu yapabilirsin izin veriyorum');
+  await advance(1500);
+  check(sim.answers[0]?.a === 'allow', JSON.stringify(sim.answers));
+  await advance(3000);
+  await ask();
+  await say('hayır');
+  await advance(1500);
+  check(sim.answers[0]?.a === 'deny', `kısa hayır yeter: ${JSON.stringify(sim.answers)}`);
+  await advance(3000);
+});
+await scenario('başkası: "Hey Feride" herkese yanıt verir, isteği yalnızca kullanıcıdan alır', async () => {
+  for (const who of ['ben', 'eş']) {
+    reset({ onlyMe: true, wake: true });
+    Live.syncStandby();
+    await advance(500);
+    await say('hey feride bugün hava nasıl olacak', { who });
+    await advance(4000);
+    check(Live.isActive(), `${who}: uyanmalı`);
+    check(users().length === (who === 'ben' ? 1 : 0) && skips().length === (who === 'ben' ? 0 : 1), `${who}: ${JSON.stringify(users())} ${skips().length}`);
+    check(guard() === 'Yalnızca seni dinliyor', 'duraklamamalı');
+    S.settings.voice.wake_word = false;
+    Live.close();
+    Live.syncStandby();
+    await advance(200);
+  }
 });
 
 console.log(failed ? `${failed} hata` : `hepsi geçti (${ran} senaryo)`);

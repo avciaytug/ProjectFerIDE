@@ -218,7 +218,9 @@ export function voiceCommand(text) {
 const YES_WORD = /^(evet|evett|onayla|onayliyorum|onayladim|onay|tamam|tamamdir|olur|olsun|peki|tabii|tabi|elbette|aynen|kabul|uygun|yap|yapabilirsin|yapsin|devam|izin|isterim|istiyorum)$/;
 const NO_WORD = /^(hayir|yok|olmaz|olmasin|istemiyorum|istemem|reddet|reddediyorum|iptal|du+r+|durdur|vazgec|vazgectim|kalsin|birak|bosver|sakin|onaylamiyorum|onaylama|yapma|yapmasin|etme|etmesin|verme|vermiyorum|vermem|gerek)$/;
 const DOUBT_WORD = /^(mi|mu|misin|musun|ama|fakat|ancak|once|ne|neden|niye|nicin|nasil|hangi|kim|nerede|nereye|kac|bekle|sonra|degil|eger|belki|galiba|bilmiyorum|emin)$/;
-const YES_FILLER = /^(et|edebilirsin|ediyorum|ver|veriyorum|verdim|lutfen|hadi|haydi|feride|hey|sen|ben|bunu|bu|isleme|islemi|islem|icin|sana|hemen|simdi|ya)$/;
+const YES_FILLER = /^(et|edebilirsin|ediyorum|ver|veriyorum|verdim|lutfen|hadi|haydi|feride|hey|sen|ben|bunu|bu|isleme|islemi|islem|icin|sana|hemen|simdi|ya|ki)$/;
+// Açık izin cümlesi: "evet, dosyayı silmene izin veriyorum". İşin adı da geçebilir.
+const YES_CLEAR = /^(evet|tamam|olur|peki|tabii?( ki)?|elbette)( \S+){0,6} izin (veriyorum|verdim)$/;
 
 /** Onay sorusuna sesli yanıt: 'allow' | 'deny' | null (anlaşılmadı ya da şarta bağlı: yeniden sorulur). */
 export function approvalAnswer(text) {
@@ -230,7 +232,7 @@ export function approvalAnswer(text) {
   if (no) return 'deny';
   if (!yes || w.some((x) => DOUBT_WORD.test(x))) return null;
   // İzin cümlesi kısadır ve yalnızca izinle ilgili sözcükler içerir.
-  return w.every((x) => YES_WORD.test(x) || YES_FILLER.test(x)) ? 'allow' : null;
+  return YES_CLEAR.test(w.join(' ')) || w.every((x) => YES_WORD.test(x) || YES_FILLER.test(x)) ? 'allow' : null;
 }
 
 /** Duyulan söz, az önce söylenenin (`said`) parçası mı: hoparlörden mikrofona kaçan kendi sesi (yankı)? */

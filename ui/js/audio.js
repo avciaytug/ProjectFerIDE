@@ -48,6 +48,9 @@ export class Mic {
     this.stream?.getAudioTracks().forEach((t) => { t.enabled = !m; });
   }
 
+  /** Kullanılan mikrofonun adı. */
+  get label() { return this.stream?.getAudioTracks()[0]?.label || ''; }
+
   stop() {
     this.stream?.getTracks().forEach((t) => t.stop());
     if (this.node?.port) this.node.port.onmessage = null; // kuyrukta kalan ses parçaları işlenmesin
@@ -195,7 +198,9 @@ export class Player {
     this.ctx = new AudioContext();
     this.analyser = this.ctx.createAnalyser();
     this.analyser.fftSize = 512;
-    this.analyser.connect(this.ctx.destination);
+    this.gain = this.ctx.createGain();
+    this.analyser.connect(this.gain);
+    this.gain.connect(this.ctx.destination);
     this.data = new Float32Array(this.analyser.fftSize);
     this.queue = [];
     this.playing = null;
@@ -239,9 +244,15 @@ export class Player {
     this.onStart?.();
   }
 
+  /** Sesi kısar ya da eski düzeyine getirir (biri konuşmaya başlayınca, kim olduğu anlaşılana dek). */
+  duck(on) {
+    this.gain.gain.setTargetAtTime(on ? 0.18 : 1, this.ctx.currentTime, 0.04);
+  }
+
   stop() {
     this.gen++;
     this.queue = [];
+    this.duck(false);
     clearTimeout(this.guard);
     const p = this.playing;
     this.playing = null;
