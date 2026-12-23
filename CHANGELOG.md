@@ -33,6 +33,9 @@
 - Bir sesin konuşma olup olmadığına artık yazıya çevrilmeden bakılıyor. Konuşmaya benzemeyen sesler (tıkırtı, uğultu, oyun
   seslerinin bir bölümü) konuşma tanımayı hiç meşgul etmiyor. Belirsiz sesler Feride'nin sözünü kesmiyor, izin sayılmıyor ve
   sizin sözünüzden sonraya kalıyor. Kısık sesle söyledikleriniz de böyle duyulur; sessizce atılmaz.
+- Kalabalık uğultusundan ve yaratık seslerinden uydurulan sözler ("Tamam, bu ne?") mesaj olmuyor, izin sayılmıyor: net
+  gelmeyen bir sesin gerçekten Türkçe konuşma olup olmadığına bakılıyor. Ortamdan geldiği düşünülen son söz ekranda durur;
+  sizinse tek tıkla gönderirsiniz.
 - Konuşma tanıma meşgulken söyledikleriniz tek tek değil, sırası gelince bir arada yazıya dökülüyor. İzin sorusuna verdiğiniz
   yanıt hiçbir sözle birleştirilmiyor.
 - Sesi gecikmeli veren hoparlörlerde (Bluetooth, televizyon) Feride kendi son sözcüğünü sizin sözünüz sanıp kendi kendine

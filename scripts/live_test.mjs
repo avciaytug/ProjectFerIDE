@@ -103,8 +103,8 @@ async function rpc(method, p) {
   await wait(3);
   return sim.rpc?.(method, p) ?? {};
 }
-async function transcribe({ audio, purpose, who }) {
-  const job = { at: T, purpose, ms: Math.round(audio.length * FRAME), end: 0 };
+async function transcribe({ audio, purpose, who, language }) {
+  const job = { at: T, purpose, language, ms: Math.round(audio.length * FRAME), end: 0 };
   sim.stt.push(job);
   if ((purpose === 'early' || purpose === 'check') && sim.gpuBusy) { await wait(2); throw new Error('meşgul'); }
   const seen = new Map();
@@ -114,7 +114,12 @@ async function transcribe({ audio, purpose, who }) {
   job.end = T;
   let text = words.map((w) => w.text).join(' ');
   if (text) { text = text[0].toLocaleUpperCase('tr') + text.slice(1); if (!/[.!?,…]$/.test(text)) text += '.'; }
-  return { text, engine: 'gpu', ...(who && S.settings.voice.only_me && sim.enrolled && { who: speaker(audio, false) }) };
+  // Kalabalığın sözü gerçekte sözsüz bir uğultudan uydurulmuştur: bu ancak dil denetimi istenirse anlaşılır.
+  const turkish = language && words.length ? Math.min(...words.map((w) => (w.who === 'kalabalık' ? 0 : w.turkish))) : undefined;
+  return {
+    engine: 'gpu', turkish, ...(turkish < 0.005 ? { text: '', ambient: text } : { text }),
+    ...(who && S.settings.voice.only_me && sim.enrolled && { who: speaker(audio, false) }),
+  };
 }
 /** Ses ayırmanın taklidi: kısa kayıtta emin olamaz; uzun kayıtta kullanıcının sesi bir yerde yeterince duyulduysa tanır. */
 function speaker(audio, probe) {
@@ -269,11 +274,11 @@ async function say(text, opt) {
   return T;
 }
 /** Sözü zaman çizelgesine koyar (`ms` verilirse o süreye sığdırır); bittiği anı döndürür. */
-function speak(text, at, { who = 'ben', db = -28, speech = 0.95, ms = 0 } = {}) {
+function speak(text, at, { who = 'ben', db = -28, speech = 0.95, ms = 0, turkish = 0.99 } = {}) {
   const words = text.split(' ').map((t) => ({ t, ms: 140 + 55 * t.replace(/\W/gu, '').length }));
   const fit = ms ? ms / words.reduce((n, w) => n + w.ms + 45, 0) : 1;
   for (const { t, ms: len } of words) {
-    const w = { text: t, who, frames: Math.floor((len * fit) / FRAME) };
+    const w = { text: t, who, turkish, frames: Math.floor((len * fit) / FRAME) };
     sim.track.push({ at, end: at + len * fit, w, db, v: 0.85, who, speech });
     at += (len + 45) * fit;
   }
@@ -611,6 +616,55 @@ await scenario('sıra: izin yanıtı tek başına çevrilir, belirsiz sesten izi
   await advance(1500);
   check(sim.answers[0]?.a === 'allow', JSON.stringify(sim.answers));
   await advance(3000);
+});
+const CROWD = { who: 'kalabalık', speech: 0.8 };
+await scenario('ortam: kalabalık uğultusundan uydurulan söz mesaj olmaz, sonuncusu ekranda kalır ve gönderilebilir', async () => {
+  await open();
+  await say('şarkı söylüyor bunlar', CROWD);
+  await advance(4000);
+  await say('tamam bu ne', CROWD);
+  await advance(4000);
+  check(!users().length && !answers().length, `mesaj olmamalı, Feride konuşmamalı: ${JSON.stringify([users(), answers().map((a) => a.text)])}`);
+  check(skips().length === 1 && /Ortamdan gelen bir ses sandım, iletmedim: Tamam bu ne/.test(skips()[0].textContent), skips().map((x) => x.textContent).join('|'));
+  await say('yarın hava nasıl olacak');
+  await advance(4000);
+  check(users().length === 1 && /Yarın hava nasıl/.test(users()[0]), JSON.stringify(users()));
+  skips()[0].all((e) => e.tag === 'button')[0].attrs.onclick();
+  await advance(3000);
+  check(users().length === 2 && /Tamam bu ne/.test(users()[1]) && !skips().length, `gönder: ${JSON.stringify(users())}`);
+});
+await scenario('ortam: yakından söylenen söz dil denetimiyle bekletilmez; uzaktan söylenen denetlenir ve gider', async () => {
+  await open();
+  await say('yarın hava nasıl olacak');
+  await advance(4000);
+  check(sim.stt.length && !sim.stt.some((x) => x.language), JSON.stringify(sim.stt));
+  await say('bana bir fıkra anlat', { speech: 0.7 });
+  await advance(4000);
+  check(users().length === 2 && sim.stt.at(-1).language === true, JSON.stringify([users(), sim.stt.at(-1)]));
+});
+await scenario('ortam: kalabalıktan gelen "evet" izin vermez, Feride yeniden sorar', async () => {
+  for (const opt of [CROWD, { speech: 0.8, turkish: 0.015 }]) {
+    await open({ model: () => ({ tool: 'dosyayı sil', approval: 'o1', toolMs: 300 }) });
+    await say('şu eski dosyayı sil');
+    await advance(11000);
+    await say('evet', opt);
+    await advance(2500);
+    check(!sim.answers.length && /Sesini tam tanıyamadım/.test(answers().at(-1).text), `izin verilmemeli: ${JSON.stringify([sim.answers, answers().at(-1).text])}`);
+    await advance(7000);
+    await say('evet');
+    await advance(1500);
+    check(sim.answers[0]?.a === 'allow', JSON.stringify(sim.answers));
+    await advance(3000);
+  }
+});
+await scenario('ortam: "dur" kalabalıkta da geçerlidir', async () => {
+  await open({ model: () => ({ say: 'Bir varmış bir yokmuş, evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş. Dinleyen uyurmuş.' }) });
+  await say('bana uzun bir masal anlat');
+  await advance(5000);
+  check(sim.player.busy, 'masal okunmalı');
+  await say('dur', { speech: 0.8, turkish: 0.001 });
+  await advance(1500);
+  check(!sim.player.busy || /Durdurdum/.test(answers().at(-1).text), JSON.stringify(answers().at(-1)));
 });
 await scenario('sıra: belirsiz ses, ondan sonraki sözden geç çevrilirse o söze karışmaz', async () => {
   await open({ sttMs: 2500, gpuBusy: true });

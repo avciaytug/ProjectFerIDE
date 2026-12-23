@@ -59,10 +59,13 @@ static INVENTED: LazyLock<regex::Regex> = LazyLock::new(|| {
 static FAREWELL: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^((hosca ?kalin|saglicakla kalin|esen kalin|kendinize iyi bakin|allah a emanet olun)( |$))+$").unwrap()
 });
-/// Yalnızca seslerden oluşan cümle ("Aaaaah!", "Mmmm.", "Ha ha ha."): esneme, gülme, oyundaki yaratıklar. "Ama", "hem", "he" ve
+/// Yalnızca seslerden oluşan cümle ("Aaaaah!", "Huuu!", "Mmmm.", "Ha ha ha."): esneme, gülme, oyundaki yaratıklar. "Ama", "hem", "he" ve
 /// "hı hı" sözdür, dokunulmaz.
 static SOUND_ONLY: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"^((a{2,}h*|e{2,}h*|i{2,}h*|o{2,}h*|u{2,}h*|[aeou]h+|(h+a+)+h*|(h+e+){2,}h*|(h+o+){2,}h*|h+i?m+|m{2,})( |$))+$").unwrap()
+    regex::Regex::new(
+        r"^((a{2,}h*|e{2,}h*|i{2,}h*|h*o{2,}[hw]*|h*u{2,}[hw]*|[ao]+w+|[aeou]h+|(h+a+)+h*|(h+e+){2,}h*|(h+[ou]+){2,}h*|h+i?m+|m{2,})( |$))+$",
+    )
+    .unwrap()
 });
 
 // Yabancı dil denetiminin sözcükleri (bkz. `foreign`).
@@ -164,8 +167,29 @@ impl Purpose {
     }
 }
 
+/// Bir kaydın nasıl yazıya döküleceği.
+#[derive(Clone, Copy, Debug)]
+pub struct Ask<'a> {
+    pub mime: &'a str,
+    /// false: sunucudaki Silero VAD atlanır (kayıt arayüzde zaten konuşma olarak ayrıldıysa).
+    pub vad: bool,
+    /// auto | fast | accurate (bkz. `VoiceSettings::stt_quality`)
+    pub quality: &'a str,
+    pub purpose: Purpose,
+    /// Kaydın Türkçe olma olasılığı da bulunsun (`Transcript::turkish`). Ekran kartında çeviriyi yarım saniye kadar uzatır; bu
+    /// yüzden yalnızca net bir konuşmaya benzemeyen kayıtlarda istenir.
+    pub language: bool,
+}
+
+impl Ask<'_> {
+    /// Konuşması zaten ayrılmış WAV kaydı.
+    fn wav(purpose: Purpose) -> Self {
+        Ask { mime: "audio/wav", vad: false, quality: "auto", purpose, language: false }
+    }
+}
+
 /// Yazıya dökülen kayıt.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Transcript {
     pub text: String,
     /// gpu | cpu | cpu-fast (küçük model: kaba sonuç)
@@ -173,6 +197,12 @@ pub struct Transcript {
     /// Sözü kim söyledi; ses ayırma kapalıysa yok (bkz. `speaker`). Çevirinin yanında bulunur, onu etkilemez.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub who: Option<crate::speaker::Who>,
+    /// Kaydın Türkçe olma olasılığı (0..1); istenmediyse yok (bkz. `Ask::language`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turkish: Option<f32>,
+    /// Canlı sohbette kullanıcının sözü sayılmayan metin (bkz. `not_the_user`); `text` o zaman boştur.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambient: Option<String>,
 }
 
 /// Python ses sunucuları.
@@ -607,7 +637,7 @@ impl Voice {
                 *self.gpu.lock().unwrap() = Some(Srv { port, kill, key: key.clone(), used: Instant::now() });
                 watch_exit(child, Arc::clone(&self.gpu), port, "whisper", Some(Arc::clone(&self.health)));
                 // İlk çıkarım GPU hesap grafiğini hazırlar (~2 sn); kullanıcının ilk cümlesi beklemesin.
-                let _ = tokio::time::timeout(Duration::from_secs(20), self.transcribe_gpu(port, &key, &silent_wav(1000), Purpose::Speech)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(20), self.transcribe_gpu(port, &key, &silent_wav(1000), Ask::wav(Purpose::Speech))).await;
                 return Ok((port, key));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -616,8 +646,9 @@ impl Voice {
         Err(anyhow::anyhow!("whisper-server 60 saniyede başlamadı").into())
     }
 
-    async fn transcribe_gpu(&self, port: u16, key: &str, wav: &[u8], purpose: Purpose) -> anyhow::Result<String> {
+    async fn transcribe_gpu(&self, port: u16, key: &str, wav: &[u8], ask: Ask<'_>) -> anyhow::Result<Transcript> {
         let started = Instant::now();
+        let purpose = ask.purpose;
         // Uyandırma denetiminde sunucunun kendi ipucu (STT_PROMPT) geçerli; sohbette ipucu yok. Feride konuşurken söylenen "dur"
         // onun sesiyle karışınca ipuçsuz boş çıkabiliyor; o metin mesaj olmadığı, yalnızca komut arandığı için ipucu verilir.
         let hint = match purpose {
@@ -625,37 +656,45 @@ impl Voice {
             Purpose::Word => Some(STT_SHORT_PROMPT),
             _ => Some(""),
         };
-        let mut text = self.ask_gpu(port, key, wav, hint).await?;
+        let (mut text, turkish) = self.ask_gpu(port, key, wav, hint, ask.language).await?;
         let word = plain_words(&text);
         if purpose == Purpose::Word && ["iptal", "yeter"].contains(&word.as_str()) {
             // İpucu gürültüden "iptal" de yazabiliyor ("dur" ve "sus" hiç yazmadı): ipuçsuz çeviri doğrulamıyorsa kullanılmaz.
-            let plain = self.ask_gpu(port, key, wav, Some("")).await.unwrap_or_default();
+            let (plain, _) = self.ask_gpu(port, key, wav, Some(""), false).await.unwrap_or_default();
             if plain_words(&plain) != word && near_command(&plain) != Some(word.as_str()) {
                 text = plain;
             }
         } else if !matches!(purpose, Purpose::Wake | Purpose::Word) && wav_seconds(wav) < SHORT_SECS {
             // İkinci çeviri yalnızca yazımı düzeltir: ipuçsuz çevirinin yaklaştığı komutu doğrulamıyorsa kullanılmaz.
             if let Some(command) = near_command(&text) {
-                match self.ask_gpu(port, key, wav, Some(STT_SHORT_PROMPT)).await {
-                    Ok(t) if plain_words(&t) == command => text = t,
+                match self.ask_gpu(port, key, wav, Some(STT_SHORT_PROMPT), false).await {
+                    Ok((t, _)) if plain_words(&t) == command => text = t,
                     _ => {}
                 }
             }
         }
         // Gizlilik: söylenenler günlüğe yazılmaz ("Hey Feride" açıkken ortamdaki konuşmalar da çevrilir).
         tracing::info!("GPU konuşma tanıma: {:.2} sn → {} karakter", started.elapsed().as_secs_f64(), text.chars().count());
-        Ok(text)
+        Ok(Transcript { text, engine: "gpu", who: None, turkish, ambient: None })
     }
 
-    /// Ekran kartı motoruna tek istek. `prompt`: sunucunun ipucunun yerine geçer (boş: ipucu yok).
-    async fn ask_gpu(&self, port: u16, key: &str, wav: &[u8], prompt: Option<&str>) -> anyhow::Result<String> {
+    /// Ekran kartı motoruna tek istek. `prompt`: sunucunun ipucunun yerine geçer (boş: ipucu yok). `language`: Türkçe olma
+    /// olasılığı da döner; sunucu bunun için sesi bir kez daha çözümler.
+    async fn ask_gpu(
+        &self,
+        port: u16,
+        key: &str,
+        wav: &[u8],
+        prompt: Option<&str>,
+        language: bool,
+    ) -> anyhow::Result<(String, Option<f32>)> {
         // multipart/form-data elle kurulur (reqwest'in multipart özelliğine gerek yok).
         let boundary = format!("feride{}", uuid::Uuid::new_v4().simple());
         let mut body: Vec<u8> = Vec::with_capacity(wav.len() + 1024);
         let field = |b: &mut Vec<u8>, name: &str, value: &str| {
             b.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
         };
-        field(&mut body, "response_format", "json");
+        field(&mut body, "response_format", if language { "verbose_json" } else { "json" });
         field(&mut body, "language", "tr");
         field(&mut body, "temperature", "0.0");
         if let Some(p) = prompt {
@@ -679,7 +718,9 @@ impl Voice {
         if let Some(e) = j["error"].as_str() {
             anyhow::bail!("{e}");
         }
-        Ok(clean_transcript(j["text"].as_str().unwrap_or_default()))
+        // Listede yalnızca olasılığı binde birden büyük diller bulunur.
+        let turkish = j["language_probabilities"].as_object().map(|p| p.get("tr").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
+        Ok((clean_transcript(j["text"].as_str().unwrap_or_default()), turkish))
     }
 
     fn gpu_slow(&self) -> bool {
@@ -727,29 +768,24 @@ impl Voice {
     }
 
     /// Ses kaydını yazıya çevirir. `audio` base64 (webm/wav/ogg).
-    /// `vad`: false ise sunucudaki Silero VAD atlanır (kayıt arayüzde zaten konuşma olarak ayrıldıysa).
-    /// `quality`: auto | fast | accurate (bkz. `VoiceSettings::stt_quality`).
     pub async fn transcribe(&self, audio_b64: &str, mime: &str, vad: bool, quality: &str) -> anyhow::Result<String> {
-        self.transcribe_with(audio_b64, mime, vad, quality, Purpose::Speech, false, &|| {}).await.map(|t| t.text)
+        let ask = Ask { mime, vad, quality, purpose: Purpose::Speech, language: false };
+        self.transcribe_with(audio_b64, ask, false, &|| {}).await.map(|t| t.text)
     }
 
     /// `gpu_busy`: ekran kartının uzun bir istemle meşgul olduğu biliniyor (model sunucusu; bkz. `flights`): gecikme
     /// beklenmeden işlemci motoru da devreye girer. `start_cpu`: işlemci motorunu ayrı bir görevde başlatır
     /// (`Voice::start_cpu`).
-    #[allow(clippy::too_many_arguments)]
     pub async fn transcribe_with(
         &self,
         audio_b64: &str,
-        mime: &str,
-        vad: bool,
-        quality: &str,
-        purpose: Purpose,
+        ask: Ask<'_>,
         gpu_busy: bool,
         start_cpu: &(dyn Fn() + Sync),
     ) -> anyhow::Result<Transcript> {
+        let Ask { purpose, quality, .. } = ask;
         // Yalnızca boştaki ekran kartında yapılan ara işler: orada yapılamıyorsa atlanır.
         let optional = purpose == Purpose::Early || (purpose == Purpose::Check && self.health.usable() && self.gpu_model().is_file());
-        let gpu_text = |text: String| Transcript { text, engine: "gpu", who: None };
         let bytes = base64::engine::general_purpose::STANDARD.decode(audio_b64)?;
         if bytes.len() > 50 << 20 {
             anyhow::bail!("ses kaydı çok büyük");
@@ -761,9 +797,9 @@ impl Voice {
         if optional && busy {
             anyhow::bail!("ekran kartı meşgul; ara çeviri atlandı");
         }
-        if quality != "fast" && mime.contains("wav") && !(busy && self.cpu_free()) {
+        if quality != "fast" && ask.mime.contains("wav") && !(busy && self.cpu_free()) {
             if let Some((port, key)) = self.ensure_gpu().await {
-                let gpu = self.transcribe_gpu(port, &key, &bytes, purpose);
+                let gpu = self.transcribe_gpu(port, &key, &bytes, ask);
                 tokio::pin!(gpu);
                 let late = self.gpu_late_until.lock().unwrap().is_some_and(|t| Instant::now() < t);
                 let limit = if busy || (late && !optional) {
@@ -775,27 +811,27 @@ impl Voice {
                 match tokio::time::timeout(limit, &mut gpu).await {
                     Ok(Ok(t)) => {
                         self.unload_idle_cpu();
-                        return Ok(gpu_text(t));
+                        return Ok(t);
                     }
                     Ok(Err(e)) => tracing::warn!("GPU konuşma tanıma hatası, işlemciye geçiliyor: {e}"),
-                    Err(_) if !self.installed() => return gpu.await.map(gpu_text),
+                    Err(_) if !self.installed() => return gpu.await,
                     Err(_) if optional => {
                         *self.gpu_late_until.lock().unwrap() = Some(Instant::now() + GPU_LATE_HOLD);
                         anyhow::bail!("ekran kartı meşgul; ara çeviri atlandı");
                     }
                     Err(_) if self.cpu_time().is_none() && !room_for_cpu(crate::hardware::commit_available()) => {
                         tracing::info!("GPU konuşma tanıma gecikti; boş bellek az, işlemci motoru yüklenmedi, ekran kartı bekleniyor");
-                        return gpu.await.map(gpu_text);
+                        return gpu.await;
                     }
                     Err(_) => {
                         // GPU kuyrukta bekliyor: işlemci motoru hazırlanır, önce biten kullanılır.
                         tracing::info!("GPU konuşma tanıma gecikti (ekran kartı meşgul); işlemci motoru da deneniyor");
                         start_cpu();
-                        let cpu = self.transcribe_cpu_when_ready(&bytes, mime, vad, quality, purpose);
+                        let cpu = self.transcribe_cpu_when_ready(&bytes, ask);
                         tokio::pin!(cpu);
                         return tokio::select! {
                             r = &mut gpu => match r {
-                                Ok(t) => Ok(gpu_text(t)),
+                                Ok(t) => Ok(t),
                                 Err(e) => {
                                     tracing::warn!("GPU konuşma tanıma hatası: {e}");
                                     cpu.await
@@ -811,7 +847,7 @@ impl Voice {
                                 }
                                 Err(e) => {
                                     tracing::warn!("işlemci konuşma tanıma kullanılamadı: {e}");
-                                    gpu.await.map(gpu_text)
+                                    gpu.await
                                 }
                             },
                         };
@@ -823,7 +859,7 @@ impl Voice {
             anyhow::bail!("ara çeviri atlandı");
         }
         let (port, key) = self.ensure(cpu_server(purpose, quality)).await?;
-        self.transcribe_cpu(port, &key, &bytes, mime, vad, quality, purpose).await
+        self.transcribe_cpu(port, &key, &bytes, ask).await
     }
 
     /// Ekran kartı motoru çalışıyor ve işlemci motoru bir süredir kullanılmadı: kapatılır.
@@ -838,14 +874,7 @@ impl Voice {
     }
 
     /// İşlemci motoru hazır olunca (başka bir görev başlatıyor) çevirir; başlamazsa hata döner.
-    async fn transcribe_cpu_when_ready(
-        &self,
-        bytes: &[u8],
-        mime: &str,
-        vad: bool,
-        quality: &str,
-        purpose: Purpose,
-    ) -> anyhow::Result<Transcript> {
+    async fn transcribe_cpu_when_ready(&self, bytes: &[u8], ask: Ask<'_>) -> anyhow::Result<Transcript> {
         let asked = Instant::now();
         let (port, key) = loop {
             let ready = self.stt.lock().unwrap().as_mut().map(Srv::touch);
@@ -857,34 +886,26 @@ impl Voice {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        self.transcribe_cpu(port, &key, bytes, mime, vad, quality, purpose).await
+        self.transcribe_cpu(port, &key, bytes, ask).await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn transcribe_cpu(
-        &self,
-        port: u16,
-        key: &str,
-        bytes: &[u8],
-        mime: &str,
-        vad: bool,
-        quality: &str,
-        purpose: Purpose,
-    ) -> anyhow::Result<Transcript> {
+    async fn transcribe_cpu(&self, port: u16, key: &str, bytes: &[u8], ask: Ask<'_>) -> anyhow::Result<Transcript> {
+        let purpose = ask.purpose;
         // Aynı anda tek çeviri. Uyandırma denetimi sıra beklemez (bir sonraki parça denenir) ve küçük, çabuk modelle yapılır.
         let job = if purpose.is_speech() {
             Arc::clone(&self.cpu_job).lock_owned().await
         } else {
             Arc::clone(&self.cpu_job).try_lock_owned().map_err(|_| anyhow::anyhow!("konuşma tanıma meşgul"))?
         };
-        let quality = if purpose.is_speech() { quality } else { "fast" };
+        let quality = if purpose.is_speech() { ask.quality } else { "fast" };
         let request = self
             .http
             .post(format!("http://127.0.0.1:{port}/transcribe"))
             .header("X-Feride-Key", key)
-            .header("Content-Type", mime)
+            .header("Content-Type", ask.mime)
             .header("X-Language", "tr")
-            .header("X-Vad", if vad { "on" } else { "off" })
+            .header("X-Language-Check", if ask.language { "on" } else { "off" })
+            .header("X-Vad", if ask.vad { "on" } else { "off" })
             .header("X-Quality", quality)
             .header(
                 "X-Hint",
@@ -922,7 +943,8 @@ impl Voice {
             anyhow::bail!("{e}");
         }
         let text = clean_transcript(j["text"].as_str().unwrap_or_default().trim());
-        Ok(Transcript { text, engine: if quality == "fast" { "cpu-fast" } else { "cpu" }, who: None })
+        let turkish = j["turkish"].as_f64().map(|p| p as f32);
+        Ok(Transcript { text, engine: if quality == "fast" { "cpu-fast" } else { "cpu" }, who: None, turkish, ambient: None })
     }
 
     /// Hep aynı olan kısa yanıtlar ("Evet, dinliyorum.") bir kez seslendirilip saklanır: açılışta işlemciyi yormaz, anında
@@ -1055,9 +1077,14 @@ fn foreign(text: &str) -> bool {
     sure >= 1 && sure + maybe >= 2 && (sure + maybe) * 4 >= words.len()
 }
 
-/// Sürekli dinleyen canlı sohbette kullanıcının sözü sayılmayan metin: Türkçe olmayan konuşma ya da bütünüyle bir video vedası.
-pub fn not_the_user(text: &str) -> bool {
-    foreign(text) || FAREWELL.is_match(&plain_words(text))
+/// Sürekli dinleyen canlı sohbette kullanıcının sözü sayılmayan kayıt: Türkçe olmayan konuşma, bütünüyle bir video vedası ya da
+/// kalabalık uğultusundan ve yaratık seslerinden uydurulmuş bir söz. Uydurulan söz Türkçedir ("Tamam, bu ne?"), kayıt değildir:
+/// olasılığı 23 oyun sesinde en çok 0,02 çıktı; uzaktan ya da gürültüde söylenen cümlelerde ise 0,9'dan büyüktü. Tek sözcükte
+/// ("Dur", "Evet") bu ölçü zayıftır (en az 0,01), sınır bu yüzden daha düşüktür.
+pub fn not_the_user(t: &Transcript) -> bool {
+    let words = plain_words(&t.text);
+    let limit = if words.split(' ').count() < 3 { 0.005 } else { 0.05 };
+    foreign(&t.text) || FAREWELL.is_match(&words) || (!words.is_empty() && t.turkish.is_some_and(|p| p < limit))
 }
 
 /// Whisper'ın uydurduğu cümleleri, söz olmayan sesleri ve [BLANK_AUDIO] gibi işaretleri siler.
@@ -1150,10 +1177,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let v = Voice::new(Paths::with_data_dir(dir.path().to_path_buf()));
         let wav = base64::engine::general_purpose::STANDARD.encode(silent_wav(300));
-        let e = v.transcribe_with(&wav, "audio/wav", false, "auto", Purpose::Early, false, &|| {}).await.unwrap_err();
+        let e = v.transcribe_with(&wav, Ask::wav(Purpose::Early), false, &|| {}).await.unwrap_err();
         assert!(e.to_string().contains("atlandı"), "{e}");
         // Bitmiş söz ise motoru ister (burada ses paketi kurulu değil).
-        let e = v.transcribe_with(&wav, "audio/wav", false, "auto", Purpose::Speech, false, &|| {}).await.unwrap_err();
+        let e = v.transcribe_with(&wav, Ask::wav(Purpose::Speech), false, &|| {}).await.unwrap_err();
         assert!(e.to_string().contains("Ses paketi"), "{e}");
     }
 
@@ -1263,11 +1290,11 @@ mod tests {
         let no_start = || {};
         // Uzun istem okunuyor (gpu_busy): işlemci motoru boşta, yalnızca o kullanılır.
         let started = Instant::now();
-        let t = v.transcribe_with(&wav, "audio/wav", false, "auto", Purpose::Speech, true, &no_start);
+        let t = v.transcribe_with(&wav, Ask::wav(Purpose::Speech), true, &no_start);
         // İşlemci doluyken gelen ikinci söz onun arkasında beklemez: iki motor yarışır, ekran kartı önce bitirir.
         let u = async {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let r = v.transcribe_with(&wav, "audio/wav", false, "auto", Purpose::Speech, true, &no_start).await;
+            let r = v.transcribe_with(&wav, Ask::wav(Purpose::Speech), true, &no_start).await;
             (r, started.elapsed())
         };
         let (t, (u, took)) = tokio::join!(t, u);
@@ -1289,7 +1316,7 @@ mod tests {
         *v.stt.lock().unwrap() = Some(slot_for(&paths, cpu));
         assert!(v.cpu_free());
         let wav = silent_wav(300);
-        let job = v.transcribe_cpu(cpu, "", &wav, "audio/wav", false, "auto", Purpose::Speech);
+        let job = v.transcribe_cpu(cpu, "", &wav, Ask::wav(Purpose::Speech));
         assert!(tokio::time::timeout(Duration::from_millis(300), job).await.is_err());
         assert!(!v.cpu_free(), "sunucu hâlâ o kaydı işliyor");
         let waited = Instant::now();
@@ -1307,37 +1334,58 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let v = Voice::new(Paths::with_data_dir(dir.path().to_path_buf()));
         let empty = "name=\"prompt\"\r\n\r\n\r\n";
+        let heard = async |port, wav: &[u8], purpose| v.transcribe_gpu(port, "", wav, Ask::wav(purpose)).await.unwrap().text;
         // Gürültü: ipucu verilirse "Hayır." uydurulur.
         let (port, jobs) = fake_server_with(Duration::ZERO, move |b| if b.contains(empty) { "Altyazı M.K." } else { "Hayır." });
         let short = silent_wav(900);
         for p in [Purpose::Speech, Purpose::Early, Purpose::Check] {
-            assert_eq!(v.transcribe_gpu(port, "", &short, p).await.unwrap(), "");
+            assert_eq!(heard(port, &short, p).await, "");
         }
         assert_eq!(jobs.load(Ordering::Relaxed), 3, "boş sonuç ipucuyla yeniden çevrilmemeli");
         // Uyandırma denetimi sunucunun kendi ipucunu kullanır.
-        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Wake).await.unwrap(), "Hayır.");
+        assert_eq!(heard(port, &short, Purpose::Wake).await, "Hayır.");
         // "İbtal": komuta çok yakın, ipucuyla doğrulanır. Uzun kayıtta ikinci çeviri yok.
         let (port, jobs) = fake_server_with(Duration::ZERO, |b| if b.contains("Yeter. İptal.") { "İptal." } else { "İbtal" });
-        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Speech).await.unwrap(), "İptal.");
+        assert_eq!(heard(port, &short, Purpose::Speech).await, "İptal.");
         assert_eq!(jobs.load(Ordering::Relaxed), 2);
-        assert_eq!(v.transcribe_gpu(port, "", &silent_wav(2500), Purpose::Speech).await.unwrap(), "İbtal");
+        assert_eq!(heard(port, &silent_wav(2500), Purpose::Speech).await, "İbtal");
         assert_eq!(jobs.load(Ordering::Relaxed), 3);
         // İpucu başka bir komut duyuyorsa ilk çeviri kalır; komut olmayan söz yeniden çevrilmez.
         let (port, _) = fake_server_with(Duration::ZERO, |b| if b.contains("Yeter. İptal.") { "Hayır." } else { "Dar." });
-        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Speech).await.unwrap(), "Dar.");
+        assert_eq!(heard(port, &short, Purpose::Speech).await, "Dar.");
         let (port, jobs) = fake_server(Duration::ZERO, "Merhaba.");
-        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Speech).await.unwrap(), "Merhaba.");
+        assert_eq!(heard(port, &short, Purpose::Speech).await, "Merhaba.");
         assert_eq!(jobs.load(Ordering::Relaxed), 1);
         // Feride konuşurken söylenen kısa söz: onun sesiyle karışınca ipuçsuz çeviri boş çıkabiliyor, komut ipucu kullanılır.
         let (port, jobs) = fake_server_with(Duration::ZERO, move |b| if b.contains(empty) { "Altyazı M.K." } else { "Dur." });
-        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Word).await.unwrap(), "Dur.");
+        assert_eq!(heard(port, &short, Purpose::Word).await, "Dur.");
         assert_eq!(jobs.load(Ordering::Relaxed), 1);
         // İpucunun gürültüden yazdığı "iptal" doğrulanmaz; gerçekten söylenen doğrulanır.
         let (port, jobs) = fake_server_with(Duration::ZERO, move |b| if b.contains(empty) { "Altyazı M.K." } else { "İptal." });
-        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Word).await.unwrap(), "");
+        assert_eq!(heard(port, &short, Purpose::Word).await, "");
         assert_eq!(jobs.load(Ordering::Relaxed), 2);
         let (port, _) = fake_server_with(Duration::ZERO, move |b| if b.contains(empty) { "İbtal" } else { "İptal." });
-        assert_eq!(v.transcribe_gpu(port, "", &short, Purpose::Word).await.unwrap(), "İptal.");
+        assert_eq!(heard(port, &short, Purpose::Word).await, "İptal.");
+    }
+
+    /// Kaydın dili yalnızca istenince denetlenir: sunucu bunun için sesi bir kez daha çözümler.
+    #[tokio::test]
+    async fn the_language_is_checked_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = Voice::new(Paths::with_data_dir(dir.path().to_path_buf()));
+        let (port, jobs) = fake_server_with(Duration::ZERO, |b| match (b.contains("verbose_json"), b.contains("RIFF")) {
+            (true, true) => r#"Tamam, bu ne?","language_probabilities":{"en":0.95,"tr":0.25},"x":""#,
+            _ => "Tamam, bu ne?",
+        });
+        let ask = Ask::wav(Purpose::Speech);
+        assert_eq!(v.transcribe_gpu(port, "", &silent_wav(900), ask).await.unwrap(), heard("Tamam, bu ne?", None));
+        let ask = Ask { language: true, ..ask };
+        assert_eq!(v.transcribe_gpu(port, "", &silent_wav(900), ask).await.unwrap(), heard("Tamam, bu ne?", Some(0.25)));
+        assert_eq!(jobs.load(Ordering::Relaxed), 2);
+        // Listede bulunmayan dilin olasılığı binde birin altındadır.
+        let (port, _) = fake_server(Duration::ZERO, r#"Evet.","language_probabilities":{"en":0.95},"x":""#);
+        let t = v.transcribe_gpu(port, "", &silent_wav(900), ask).await.unwrap();
+        assert!(t.turkish == Some(0.0) && not_the_user(&t), "{t:?}");
     }
 
     #[test]
@@ -1394,13 +1442,28 @@ mod tests {
         }
     }
 
+    fn heard(text: &str, turkish: Option<f32>) -> Transcript {
+        Transcript { text: text.into(), engine: "gpu", who: None, turkish, ambient: None }
+    }
+
+    #[test]
+    fn words_invented_from_a_crowd() {
+        for (t, p) in [("-Tamam, bu ne? -Tamam, bu ne?", 0.0), ("Evet.", 0.001), ("Şarkı söylüyor.", 0.0), ("Bir hatla ayette.", 0.03)] {
+            assert!(not_the_user(&heard(t, Some(p))), "{t}");
+            assert!(!not_the_user(&heard(t, None)), "{t}"); // dil denetlenmediyse söz sayılır
+        }
+        for (t, p) in [("Evet.", 0.015), ("Dur!", 0.011), ("Yarın hava nasıl olacak?", 0.93), ("", 0.0)] {
+            assert!(!not_the_user(&heard(t, Some(p))), "{t}");
+        }
+    }
+
     #[test]
     fn video_farewells_in_live_chat() {
         for t in ["Allah'a emanet olun.", "Kendinize iyi bakın, hoşça kalın.", "Hoşçakalın.", "Greetings, Traveler."] {
-            assert!(not_the_user(t), "{t}");
+            assert!(not_the_user(&heard(t, None)), "{t}");
         }
         for t in ["Hoşça kal.", "Allah'a emanet ol.", "Kendine iyi bak.", "Mektubun sonuna hoşça kalın yaz.", "Merhaba.", ""] {
-            assert!(!not_the_user(t), "{t}");
+            assert!(!not_the_user(&heard(t, None)), "{t}");
         }
     }
 
@@ -1434,6 +1497,10 @@ mod tests {
             "Ah.",
             "Ha ha ha.",
             "Hahaha! Altyazı M.K.",
+            "- Huuu!",
+            "Awww.",
+            "-Oooh!",
+            "Hoo hoo.",
         ] {
             assert_eq!(clean_transcript(t), "", "{t}");
         }

@@ -644,6 +644,13 @@ function speechChance(f, db) {
 
 /** Çerçevelerin en yüksek konuşma olasılığı ve insan sesine benzerliği `min`i aşanların süresi. */
 const chanceOf = (frames) => frames.reduce((m, f) => Math.max(m, f.p), 0);
+/**
+ * Ne kadar net bir konuşma (0..1)? Kalabalık uğultusu ve yaratık sesleri de konuşmaya benzer ama ondan pek emin olunmaz:
+ * ölçülen oyun seslerinde (150 çalış) en çok 0,75; yakından söylenen sözlerin %94'ünde bunun üstünde.
+ */
+const clarity = (frames) => { const n = (min) => frames.filter((f) => f.p >= min).length; return n(0.9) / (n(CLEAR) || 1); };
+const MURKY = 0.75;
+const SURE_CLARITY = 0.85; // izin sorulurken
 const voicedIn = (frames, min, chance = 0) => frames.filter((f) => f.v > min && f.p >= chance).length * L.frameMs;
 
 function trackSpeech(f, db, ms) {
@@ -736,8 +743,10 @@ function endSpeech(back = 0) {
  * Yazıya çevirir. `purpose`: speech (bitmiş söz), word (Feride konuşurken kısa söz: "dur", "sus"), early (kısa duraklamada
  * erken çeviri; yalnızca boştaki ekran kartında), check (konuşma sürerken ara denetim), wake ("Hey Feride" denetimi). Ekran
  * kartı meşgulse early ve check atlanıp hata verir: üst üste binen işler asıl sözün çevrilmesini geciktirmesin. Dönüş:
- * {text, engine, who}; `who` (me | unsure | other) yalnızca kullanıcı sesini tanıttıysa vardır ve yazıya çevirmenin yanında
- * belirlenir (speaker.rs); zaten biliniyorsa istenmez.
+ * {text, engine, who, ambient, turkish}; `who` (me | unsure | other) yalnızca kullanıcı sesini tanıttıysa vardır ve yazıya
+ * çevirmenin yanında belirlenir (speaker.rs); zaten biliniyorsa istenmez. `ambient`: ortamdan geldiği anlaşılan metin (yabancı
+ * dildeki konuşma, kalabalık uğultusundan uydurulan söz); `text` o zaman boştur. Net konuşmaya benzemeyen kaydın Türkçe olup
+ * olmadığına da bakılır (`turkish`: olasılığı); bu, çeviriyi biraz uzattığı için net sözde yapılmaz.
  */
 async function transcribe(frames, purpose = 'speech', who = true) {
   const wav = encodeWav(frames, L.mic.rate);
@@ -746,7 +755,8 @@ async function transcribe(frames, purpose = 'speech', who = true) {
   me.running++;
   try {
     // Konuşma tarayıcıda zaten ayrıldı: sunucudaki ikinci VAD kapalı (kaydı bütünüyle atabiliyordu).
-    const r = await S.rpc.call('voice.transcribe', { audio: bytesToB64(wav), mime: 'audio/wav', vad: false, purpose, who, info: true });
+    const language = (purpose === 'speech' || purpose === 'early') && clarity(frames) < (me.approval ? SURE_CLARITY : MURKY);
+    const r = await S.rpc.call('voice.transcribe', { audio: bytesToB64(wav), mime: 'audio/wav', vad: false, purpose, who, language, info: true });
     me.sttRough = r.engine === 'cpu-fast'; // küçük modelle, kabaca çevrildi
     return r;
   } finally {
@@ -1257,7 +1267,16 @@ function runQueue() {
 function heard(u, r) {
   const me = L;
   const who = u.who || r.who;
-  const echo = !r.error && ((u.overPlay && isEcho(r.text)) || (u.tail && isTail(r.text)));
+  const words = r.ambient || r.text;
+  const echo = !r.error && ((u.overPlay && isEcho(words)) || (u.tail && isTail(words)));
+  const asked = !!u.approval && me.approval?.id === u.approval;
+  if (r.ambient && !echo) {
+    if (weak(u)) weakMiss();
+    showSkip(r.ambient, 'ambient', !asked);
+    nothingHeard();
+    if (asked && approvalAnswer(r.ambient) === 'allow') unsureApproval();
+    return;
+  }
   if (r.error || echo || !meaningful(r.text, u.voicedMs)) {
     if (weak(u)) weakMiss();
     if (echo) { if (u.overPlay && !u.ducked) me.cuts = 2; } else if (!u.foreign && who !== 'other') missedSpeech(r.error, u);
@@ -1278,7 +1297,8 @@ function heard(u, r) {
   me.strikes = 0;
   me.missedSaid = false;
   me.note = null;
-  if (u.approval && me.approval?.id === u.approval) voiceApproval(r.text, u.who);
+  // Türkçe konuşmaya pek benzemeyen bir ses izin veremez.
+  if (asked) voiceApproval(r.text, r.turkish < 0.05 && u.who !== 'me' ? 'unsure' : u.who);
   else handleText(r.text, u);
 }
 
@@ -1436,10 +1456,11 @@ function skipOther(text, u) {
   say('Son sözleri başkasının sandım. Yanılmış olabilirim; şimdilik herkesi dinliyorum. Sen söylediysen yineler misin?');
 }
 
-const SKIP_LABEL = { other: 'Başka biri konuştu, yok saydım:', aside: 'Bana söylemediğini düşündüm:', late: 'Bunu tam duyamadım, iletmedim:' };
+const SKIP_LABEL = { other: 'Başka biri konuştu, yok saydım:', aside: 'Bana söylemediğini düşündüm:', late: 'Bunu tam duyamadım, iletmedim:', ambient: 'Ortamdan gelen bir ses sandım, iletmedim:' };
 
-/** Yanıtlanmayan söz ekranda kalır; "Gönder" onu kullanıcının sözü olarak iletir. */
+/** Yanıtlanmayan söz ekranda kalır; "Gönder" onu kullanıcının sözü olarak iletir. Ortam seslerinden yalnızca sonuncusu durur. */
 function showSkip(text, why, send = true) {
+  if (why === 'ambient') L.skips.filter((x) => x.why === why).forEach(dropSkip);
   const row = h('div', { class: 'live-skip small' },
     h('span', { class: 'grow', title: text }, h('span', { class: 'muted' }, SKIP_LABEL[why]), ` ${text}`),
     send ? h('button', { class: 'btn sm', onclick: () => {
@@ -1449,7 +1470,7 @@ function showSkip(text, why, send = true) {
       hold();
       handleText(text, { sure: true });
     } }, 'Gönder') : null);
-  const item = { text, row, send, at: performance.now() };
+  const item = { text, row, send, why, at: performance.now() };
   L.skips.unshift(item);
   L.skipBox?.prepend(row);
   if (L.skips.length > 20) dropSkip(L.skips[20]);
