@@ -89,12 +89,13 @@ fn rows(bytes: &[u8]) -> Vec<&[u8]> {
     bytes.split(|b| *b == b'\n').map(|l| l.trim_ascii()).filter(|l| !l.is_empty()).collect()
 }
 
-/// Bir kaydı çözer. Yarım yazılmış satır (çökme) `None` döner; bozuk bir bayt kaydın geri kalanını götürmez.
+/// Bir kaydı çözer. Yarım yazılmış ya da kayıt olmayan satır `None` döner; bozuk bir bayt kaydın geri kalanını götürmez.
 fn parse_row(row: &[u8]) -> Option<Value> {
-    serde_json::from_slice(row).ok().or_else(|| match String::from_utf8_lossy(row) {
+    let v: Option<Value> = serde_json::from_slice(row).ok().or_else(|| match String::from_utf8_lossy(row) {
         Cow::Owned(fixed) => serde_json::from_str(&fixed).ok(),
         Cow::Borrowed(_) => None,
-    })
+    });
+    v.filter(Value::is_object)
 }
 
 pub struct Sessions {
@@ -520,15 +521,16 @@ mod tests {
         let id = s.create(None, None).unwrap().id;
         s.append(&id, &json!({"role": "user", "content": "bir"})).unwrap();
         let file = dir.path().join("sessions").join(&id).join("messages.jsonl");
-        // Bozuk bir bayt ve yarım kalmış bir satır (elektrik kesintisi).
+        // Bozuk bir bayt, kayıt olmayan iki satır ve yarım kalmış bir satır (elektrik kesintisi).
         let mut b = std::fs::read(&file).unwrap();
-        b.extend(b"{\"role\":\"assistant\",\"content\":\"i\xFFki\"}\n{\"role\":\"tool\",\"cont");
+        b.extend(b"{\"role\":\"assistant\",\"content\":\"i\xFFki\"}\n17\n\"x\"\n{\"role\":\"tool\",\"cont");
         std::fs::write(&file, b).unwrap();
         s.append(&id, &json!({"role": "user", "content": "üç"})).unwrap();
         let m = s.messages(&id).unwrap();
         assert_eq!(m.len(), 3, "{m:?}");
         assert_eq!(m[1]["content"], "i\u{FFFD}ki");
         assert_eq!(m[2]["content"], "üç");
+        assert_eq!(s.page(&id, None, 50).unwrap().messages, m);
     }
 
     #[test]

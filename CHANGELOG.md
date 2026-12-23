@@ -20,6 +20,7 @@
 - Klavye, kapı ve kâğıt sesinden uydurulan "İzlediğiniz için teşekkür ederim." gibi cümleler sizin sözünüz sanılıp
   Feride'ye gönderilmiyor.
 - İzin yalnızca açık bir "evet"le veriliyor; "tamam ama önce…" ya da "olur mu?" izin sayılmıyor, yeniden soruluyor.
+  Konuşma tanımaya verilen ipuçlarında "evet" geçmiyor; böylece bir gürültü izin sanılmıyor.
 - Ekran kartı modelle meşgulken konuşma tanıma işlemciye geçiyor; üst üste binen çeviriler birbirini yavaşlatmıyor.
 - "Hey Feride" açıkken mikrofon bağlantısı koparsa (uyku, kulaklık) dinleme kendiliğinden yeniden başlıyor.
 

@@ -284,8 +284,11 @@ def decode_audio_bytes_to_16k_float32(audio_bytes: bytes) -> np.ndarray:
     return samples.astype(np.float32)
 
 
-# Whisper'a bağlam ipucu: asistanın adını doğru yazması için.
-INITIAL_PROMPT = "Bu Türkçe bir konuşmadır. Feride bir yapay zeka asistanıdır. Feride, evet, hayır, tamam."
+# Whisper'a bağlam ipucu: asistanın adını doğru yazması için; tek sözcüklük kayıtlarda öbürü (voice.rs ile aynı).
+# "Evet" ve "tamam" bilerek yok: bir gürültü ya da söz kırıntısı onay sanılmasın.
+INITIAL_PROMPT = "Bu Türkçe bir konuşmadır. Feride bir yapay zeka asistanıdır."
+SHORT_PROMPT = "Dur. Sus. Hayır. Yeter. İptal."
+SHORT_SECS = 1.8
 
 
 def remove_dc(x: np.ndarray, win: int = 801) -> np.ndarray:
@@ -303,13 +306,13 @@ def remove_dc(x: np.ndarray, win: int = 801) -> np.ndarray:
     return x.astype(np.float32)
 
 
-def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool):
+def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt: str = INITIAL_PROMPT):
     """faster-whisper ile çevirir; (metin, ortalama log-olasılık) döndürür."""
     kwargs = dict(
         language=lang or "tr",
         beam_size=BEAM_SIZE,
         condition_on_previous_text=False,
-        initial_prompt=INITIAL_PROMPT,
+        initial_prompt=prompt,
         without_timestamps=True,
     )
     try:
@@ -370,8 +373,9 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
     # "auto" (varsayılan) ve "accurate": en doğru model. Gerçek konuşmada small, sentetik testlerde iyi görünse
     # de Türkçede belirgin hata yapıyor ("beni duyabiliyor musun" → "benim diyebiliyor musun").
     # "hybrid": önce small, emin değilse turbo (eski "auto").
+    prompt = SHORT_PROMPT if quality != "fast" and len(audio_f32) < SHORT_SECS * 16000 else INITIAL_PROMPT
     if quality in ("auto", "accurate"):
-        text, lp = _faster(_get(True), audio_f32, lang, vad)
+        text, lp = _faster(_get(True), audio_f32, lang, vad, prompt)
         used = "doğru"
     else:
         text, lp = _faster(_get(False), audio_f32, lang, vad)
@@ -379,7 +383,7 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
         # Belirsiz ya da boş sonuç: doğru modelle bir kez daha dene.
         if quality == "hybrid" and _turbo_path and (lp < AUTO_LOGPROB or not _clean(text)):
             log.info("Hızlı model emin değil (logprob=%.3f, %d karakter) — turbo ile yeniden çevriliyor", lp, len(text))
-            text, lp = _faster(_get(True), audio_f32, lang, vad)
+            text, lp = _faster(_get(True), audio_f32, lang, vad, prompt)
             used = "hızlı→doğru"
     log.info("Çeviri: %s, %.2f sn, logprob=%.3f", used, _t.time() - t0, lp)
     return _clean(text)
