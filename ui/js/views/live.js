@@ -1202,9 +1202,9 @@ function nextBatch() {
   const rank = (u) => (weak(u) ? 3 : notMine(u) ? 2 : u.approval ? 0 : 1);
   const alone = (u) => u.spec || (u.approval && !weak(u)) || u.overPlay || u.inside || (separating() && !u.who);
   const top = Math.min(...L.queue.map(rank));
-  if (top === 1 && talking() && L.uttMs < TOGETHER_MS) return [];
-  if (top === 3 && (performance.now() < L.weakAt || L.player.busy || talking())) return [];
   const [first, ...rest] = L.queue.filter((u) => rank(u) === top);
+  if (top === 1 && !first.spec && talking() && L.uttMs < TOGETHER_MS) return [];
+  if (top === 3 && (performance.now() < L.weakAt || L.player.busy || talking())) return [];
   const batch = [first];
   let n = first.clip.length;
   for (const u of alone(first) ? [] : rest) {
