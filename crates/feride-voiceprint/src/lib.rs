@@ -21,6 +21,8 @@ const LEAST_SECS: f32 = 0.5;
 /// Uzun kayıt bu uzunlukta (sn) parçalara bölünür; sözün en çok bu kadar parçasına bakılır.
 const PART_SECS: f32 = 3.0;
 const PARTS: usize = 4;
+/// Tanıtma kaydında iki parça bu benzerlikten başlayarak aynı kişinin sayılır.
+const SAME: f32 = 0.4;
 
 /// Sözü söyleyen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -123,11 +125,13 @@ fn mean<'a>(v: impl IntoIterator<Item = &'a Vec<f32>>) -> Vec<f32> {
     m
 }
 
-/// Tanıtma kaydının parçalarından saklanacak iz: birbirine benzeyen parçaların ortalaması. Parçaların dörtte birinden çoğu
-/// ortalamaya benzemiyorsa kayıtta tek kişi yoktur.
+/// Tanıtma kaydının parçalarından saklanacak iz: birbirine benzeyen parçaların ortalaması. Ölçü, öbürlerine en çok benzeyen
+/// parçadır; ortalamanın kendisi olamaz, iki kişi konuştuysa ikisine de benzer. Parçaların dörtte birinden çoğu o parçaya
+/// benzemiyorsa kayıtta tek kişi yoktur.
 fn typical(parts: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
     let center = mean(parts);
-    let kept: Vec<&Vec<f32>> = parts.iter().filter(|p| dot(p, &center) >= 0.5).collect();
+    let model = parts.iter().max_by(|a, b| dot(a, &center).total_cmp(&dot(b, &center)))?;
+    let kept: Vec<&Vec<f32>> = parts.iter().filter(|p| dot(p, model) >= SAME).collect();
     (parts.len() >= 3 && kept.len() * 4 >= parts.len() * 3).then(|| vec![mean(kept)])
 }
 
