@@ -50,7 +50,7 @@ static CATASTROPHIC: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?i)\bformat(\.com)?\s+[a-z]:",
         r"(?i)Remove-Item\b.*-Recurse.*\s[A-Z]:\\?\*?\s*($|;|\|)",
         // Kullanıcı klasörünün tamamı.
-        r#"(?i)\b(rm|rd|rmdir|Remove-Item|ri)\b[^\n;|&]*\s-?/?(r|s|rf|fr|recurse)\b[^\n;|&]*\s["']?(~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%|(/[a-z]|[a-z]:|/mnt/[a-z])[/\\]Users[/\\][^/\\\s"']+)[/\\]?\*?["']?\s*($|[\n;|&]|-)"#,
+        r#"(?i)\b(rm|rd|rmdir|Remove-Item|ri)\b[^\n;|&]*\s-?/?(r|s|rf|fr|recurse)\b[^\n;|&]*\s["']?(~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%|/root|((/[a-z]|[a-z]:|/mnt/[a-z])?[/\\]Users|/home)[/\\][^/\\\s"']+)[/\\]?\*?["']?\s*($|[\n;|&]|-)"#,
         r"(?i)\b(rd|rmdir)\s+/s\b.*\s[a-z]:\\?\s*($|&|\|)",
         r"(?i)\bdel\s+(/[a-z]\s+)*[a-z]:\\\*",
         r"(?i)\bdiskpart\b",
@@ -637,7 +637,7 @@ mod tests {
 
     #[test]
     fn own_program_files_are_protected() {
-        let data = Path::new("C:\\Users\\Ay\\.feride");
+        let data = Path::new("C:/Users/Ay/.feride");
         // İlk altısı: ajanın 2026-12-21'de konuşma tanımayı değiştirirken çalıştırdığı komutların biçimleri.
         for c in [
             "cat > /c/Users/Ay/.feride/tools/whisper/whisper_preproc_proxy.py <<'EOF'\nprint(1)\nEOF",
@@ -698,6 +698,10 @@ mod tests {
             "Remove-Item -Recurse -Force $env:USERPROFILE",
             "Remove-Item -Recurse -Force $HOME\\*",
             "rd /s /q %USERPROFILE%",
+            "rm -rf /home/ay",
+            "sudo rm -r /home/ay/*",
+            "rm -rf /Users/ay/",
+            "rm -rf /root",
             "rm -rf /",
             "rm -rf ~",
             "sudo rm -rf / ",
@@ -716,7 +720,8 @@ mod tests {
             assert!(is_catastrophic(c), "engellenmeliydi: {c}");
         }
         for c in ["rm -rf ./build", "rm -rf node_modules", "Remove-Item -Recurse .\\dist", "rd /s /q build", "git status",
-            "rm -rf /c/Users/Ay/proje/build", "rm -rf ~/proje/dist", "Remove-Item -Recurse -Force $env:USERPROFILE\\proje\\bin", "ls -r ~"] {
+            "rm -rf /c/Users/Ay/proje/build", "rm -rf ~/proje/dist", "Remove-Item -Recurse -Force $env:USERPROFILE\\proje\\bin", "ls -r ~",
+            "rm -rf /home/ay/proje/build", "rm -rf /Users/ay/proje/dist /tmp/x"] {
             assert!(!is_catastrophic(c), "engellenmemeliydi: {c}");
         }
     }
