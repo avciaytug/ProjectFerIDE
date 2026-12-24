@@ -1192,9 +1192,13 @@ pub fn clean_transcript(t: &str) -> String {
     let t = kept.split_whitespace().collect::<Vec<_>>().join(" ");
     let t = DAY_QUESTION.replace_all(&t, "${1}n ne?");
     let t = t.trim_start_matches(|c: char| c == '.' || c == ',' || c == '?' || c == '!' || c.is_whitespace());
-    // Bazı sözleri bütünüyle tırnak içinde yazıyor: ''Yarın hava nasıl olacak?''
-    let quoted = |q: &str| t.strip_prefix(q)?.strip_suffix(q).filter(|x| !x.contains(q));
-    quoted("''").or_else(|| quoted("\"")).unwrap_or(t).to_string()
+    // Bazı sözleri bütünüyle tırnak içinde yazıyor (''Yarın hava nasıl olacak?''), bazılarının sonuna fazladan bir tırnak koyuyor.
+    let bare = |q: &str| match t.matches(q).count() {
+        2 => t.strip_prefix(q)?.strip_suffix(q),
+        n if n % 2 == 1 => t.strip_suffix(q).or_else(|| t.strip_prefix(q)),
+        _ => None,
+    };
+    bare("''").or_else(|| bare("\"")).unwrap_or(t).to_string()
 }
 
 #[cfg(test)]
@@ -1599,6 +1603,8 @@ mod tests {
         assert_eq!(clean_transcript(" [BLANK_AUDIO]"), "");
         assert_eq!(clean_transcript(" Merhaba, beni duyabiliyor musun?"), "Merhaba, beni duyabiliyor musun?");
         assert_eq!(clean_transcript("''Yarın İstanbul'da hava nasıl olacak?''"), "Yarın İstanbul'da hava nasıl olacak?");
+        assert_eq!(clean_transcript("''Nasılsın?'' diye cevap ver.''"), "''Nasılsın?'' diye cevap ver.");
+        assert_eq!(clean_transcript("Ona \"geliyorum\" yaz."), "Ona \"geliyorum\" yaz.");
         assert_eq!(clean_transcript("\"Bana bir hikaye anlat.\""), "Bana bir hikaye anlat.");
         assert_eq!(clean_transcript("\"Evet\" yaz, altına \"hayır\""), "\"Evet\" yaz, altına \"hayır\"");
         assert_eq!(clean_transcript("Altyazı M.K."), "");
