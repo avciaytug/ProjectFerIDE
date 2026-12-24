@@ -1512,6 +1512,7 @@ function resumeSpeaking() {
   L.resume = [];
   if (L.hush === 'speech') L.hush = false;
   if (L.hush) return; // "sus" dendi ya da yeni talimat verildi: eski yanıt okunmaz
+  if (rest.length && L.approval && L.asks && ++L.asks > MAX_ASKS) return; // yarıda kesilen yineleme de sayılır (bkz. askAgain)
   if (rest.length) L.cuts++;
   for (const t of rest) say(t, true);
   if (L.text) pumpSentences(L.agentDone);

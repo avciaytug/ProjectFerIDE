@@ -51,6 +51,8 @@
   Feride böyle durumda susmuyor, sesini kısıp dinliyor; siz konuştuysanız susup yanıtlıyor. Kısık sesle de araya
   girebiliyorsunuz.
 - Sesi yarım saniyeden uzun gecikmeyle veren hoparlörlerde de Feride kendi son sözcüğünü mesaj ya da izin saymıyor.
+- Gürültü yarıda kesse de izin sorusu en çok üç kez sesli yineleniyor.
+- "Bugün günlerden ne?" sorusu "Bugün günlerde anne." diye yazılıyordu; düzeltildi.
 - Söylediklerinizin bir bölümü mesaja tırnak içinde yazılıyordu; artık tırnaksız yazılıyor.
 
 ## v5.4.37 beta — Feride gürültüye ve kendi sesine yanıt vermiyor, oyun açıkken sesli sohbet gecikmiyor

@@ -201,6 +201,8 @@ for (const t of ['Yarın hava nasıl olacak?', 'Bana bir fıkra anlat', 'Anneme 
 for (const t of ['Anne, yemek hazır mı?', 'Baba, geliyor musun?', 'Çocuklar, sessiz olun', 'Anne!']) eq(`başkasına ${t}`, addressee(t), 'aside');
 for (const t of ['Yemek hazır mı anne?', 'Oğlum, kapıyı kapat.'])
   { eq(`başkasına ${t}`, addressee(t, { otherAgo: 5000 }), 'aside'); eq(`belki ${t}`, addressee(t), 'maybe'); }
+eq('nerede anne', addressee('Kumanda nerede anne?', { otherAgo: 5000 }), 'aside');
+eq('elinden ne', addressee('Elinde anne?', { otherAgo: 5000 }), 'maybe');
 eq('yazdırılan metin', addressee('Anne, akşam geç kalacağım.', { asked: true, herAgo: 2000 }), 'maybe');
 for (const t of ['Canım, çay koyar mısın?', 'Zeynep telefonun çalıyor', 'Deniz, buraya gel', 'Anne sütü nasıl artırılır?', 'Anne yemek hazır mı?', 'Alo, nasılsın?']) eq(`belki ${t}`, addressee(t), 'maybe');
 eq('karşılık', addressee('Olur, akşam gideriz.', { otherAgo: 3000 }), 'maybe');

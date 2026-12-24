@@ -320,7 +320,10 @@ export function addressee(text, { asked = false, herAgo = Infinity, otherAgo = I
   if (comma && FAMILY.test(first) && !(asked && herAgo < 12000)) return 'aside';
   const calls = (is) => (comma && is(first)) || (w.length > 1 && is(last));
   const kin = calls((x) => KIN.test(x));
-  if (kin && Math.min(otherAgo, asideAgo) < 60000) return 'aside';
+  // "Elinden ne…" ile "elinde anne" aynı duyulur; "Kumanda nerede anne?" ise seslenmedir.
+  const before = w[w.length - 2] || '';
+  const maybeNe = last === 'anne' && /[dt][ae]$/.test(before) && !QUESTION.has(before);
+  if (kin && !maybeNe && Math.min(otherAgo, asideAgo) < 60000) return 'aside';
   if (kin || calls((x) => CALL.test(x) || PERSON.has(x)) || (comma && PERSON_WORD.has(first)) || first === 'alo'
     || (/^\p{L}+\s/u.test(raw) && (KIN.test(first) || PERSON.has(first)))) return 'maybe';
   if (asked && herAgo < Math.min(otherAgo, 12000)) return 'her';

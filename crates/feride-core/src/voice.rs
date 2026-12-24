@@ -45,6 +45,8 @@ const SHORT_SECS: f64 = 1.8;
 
 /// [BLANK_AUDIO], (müzik) gibi işaretler.
 static SOUND_TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\[[^\]]*\]|\([^)]*müzik[^)]*\)").unwrap());
+/// "Bugün günlerden ne?" ile "bugün günlerde anne" aynı duyulur; Whisper ikincisini yazıyor.
+static DAY_QUESTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(günlerde) anne\b[.?!]*").unwrap());
 /// Whisper'ın gürültüde ve sessizlikte uydurduğu cümleler (video altyazılarından öğrenmiş); klavye sesi ya da kapı vuruşu çoğu
 /// kez "İzlediğiniz için teşekkür ederim." oluyor. Küçük harfe çevrilmiş, aksansız ve noktalamasız **bütün** cümleyle
 /// karşılaştırılır: "sonuna izlediğiniz için teşekkürler yaz" ya da "videoya altyazı ekle" gerçek sözdür, dokunulmaz.
@@ -1187,6 +1189,7 @@ pub fn clean_transcript(t: &str) -> String {
         rest = tail;
     }
     let t = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = DAY_QUESTION.replace_all(&t, "${1}n ne?");
     let t = t.trim_start_matches(|c: char| c == '.' || c == ',' || c == '?' || c == '!' || c.is_whitespace());
     // Bazı sözleri bütünüyle tırnak içinde yazıyor: ''Yarın hava nasıl olacak?''
     let quoted = |q: &str| t.strip_prefix(q)?.strip_suffix(q).filter(|x| !x.contains(q));
@@ -1605,6 +1608,9 @@ mod tests {
         assert_eq!(clean_transcript("Altya."), "");
         assert_eq!(clean_transcript("Altyapı hazır."), "Altyapı hazır.");
         assert_eq!(clean_transcript("Tamam. (müzik)"), "Tamam.");
+        assert_eq!(clean_transcript("Bugün günlerde anne."), "Bugün günlerden ne?");
+        assert_eq!(clean_transcript("Günlerde anne? Saat kaç?"), "Günlerden ne? Saat kaç?");
+        assert_eq!(clean_transcript("O günlerde annemle kalıyordum."), "O günlerde annemle kalıyordum.");
         // Gürültüde uydurulan cümleler (büyük "İ" ile başlar); gerçek sözün ardına eklenmişse yalnızca o atılır.
         for t in [
             "İzlediğiniz için teşekkür ederim.",

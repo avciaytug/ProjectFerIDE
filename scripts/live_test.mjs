@@ -529,6 +529,24 @@ await scenario('onay: anlaşılmayan yanıtta en çok üç kez sorulur, sonraki 
   check(allowed(), JSON.stringify(sim.answers));
   await advance(3000);
 });
+await scenario('onay: kalabalık yinelenen soruyu yarıda kesse de soru en çok üç kez duyulur', async () => {
+  for (const gap of [700, 1500, 2500]) {
+    await asked();
+    await say('şimdi tam olarak bilemedim');
+    for (let i = 0; i < 8; i++) {
+      await advance(gap);
+      await say('... ... ...', { who: 'kalabalık', ms: 1200, db: -24 });
+      await advance(900);
+    }
+    await advance(9000);
+    check(sim.audio.some((a) => a.cut), `${gap}: gürültü hiç kesmemiş`);
+    check(asks() >= 1 && asks() <= 3 && !allowed(), `${gap}: ${asks()} kez duyuldu`);
+    await say('evet');
+    await advance(1500);
+    check(allowed(), `${gap}: ${JSON.stringify(sim.answers)}`);
+    await advance(3000);
+  }
+});
 await scenario('onay: yazıya dökülemeyen yanıttan sonra soru yinelenir, gürültüden sonra yinelenmez', async () => {
   await asked();
   bang(T, 900, { speech: 0.25 });
