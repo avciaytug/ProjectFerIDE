@@ -12,8 +12,11 @@ use serde::Serialize;
 use net::Net;
 
 const RATE: usize = 16000;
-/// Ağırlıklar (bkz. `scripts/ses_izi_modeli.py`).
+/// Ağırlıklar (bkz. `scripts/ses_izi_modeli.py`; dosya yoksa build.rs).
+#[cfg(not(no_model))]
 static WEIGHTS: &[u8] = include_bytes!("../model/ses-izi.bin");
+#[cfg(no_model)]
+static WEIGHTS: &[u8] = &[];
 /// Ses tanıtırken gereken en az konuşma (sn; duraklar sayılmaz).
 const ENROLL_SECS: f32 = 10.0;
 /// Bundan kısa konuşmada (sn) karar verilmez.
@@ -49,6 +52,8 @@ pub struct Model(Net);
 impl Model {
     /// Model değişirse eski izler geçersiz olur; iz bu adla saklanır.
     pub const NAME: &str = "redimnet2-b3";
+    /// Ağırlıklar bu derlemede var mı (bkz. build.rs)?
+    pub const BUILT_IN: bool = cfg!(not(no_model));
 
     pub fn open() -> anyhow::Result<Self> {
         Ok(Self(Net::open(WEIGHTS)?))
@@ -252,6 +257,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&Who::Unsure).unwrap(), "\"unsure\"");
     }
 
+    #[cfg(not(no_model))]
     #[test]
     fn too_little_speech_is_refused() {
         let m = Model::open().unwrap();

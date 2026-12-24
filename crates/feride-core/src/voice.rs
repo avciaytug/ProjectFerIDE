@@ -197,6 +197,8 @@ impl Ask<'_> {
 /// kuşkuludur (bkz. `not_the_user`; `live.js` DOUBT ile aynı).
 const LANGUAGE_MIN: f32 = 0.005;
 const LANGUAGE_SURE: f32 = 0.05;
+/// Tek başına da söylenen bir iki sözcükte (`SHORT_ANSWERS`) ölçü zayıftır: gürültülü ortamda onlar için ikincinin yerine geçer.
+const LANGUAGE_WORD: f32 = 0.02;
 /// Kaydın diline bakmak için beklenecek en uzun süre (ekran kartı meşgulken söz bekletilmesin).
 const LANGUAGE_LIMIT: Duration = Duration::from_secs(8);
 
@@ -703,7 +705,7 @@ impl Voice {
     /// Türkçe çıkmazsa ("Spotify'da The Sound of Silence oynat") ve bir iki sözcükte olasılığın kendisi istenir. İşlemci motoru
     /// olasılığı çeviriyle birlikte verir. Bakılamazsa söz elenmez.
     pub async fn check_language(&self, audio_b64: &str, t: &mut Transcript) {
-        if t.turkish.is_some() || t.engine != "gpu" || t.text.is_empty() || not_the_user(t, false) {
+        if t.turkish.is_some() || t.engine != "gpu" || t.text.is_empty() || not_the_user(t, Doubt::Keep) {
             return;
         }
         let Some((port, key)) = self.gpu.lock().unwrap().as_mut().map(Srv::touch) else { return };
@@ -1124,14 +1126,39 @@ fn foreign(text: &str) -> bool {
 
 /// Sürekli dinleyen canlı sohbette kullanıcının sözü sayılmayan kayıt: Türkçe olmayan konuşma, bütünüyle bir video vedası ya da
 /// kalabalık uğultusundan ve yaratık seslerinden uydurulmuş bir söz. Uydurulan söz Türkçedir ("Tamam, bu ne?"), kayıt değildir.
-/// Yabancı konuşma da Türkçe yazılabilir ("Yes" → "Evet.", 0,001). `strict`: kuşkulu söz de elenir. Bir iki sözcükte ölçü
-/// zayıftır (uzaktan "Merhaba" 0,007, "Evet" 0,013): tek başına da söylenen sözcükler kuşkuluyken elenmez. "Hırmızı." ve "O."
-/// gibi uydurmalar bunlardan değildir.
-pub fn not_the_user(t: &Transcript, strict: bool) -> bool {
+/// Yabancı konuşma da Türkçe yazılabilir ("Yes" → "Evet.", 0,001).
+pub fn not_the_user(t: &Transcript, doubt: Doubt) -> bool {
     let words = plain_words(&t.text);
     let answer = |w: &str| w.parse::<u32>().is_ok() || SHORT_ANSWERS.split_whitespace().any(|a| a == w);
-    let limit = if strict && !(few_words(&words) && words.split(' ').all(answer)) { LANGUAGE_SURE } else { LANGUAGE_MIN };
+    let alone = few_words(&words) && words.split(' ').all(answer);
+    let limit = match doubt {
+        Doubt::Keep => LANGUAGE_MIN,
+        Doubt::KeepAnswers if alone => LANGUAGE_MIN,
+        Doubt::Drop if alone => LANGUAGE_WORD,
+        _ => LANGUAGE_SURE,
+    };
     foreign(&t.text) || FAREWELL.is_match(&words) || (!words.is_empty() && t.turkish.is_some_and(|p| p < limit))
+}
+
+/// Türkçe olduğu kuşkulu söz ne olsun?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doubt {
+    /// Geçer: aynı söz az önce de kuşkuluydu.
+    Keep,
+    /// Elenir; tek başına da söylenen sözcükler geçer (uzaktan "Merhaba" 0,007, "Evet" 0,013).
+    KeepAnswers,
+    /// Gürültülü ortam: onların en kuşkulusu da elenir (kalabalık uğultusundan "Tamam, tamam." 0,007; kısık "Merhaba" 0,034).
+    Drop,
+}
+
+impl Doubt {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "keep" => Self::Keep,
+            "drop" => Self::Drop,
+            _ => Self::KeepAnswers,
+        }
+    }
 }
 
 fn few_words(plain: &str) -> bool {
@@ -1487,11 +1514,11 @@ mod tests {
     #[test]
     fn video_farewells_in_live_chat() {
         for t in ["Allah'a emanet olun.", "Kendinize iyi bakın, hoşça kalın.", "Hoşçakalın.", "Greetings, Traveler.", "abone ol"] {
-            assert!(not_the_user(&heard(t, None), false), "{t}");
+            assert!(not_the_user(&heard(t, None), Doubt::Keep), "{t}");
         }
         let said = ["Hoşça kal.", "Allah'a emanet ol.", "Kendine iyi bak.", "Mektubun sonuna hoşça kalın yaz.", "Kanala abone ol düğmesi ekle.", ""];
         for t in said {
-            assert!(!not_the_user(&heard(t, None), true), "{t}");
+            assert!(!not_the_user(&heard(t, None), Doubt::KeepAnswers), "{t}");
         }
     }
 
@@ -1499,20 +1526,22 @@ mod tests {
     #[test]
     fn words_invented_from_a_crowd() {
         for (t, p) in [("-Tamam, bu ne? -Tamam, bu ne?", 0.0), ("Teşekkürler.", 0.001), ("Şarkı söylüyor.", 0.0)] {
-            assert!(not_the_user(&heard(t, Some(p)), false), "{t}");
-            assert!(!not_the_user(&heard(t, None), true), "{t}");
+            assert!(not_the_user(&heard(t, Some(p)), Doubt::Keep), "{t}");
+            assert!(!not_the_user(&heard(t, None), Doubt::KeepAnswers), "{t}");
         }
-        // Kuşkulu söz de elenir. Uzaktan ya da uğultuda söylenen tek sözcükte ise ölçü zayıftır: tek başına da söylenen sözcükler
-        // elenmez.
+        // Kuşkulu söz de elenir; tek başına da söylenen sözcüklerin yalnızca en kuşkulusu, o da gürültülü ortamda.
         for (t, p) in [("Bir hatla ayette.", 0.03), ("GitHub'a push et.", 0.02), ("O.", 0.01), ("Hırmızı.", 0.02)] {
-            assert!(!not_the_user(&heard(t, Some(p)), false), "{t}");
-            assert!(not_the_user(&heard(t, Some(p)), true), "{t}");
+            assert!(!not_the_user(&heard(t, Some(p)), Doubt::Keep), "{t}");
+            assert!(not_the_user(&heard(t, Some(p)), Doubt::KeepAnswers), "{t}");
         }
         for (t, p) in [("Evet.", 0.013), ("Tamam.", 0.0065), ("Dur!", 0.011), ("Yarın hava nasıl olacak?", 0.94), ("", 0.0)] {
-            assert!(!not_the_user(&heard(t, Some(p)), true), "{t}");
+            assert!(!not_the_user(&heard(t, Some(p)), Doubt::KeepAnswers), "{t}");
+        }
+        for (t, p, noise) in [("Tamam, tamam.", 0.0073, true), ("Merhaba.", 0.034, false), ("Hırmızı.", 0.034, true)] {
+            assert_eq!(not_the_user(&heard(t, Some(p)), Doubt::Drop), noise, "{t}");
         }
         for (t, p) in [("Merhaba.", 0.007), ("Salı.", 0.02), ("İkisi de.", 0.01), ("15", 0.01), ("Işığı kapat.", 0.02), ("Kırmızı.", 0.02)] {
-            assert!(!not_the_user(&heard(t, Some(p)), true), "{t}");
+            assert!(!not_the_user(&heard(t, Some(p)), Doubt::KeepAnswers), "{t}");
         }
     }
 

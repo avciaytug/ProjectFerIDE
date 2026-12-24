@@ -704,7 +704,9 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
         // ------------------------------------------------------------ ses
         "voice.status" => {
             let mut v = serde_json::to_value(core.voice.status())?;
-            v["speaker"] = serde_json::to_value(core.speaker.status())?;
+            if feride_core::speaker::AVAILABLE {
+                v["speaker"] = serde_json::to_value(core.speaker.status())?;
+            }
             v
         }
         "voice.warmup" => serde_json::to_value(core.voice.warmup().await?)?,
@@ -730,13 +732,14 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             let text = async {
                 let mut t = core.voice.transcribe_with(audio, ask, busy, &start_cpu).await?;
                 if live {
-                    // `check`: gerçekten Türkçe konuşma mı diye de bakılır. `strict`: kuşkulu olan da elenir (bkz. live.js DOUBT).
+                    // `check`: gerçekten Türkçe konuşma mı diye de bakılır. `doubt`: kuşkulu olan ne olsun (bkz. live.js DOUBT)?
                     if p["check"] == true {
                         core.voice.check_language(audio, &mut t).await;
                     } else {
                         t.turkish = None;
                     }
-                    if feride_core::voice::not_the_user(&t, p["strict"] == true) {
+                    let doubt = feride_core::voice::Doubt::parse(p["doubt"].as_str().unwrap_or_default());
+                    if feride_core::voice::not_the_user(&t, doubt) {
                         tracing::info!("ortamdaki konuşma atlandı ({} karakter, Türkçe olasılığı {:?})", t.text.chars().count(), t.turkish);
                         t.ambient = Some(std::mem::take(&mut t.text));
                     }

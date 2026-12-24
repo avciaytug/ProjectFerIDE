@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use feride_voiceprint::Model;
 pub use feride_voiceprint::Who;
 
+/// Ses ayırma bu derlemede var mı? Yoksa arayüzde görünmez.
+pub const AVAILABLE: bool = Model::BUILT_IN;
+
 /// Diskteki ses izi (şifreli JSON).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Print {

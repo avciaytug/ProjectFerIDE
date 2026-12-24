@@ -129,7 +129,9 @@ const TAIL_MS = 500;
 const NOISY_MS = 600000;
 const NOISE_MS = 2500; // baştaki ~0,45 ve sondaki en çok 0,8 sn sessizlikle birlikte: öksürük ve kapı sesi sayılmaz
 // Türkçe olma olasılığı bu aralıktaki söz kuşkuludur (voice.rs LANGUAGE_*): elenir, ama bir dakika içinde yinelenir ya da
-// sürdürülürse kabul edilir. Ölçü kiminin sesinde düşük çıkabilir; Feride ona sağır kalmamalı. İzin ise kuşkuluyken hiç sayılmaz.
+// sürdürülürse kabul edilir. Ölçü kiminin sesinde düşük çıkabilir; Feride ona sağır kalmamalı. "Tamam", "yarın" gibi tek başına
+// da söylenen sözcüklerin yalnızca en kuşkulusu, o da gürültülü ortamda ve bir yanıt beklenmiyorken elenir. İzin ise kuşkuluyken
+// hiç sayılmaz.
 const DOUBT = [0.005, 0.05];
 const DOUBT_MS = 60000;
 const MAX_ASKS = 3; // anlaşılmayan izin yanıtında sorunun sesli yinelenme sayısı
@@ -151,6 +153,7 @@ const CLIPS = {
 const APPROVAL_TEXT = 'Bu işlem için iznin gerekiyor.';
 const UNCLEAR_TEXT = 'Anlayamadım. İzin veriyor musun?';
 const UNSURE_TEXT = 'Sesini tam seçemedim. İznini biraz daha uzun bir cümleyle söyler misin? Ekrandan da seçebilirsin.';
+const NO_SPEAKER_TEXT = 'Bu bilgisayarda sesleri ayıramıyorum.';
 let clips = { key: '' };
 let clipsBusy = null;
 /** Kullanıcının sesinin tanındığı son mikrofon. */
@@ -175,10 +178,10 @@ export const wakeErrorText = () => wakeError;
 /** Canlı sohbeti açar (düğme, Ctrl+Shift+V ya da her yerden çağırma kısayolu). */
 export async function open({ via = 'manual' } = {}) {
   if (L?.mode === 'active' || micLent) return;
-  if (via === 'manual' && !store('live.introduced') && await ready(true)) {
+  if (via === 'manual' && !store('live.introduced') && await ready(true) && speaker) {
     // İlk açılış: sesini tanıtması bir kez önerilir.
     store('live.introduced', true);
-    if (speaker && !speaker.enrolled) await introduce(true);
+    if (!speaker.enrolled) await introduce(true);
   }
   if (!L && !(await ready(true))) return;
   if (L) activate({ via }); // bekleme kipinden; ses motorları hâlâ yükleniyorsa da: ilk söz bekletilir
@@ -542,7 +545,8 @@ function buildUi() {
     approvalBox,
     h('div', { class: 'live-controls' }, muteBtn, stopBtn, endBtn),
     h('div', { class: 'live-hint tiny muted' }, 'Görev sürerken konuşursan söylediğin ajana ek talimat olarak gider; "dur" dersen durur. '
-      + 'Sesli komutlar: "sus", "kapat" ya da "görüşürüz", "yeni sohbet", "modeller neler", "… modeline geç", "düşünmeyi aç/kapat", "diğer işi durdur", "yalnızca beni dinle".'),
+      + 'Sesli komutlar: "sus", "kapat" ya da "görüşürüz", "yeni sohbet", "modeller neler", "… modeline geç", "düşünmeyi aç/kapat", "diğer işi durdur"'
+      + `${speaker ? ', "yalnızca beni dinle"' : ''}.`),
     h('label', { class: 'check tiny muted live-opt', title: 'Açıkken Feride konuşurken konuşmaya başlarsan susar. Hoparlör sesi mikrofona kaçıp kendi sözünü kesiyorsa kapat ya da kulaklık kullan.' },
       barge, 'Konuşurken sözünü kesebileyim'));
   Object.assign(L, { el, orb, label, sub, you, her, skipBox, guard, approvalBox, muteBtn });
@@ -773,7 +777,8 @@ function endSpeech(back = 0) {
  *
  * Net konuşmaya benzemeyen (`clear`, bkz. clarity) kayıttan söz çıkınca kayıt gerçekten Türkçe mi diye de bakılır (`turkish`:
  * olasılığı). Oyundaki, filmdeki yabancı konuşma ise nettir ve yedide biri Türkçe bir söz gibi yazılır ("Yes" → "Evet."): öyle
- * bir ses duyulduktan sonra ve izin sorulurken her kaydın diline bakılır. ~0,3 sn sürdüğünden sessiz odada yapılmaz.
+ * bir ses duyulduktan sonra, izin sorulurken ve konuşma akışı dışında (ilk sözde, uzun sessizlikten sonra) her kaydın diline
+ * bakılır. ~0,3 sn sürdüğünden sessiz odadaki karşılıklı konuşmada yapılmaz.
  */
 async function transcribe(frames, purpose = 'speech', who = true, clear = clarity(frames)) {
   const wav = encodeWav(frames, L.mic.rate);
@@ -782,9 +787,12 @@ async function transcribe(frames, purpose = 'speech', who = true, clear = clarit
   me.running++;
   try {
     // Konuşma tarayıcıda zaten ayrıldı: sunucudaki ikinci VAD kapalı (kaydı bütünüyle atabiliyordu).
-    const check = !['wake', 'word'].includes(purpose) && (clear < MURKY || !!me.approval || t0 - me.noisyAt < NOISY_MS);
+    const noisy = t0 - me.noisyAt < NOISY_MS;
+    const flowing = me.heardEnd > 0 && t0 - me.lastActivity < EXPECT_MS;
+    const check = !['wake', 'word'].includes(purpose) && (clear < MURKY || !!me.approval || noisy || !flowing);
+    const doubt = t0 - me.doubtAt < DOUBT_MS ? 'keep' : noisy && !justAsked() ? 'drop' : 'answers';
     const r = await S.rpc.call('voice.transcribe', {
-      audio: bytesToB64(wav), mime: 'audio/wav', vad: false, purpose, who, check, strict: t0 - me.doubtAt > DOUBT_MS, info: true,
+      audio: bytesToB64(wav), mime: 'audio/wav', vad: false, purpose, who, check, doubt, info: true,
     });
     me.sttRough = r.engine === 'cpu-fast'; // küçük modelle, kabaca çevrildi
     const noise = !r.text && purpose !== 'word' && frames.length * me.frameMs >= NOISE_MS && chanceOf(frames) >= CLEAR;
@@ -1922,7 +1930,7 @@ async function runCommand(cmd, who = '') {
       break;
     }
     case 'enroll':
-      if (speaker) introduceAndReturn();
+      if (speaker) introduceAndReturn(); else say(NO_SPEAKER_TEXT);
       break;
     case 'listen':
       if (cmd.only) await listenOnlyMe(true);
@@ -1946,7 +1954,7 @@ async function runCommand(cmd, who = '') {
 
 /** "Yalnızca beni dinle": ayarı açar ya da duraklatmayı kaldırır; ses tanıtılmadıysa tanıtma penceresini açar. */
 async function listenOnlyMe(aloud) {
-  if (!speaker?.enrolled) { if (speaker) introduceAndReturn(); else say('Bu bilgisayarda sesleri ayıramıyorum.'); return; }
+  if (!speaker?.enrolled) { if (speaker) introduceAndReturn(); else say(NO_SPEAKER_TEXT); return; }
   if (!S.settings.voice.only_me) await saveSettings({ voice: { only_me: true } });
   if (!L) return;
   L.paused = false;

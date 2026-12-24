@@ -632,6 +632,7 @@ mod tests {
     }
 
     /// Özgün programın aynı ağırlıklarla aynı yapay ses için verdiği iz (`scripts/ses_izi_modeli.py` yazar).
+    #[cfg(not(no_model))]
     #[test]
     fn matches_the_reference_implementation() {
         let net = Net::open(include_bytes!("../model/ses-izi.bin")).unwrap();
