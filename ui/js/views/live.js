@@ -90,8 +90,8 @@ const SLOW_STT_MS = 2500; // çeviri bu kadar sürüyorsa (oyun ekran kartını 
 // içinde yinelenen ya da sürdürülen söz kabul edilir. Ölçü kiminin sesinde düşük çıkabilir; Feride ona sağır kalmamalı.
 const DOUBT = [0.005, 0.05];
 const DOUBT_MS = 60000;
-// Net olmayan bir "evet" bunun altındaysa izin sayılmadan önce soru yinelenir (ölçüldü: yakından söylenende en az 0,036, oyun
-// seslerinin hemen hepsinde bundan düşük).
+// Net olmayan bir "evet" bunun altındaysa ya da diline bakılamadıysa izin sayılmadan önce soru yinelenir (ölçüldü: yakından
+// söylenende en az 0,036, oyun seslerinin hemen hepsinde bundan düşük).
 const SURE_YES = 0.03;
 const MAX_ASKS = 3; // anlaşılmayan izin yanıtında sorunun sesli yinelenme sayısı
 const ASK_MS = 2000; // …ve yinelenmeden önce beklenen sessizlik
@@ -934,7 +934,8 @@ function endUtterance() {
     me.lastActivity = performance.now();
     if (u.approval && me.approval?.id === u.approval) {
       // Kalabalık uğultusundan "Evet." de uydurulabiliyor: net olmayan, kuşkulu bir "evet" ancak soru yinelenince izin sayılır.
-      const ask = r.turkish < SURE_YES && !r.clear && approvalAnswer(r.text) === 'allow' && !me.unsure;
+      const sure = r.clear || r.turkish >= SURE_YES;
+      const ask = !sure && approvalAnswer(r.text) === 'allow' && !me.unsure;
       me.unsure ||= ask;
       voiceApproval(ask ? '' : r.text);
     } else handleText(r.text, u.inside);
