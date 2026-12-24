@@ -337,8 +337,8 @@ function newState(mode, via) {
     // Seslendirme: söylenmekte olan cümleler, kesilince kalanlar, son söylenenler (yankı denetimi), gürültüyle kesilme sayısı.
     saying: [], resume: [], said: [], cuts: 0, overPlay: false, uttApproval: null, clip: false,
     // Feride'nin sesinin duyulduğu son an. `leak`: o konuşurken mikrofona kaçan ses (bkz. measureLeak); `uttLeak`: süren sözden
-    // önceki hali. `lead`: Feride konuşmaya başlayalı kaç ms'dir mikrofonda ses yok.
-    playedAt: -1e9, leak: { part: 0, db: -100, ms: 0 }, uttLeak: null, lead: 0,
+    // önceki hali. `lead`: Feride konuşmaya başlayalı kaç ms'dir mikrofonda ses yok. `youDb`: kullanıcının son sözünün düzeyi.
+    playedAt: -1e9, leak: { part: 0, db: -100, ms: 0 }, uttLeak: null, lead: 0, youDb: 0,
     // Ortamdan söz olmayan ve dili kuşkulu bir ses gelen son an; izin sorusunun kaç kez yinelendiği, yanıt anlaşılmadı mı,
     // "evet" dendi ama diline bakılamadı mı.
     noisyAt: -1e9, doubtAt: -1e9, asks: 0, unclear: false, unchecked: false,
@@ -732,8 +732,7 @@ function beginSpeech() {
   L.word = null;
   L.probe = newProbe(Math.max(0, L.preMs - L.riseMs));
   L.overPlay = L.player.busy; // Feride konuşurken başladı: kendi sesinin yankısı olabilir
-  // Yankı mı diye, ses yükselmeden önceki ölçüye bakılır (bkz. isTail): araya giren kullanıcının sesi ölçüye girmesin.
-  L.uttLeak = L.pre[Math.max(0, L.pre.length - Math.ceil(L.riseMs / L.frameMs))]?.leak || L.leak;
+  L.uttLeak = leakBefore();
   L.uttApproval = L.approval?.id || null; // hangi onay sorusuna yanıt (sorudan önce başlayan söz yanıt sayılmaz)
   L.stabKey = null;
   L.stabN = 0;
@@ -971,14 +970,14 @@ function activeFrame(f, db, ms) {
   }
   // Feride konuşmaya başlayınca süren belirsiz ses orada biter: kendi sesinin yankısı ona karışıp kullanıcının sözü sanılmasın.
   if (playing && L.inSpeech && !L.foreign && !talking()) endUtterance();
-  // Feride konuşurken araya girmek için daha kararlı bir ses gerekir (hoparlör sesi mikrofona kaçabilir). Gürültü ya da
-  // yankı aynı yanıtı iki kez kestiyse o yanıt bitene kadar sesle kesilmez (küre ve Boşluk yine keser).
-  if (playing && !L.inSpeech && (!L.bargeIn || L.cuts >= 2)) {
+  // Feride konuşurken araya girmek için daha kararlı bir ses gerekir (hoparlör sesi mikrofona kaçabilir). Yankı aynı yanıtı iki
+  // kez kestiyse o yanıt bitene kadar sesle kesilmez (küre ve Boşluk yine keser); gürültü kestiyse bkz. wary.
+  if (playing && !L.inSpeech && (!L.bargeIn || (L.cuts >= 2 && leakBefore().part > 0.4))) {
     if (L.bargeIn) shortWord(f, db, db > Math.max(L.floor + 20, -36), ms);
     return;
   }
   // "Evet, dinliyorum" gibi kısa yanıtlar çalınırken hemen konuşmaya başlanır: ilk sözler kaçmasın.
-  const thr = !playing ? Math.max(L.floor + 10, -58) : L.clip ? Math.max(L.floor + 14, -46) : Math.max(L.floor + 20, -36);
+  const thr = playing ? cutLevel() : Math.max(L.floor + 10, -58);
   if (!L.inSpeech) {
     // Feride konuşurken yalnızca insan sesi araya girebilir (kapı, klavye gibi gürültüler sözünü kesmesin).
     if (risen(db > thr && (!playing || L.voiced), ms, playing ? (L.clip ? 200 : 300) : 130)
@@ -1019,6 +1018,18 @@ function activeFrame(f, db, ms) {
 }
 
 /**
+ * Feride konuşurken araya girmek için gereken düzey (dB): kullanıcının son sözünden biraz aşağısı. Feride'nin sesi mikrofona
+ * kaçıyorsa ya da bu henüz bilinmiyorsa yüksek tutulur.
+ */
+function cutLevel() {
+  const low = Math.max(L.floor + 14, -46);
+  if (L.clip) return low;
+  const { part, ms } = leakBefore();
+  const safe = ms >= TAIL_MS && part < 0.1;
+  return Math.min(Math.max(L.floor + 20, -36), safe ? Math.max(low, L.youDb - 12) : 0);
+}
+
+/**
  * Feride konuşurken sesi mikrofona kaçıyor mu (bkz. isTail)? `part`: ne kadar sürekli (0–1), `db`: düzeyi, `ms`: ne kadar
  * bakıldı. Yankı, o konuşmaya başladıktan en geç TAIL_MS sonra gelir: o zamana kadar sessizlik bir şey göstermez, sürerse yankı
  * yoktur.
@@ -1035,6 +1046,9 @@ function measureLeak(db, ms) {
   const { part, db: top, ms: seen } = L.leak;
   L.leak = { part: part + (ms / Math.min(800, seen + ms)) * ((on ? 1 : 0) - part), db: Math.max(db, top - ms / 100), ms: seen + ms };
 }
+
+/** Ses yükselmeye başlamadan önceki ölçü: araya giren kullanıcının sesi Feride'nin kaçan sesi sayılmasın. */
+const leakBefore = () => L.pre[Math.max(0, L.pre.length - Math.ceil(L.riseMs / L.frameMs))]?.leak || L.leak;
 
 /** Konuşma sürerken yapılan çeviri. `state`: metne göre cümlenin durumu (bkz. sentenceState); çeviri sürerken boştur. */
 function early() {
@@ -1205,13 +1219,13 @@ function startUtterance() {
 }
 
 /**
- * Duyulan ses konuşma: öncesindeki gürültü ayrılır. Yalnızca kullanıcı dinleniyorsa kim olduğu anlaşılana dek Feride susmaz,
- * sesini kısar.
+ * Duyulan ses konuşma: öncesindeki gürültü ayrılır. Kullanıcının sözü olduğu anlaşılana dek Feride'nin susmayıp sesini kıstığı
+ * durumlar için bkz. wary.
  */
 function speechFound() {
   const at = leadEnd();
   if (at > 0) splitAt(at);
-  if (guarding() && (L.player.busy || L.pendingTts)) { L.ducked = true; L.player.duck(true); } else hold();
+  if (wary() && (L.player.busy || L.pendingTts)) { L.ducked = true; L.player.duck(true); } else hold();
   settle();
 }
 
@@ -1383,8 +1397,9 @@ function heard(u, r) {
     if (u.startAt < me.heardEnd && !isStop(words)) { showSkip(words, 'late'); nothingHeard(); return; }
   }
   me.heardEnd = Math.max(me.heardEnd, u.endAt);
-  // Feride'nin sesinin kaçıp kaçmadığı bilinmiyorken üstüne gelen kısa söz kendi yankısı olabilir.
-  const overlap = u.overPlay && u.leak.ms < TAIL_MS && words.split(' ').length < 3;
+  me.youDb = loudness(u.frames, 0.75);
+  // Feride'nin sesi mikrofona kaçıyorsa ya da kaçıp kaçmadığı bilinmiyorsa üstüne gelen kısa söz kendi yankısı olabilir.
+  const overlap = u.overPlay && words.split(' ').length < 3 && (u.leak.ms < TAIL_MS || u.leak.part > 0.4);
   if (u.overPlay && !overlap) me.leak = u.leak;
   if (me.ducked || u.foreign) hold();
   me.strikes = 0;
@@ -1448,6 +1463,8 @@ function isTail(text, { leak, frames }) {
 /** Yalnızca kullanıcı mı dinleniyor? */
 const separating = () => !!(S.settings?.voice?.only_me && speaker?.enrolled);
 const guarding = () => separating() && !L.paused;
+/** Araya giren ses hemen kesmesin mi: yalnızca kullanıcı dinleniyor ya da gürültü bu yanıtı iki kez boş yere kesti. */
+const wary = () => guarding() || L.cuts >= 2;
 /** Kullanıcı ya da henüz kim olduğu anlaşılmayan biri mi konuşuyor? Belirsiz ses konuşma sayılmaz. */
 const talking = () => L.inSpeech && !L.foreign && L.chance >= CLEAR;
 /** Kullanıcı, arkadaki konuşmadan belirgin biçimde yüksek sesle mi konuşuyor? */

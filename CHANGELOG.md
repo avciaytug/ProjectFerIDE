@@ -44,6 +44,9 @@
   yanıt hiçbir sözle birleştirilmiyor.
 - Feride konuşurken araya girip söylediğiniz kısa söz ("yok, gerek kalmadı", "evet, izin veriyorum") onun yankısı sanılıp
   atılabiliyordu; artık yerine ulaşıyor. Sorusu biter bitmez verdiğiniz kısa yanıt da yankı sanılmıyor.
+- Oyun sesleri Feride'nin sözünü iki kez boş yere kestikten sonra söyledikleriniz o yanıt bitene kadar duyulmuyordu. Artık
+  Feride böyle durumda susmuyor, sesini kısıp dinliyor; siz konuştuysanız susup yanıtlıyor. Kısık sesle de araya
+  girebiliyorsunuz.
 - Sesi yarım saniyeden uzun gecikmeyle veren hoparlörlerde de Feride kendi son sözcüğünü mesaj ya da izin saymıyor.
 - Söylediklerinizin bir bölümü mesaja tırnak içinde yazılıyordu; artık tırnaksız yazılıyor.
 

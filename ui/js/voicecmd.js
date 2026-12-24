@@ -286,8 +286,9 @@ const setOf = (s) => new Set(s.split(/\s+/).filter(Boolean));
 
 // ---------------------------------------------------------------- kime söylendi?
 // Canlı sohbet açıkken kullanıcı odadaki başka biriyle de konuşur. Seslenmeler (küçük harf, aksansız): birincilerle Feride'ye
-// seslenilmez; ikinciler ve kişi adları her ikisi de olabilir.
-const KIN = /^(anne(cigim)?|baba(cigim)?|oglum|kizim|yavrum|cocuklar|dede(cigim)?|babaanne|anneanne|teyze(cigim)?|amca(cigim)?|yenge|karicigim|kocacigim)$/;
+// seslenilmez, ikincilerle seyrek seslenilir; üçüncüler ve kişi adları her ikisi de olabilir.
+const FAMILY = /^(anne(cigim)?|baba(cigim)?|cocuklar|dede(cigim)?|babaanne|anneanne|teyze(cigim)?|amca(cigim)?|yenge|karicigim|kocacigim)$/;
+const KIN = new RegExp(`${FAMILY.source}|^(oglum|kizim|yavrum)$`);
 const CALL = /^(canim|hayatim|askim|tatlim|birtanem|bebegim|kanka|kardesim|hocam|dostum|arkadasim|arkadaslar|beyler|gencler|abi|abla|agabey|abicigim|ablacigim|dayi|hala|komsu|usta|kaptan)$/;
 const PERSON = setOf(`ahmet mehmet mustafa ali huseyin hasan ibrahim ismail osman yusuf murat omer ramazan halil suleyman abdullah mahmut
   salih kemal recep hakan serkan emre burak cem efe eymen yigit kerem kaan berk ozan tolga ugur volkan orhan bulent
@@ -304,8 +305,8 @@ const PERSON_WORD = setOf(`alper aras asya baris bora can defne deniz derya doga
   mira nehir nil nur onur oyku poyraz ruzgar savas sevgi sultan toprak tuna ufuk umut yagmur yaprak`);
 
 /**
- * Canlı sohbette söylenen söz kime? 'her': Feride'ye. 'aside': odadaki başka birine (birine seslendi ve odada biri konuştu).
- * 'maybe': söze bakıp model karar versin. `asked`: Feride az önce soru sordu; `herAgo`, `otherAgo`, `asideAgo`: Feride'nin,
+ * Canlı sohbette söylenen söz kime? 'her': Feride'ye. 'aside': odadaki başka birine ("Anne, …"; ötekilerde odada biri de
+ * konuştuysa). 'maybe': söze bakıp model karar versin. `asked`: Feride az önce soru sordu; `herAgo`, `otherAgo`, `asideAgo`: Feride'nin,
  * başka birinin, en son da Feride'ye söylenmeyen sözün üzerinden geçen süre (ms).
  */
 export function addressee(text, { asked = false, herAgo = Infinity, otherAgo = Infinity, asideAgo = Infinity } = {}) {
@@ -315,6 +316,8 @@ export function addressee(text, { asked = false, herAgo = Infinity, otherAgo = I
   // "Anne, çay var mı?", "Çay var mı anne?", "Zeynep telefonun çalıyor."
   const [first, last] = [w[0], w[w.length - 1]];
   const comma = /^\p{L}+\s*[,!]/u.test(raw) || w.length === 1;
+  // Feride az önce soru sorduysa yazdırılan bir metin olabilir ("Ne yazayım?" … "Anne, geç kalacağım.").
+  if (comma && FAMILY.test(first) && !(asked && herAgo < 12000)) return 'aside';
   const calls = (is) => (comma && is(first)) || (w.length > 1 && is(last));
   const kin = calls((x) => KIN.test(x));
   if (kin && Math.min(otherAgo, asideAgo) < 60000) return 'aside';

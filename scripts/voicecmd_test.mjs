@@ -198,9 +198,11 @@ eq('parça 3', joinParts('Bugün hava…', 'nasıl?'), 'Bugün hava nasıl?');
 // Söz kime söylendi: odada biri varken adıyla seslenilen Feride değildir; belirsizde model karar verir
 for (const t of ['Yarın hava nasıl olacak?', 'Bana bir fıkra anlat', 'Anneme mesaj yaz', 'Ahmet\'e e-posta gönder', 'Yağmur yağacak mı?', 'Deniz seviyesi nedir?', 'Tamam teşekkürler'])
   eq(`Feride'ye ${t}`, addressee(t), 'her');
-for (const t of ['Anne, yemek hazır mı?', 'Yemek hazır mı anne?', 'Oğlum, kapıyı kapat.', 'Baba, geliyor musun?', 'Çocuklar, sessiz olun'])
+for (const t of ['Anne, yemek hazır mı?', 'Baba, geliyor musun?', 'Çocuklar, sessiz olun', 'Anne!']) eq(`başkasına ${t}`, addressee(t), 'aside');
+for (const t of ['Yemek hazır mı anne?', 'Oğlum, kapıyı kapat.'])
   { eq(`başkasına ${t}`, addressee(t, { otherAgo: 5000 }), 'aside'); eq(`belki ${t}`, addressee(t), 'maybe'); }
-for (const t of ['Canım, çay koyar mısın?', 'Zeynep telefonun çalıyor', 'Deniz, buraya gel', 'Anne sütü nasıl artırılır?', 'Alo, nasılsın?']) eq(`belki ${t}`, addressee(t), 'maybe');
+eq('yazdırılan metin', addressee('Anne, akşam geç kalacağım.', { asked: true, herAgo: 2000 }), 'maybe');
+for (const t of ['Canım, çay koyar mısın?', 'Zeynep telefonun çalıyor', 'Deniz, buraya gel', 'Anne sütü nasıl artırılır?', 'Anne yemek hazır mı?', 'Alo, nasılsın?']) eq(`belki ${t}`, addressee(t), 'maybe');
 eq('karşılık', addressee('Olur, akşam gideriz.', { otherAgo: 3000 }), 'maybe');
 eq('konuşma sürüyor', addressee('Tamam geliyorum.', { asideAgo: 6000 }), 'maybe');
 eq('soruya yanıt', addressee('Mavi olsun.', { asked: true, herAgo: 2000, otherAgo: 9000 }), 'her');

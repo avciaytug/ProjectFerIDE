@@ -672,6 +672,23 @@ await scenario('gürültü: sessiz odada kısık söylenen yine mesaj olur', asy
   await advance(3000);
   check(users().length === 1 && answers()[0].at - end < 2600, `${JSON.stringify(users())} ${Math.round(answers()[0]?.at - end)}`);
 });
+await scenario('gürültü: yanıtı iki kez boş yere kestikten sonra Feride susmaz, kullanıcının sözü yine geçer', async () => {
+  const story = 'Bir varmış bir yokmuş, uzak bir ülkede küçük bir kız yaşarmış. Bir gün ormanda yaşlı bir adamla karşılaşmış. Adam ona parlak bir tohum vermiş. '
+    + 'Ertesi sabah bahçede kocaman bir ağaç büyümüş. Ağacın dallarında altın renkli kuşlar ötermiş. Köydeki herkes bu kuşları görmeye gelmiş. Kış gelince kuşlar uçmuş. '
+    + 'Küçük kız çok üzülmüş, her sabah pencereden göğe bakmış. Bahar olunca kuşların hepsi geri dönmüş. O günden sonra köyde kimse üzülmemiş, herkes mutlu yaşamış.';
+  for (const onlyMe of [false, true]) {
+    await open({ onlyMe, model: (t) => ({ say: /masal/i.test(t) ? story : 'Tamam.' }) });
+    await say('bana uzun bir masal anlat');
+    while (!sim.player.busy) await advance(FRAME);
+    for (let i = 0; i < 4; i++) { await advance(1500); await say('... ... ...', { who: 'kalabalık', ms: 1500, db: -24 }); await advance(2200); }
+    const cuts = sim.audio.filter((a) => a.cut).length;
+    check(cuts === (onlyMe ? 0 : 2) && sim.player.busy && users().length === 1, `${cuts} kez kesildi ${JSON.stringify(users())}`);
+    await say('yarın ankarada hava nasıl olacak');
+    await advance(4000);
+    check(users().length === 2 && /hava nasıl/.test(users()[1]), JSON.stringify(users()));
+    check(answers().at(-1).text === 'Tamam.', answers().at(-1).text);
+  }
+});
 await scenario('gürültü: Feride\'nin sözünü belirsiz ses kesmez; "dur" gürültüde de keser', async () => {
   const story = 'Bir varmış bir yokmuş, evvel zaman içinde uzun mu uzun bir masal varmış. Bu masal bitmek bilmezmiş. Dinleyen uyurmuş.';
   await open({ model: () => ({ say: story }) });
