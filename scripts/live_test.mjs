@@ -95,7 +95,7 @@ class Player {
   close() { this.stop(); }
 }
 async function rpc(method, p) {
-  if (method === 'voice.status') return { installed: true, ...(sim.canSeparate && { speaker: { enrolled: sim.enrolled } }) };
+  if (method === 'voice.status') return { installed: sim.installed, ...(sim.canSeparate && { speaker: { enrolled: sim.enrolled } }) };
   if (method === 'voice.speak') { await wait(p.keep ? 1 : sim.ttsMs); return { text: p.text, keep: !!p.keep }; }
   if (method === 'voice.transcribe') return transcribe(p);
   if (method === 'voice.who') { sim.probes++; await wait(100); return { who: speaker(p.audio, true) }; }
@@ -218,7 +218,7 @@ const S = { settings: { voice: { voice: 'female', wake_word: false, only_me: fal
 globalThis.__sim = {
   S,
   renderStatusbar() {}, saveSettings: async () => {},
-  h: (tag, attrs, ...kids) => new El(tag, attrs || {}, kids), icon: () => null, basename: (p) => p, confirmBox: async () => true,
+  h: (tag, attrs, ...kids) => new El(tag, attrs || {}, kids), icon: () => null, basename: (p) => p, confirmBox: async () => { sim.asked++; return false; },
   toast: (t) => sim.toasts.push(t), store: (k, v) => (v === undefined ? stored[k] : (stored[k] = v)),
   Mic, Player, encodeWav: (frames) => frames.slice(), bytesToB64: (x) => x, levelDb: (f) => f.db, voicing: (f) => ({ v: f.v, st: null }),
   joinClips: (clips, rate, gap) => clips.flatMap((c, i) => (i ? [...Array(Math.round(gap / FRAME)).fill(quiet), ...c] : c)),
@@ -244,7 +244,7 @@ function reset(opt = {}) {
   sim = {
     track: [], log: [], audio: [], stt: [], toasts: [], answers: [], run: null, turn: 0, amends: 0, onFrame: null, muted: false, gpuBusy: false,
     sttMs: 120, ttsMs: 150, thinkMs: 600, tokenMs: 25, model: () => ({}), onlyMe: false, wake: false, probes: 0, ducks: [], mic: `mikrofon ${++mics}`,
-    introduced: [], introduceOk: true, canSeparate: true, enrolled: !!opt.onlyMe, echo: 0, echoLag: 60, ...opt,
+    installed: true, asked: 0, introduced: [], introduceOk: true, canSeparate: true, enrolled: !!opt.onlyMe, echo: 0, echoLag: 60, ...opt,
   };
   Object.assign(S.settings.voice, { only_me: sim.onlyMe, wake_word: sim.wake });
 }
@@ -1073,6 +1073,14 @@ await scenario('tanıtma: ses ayırma olmayan derlemede önerilmez, düğmesi g�
   await advance(4000);
   check(!sim.introduced.length && !users().length && /ayıramıyorum/.test(answers().at(-1)?.text), JSON.stringify(answers()));
   Live.close();
+  stored['live.introduced'] = true;
+});
+await scenario('ilk açılış: ses paketi kurulu değilse kurulum bir kez sorulur, mikrofon açılmaz', async () => {
+  stored['live.introduced'] = undefined;
+  reset({ installed: false });
+  Live.open();
+  await advance(1000);
+  check(sim.asked === 1 && !sim.introduced.length && !sim.onFrame && !Live.isActive(), `${sim.asked} soru`);
   stored['live.introduced'] = true;
 });
 await scenario('tanıtma: sesle istenince pencere açılır, bitince sohbet sürer', async () => {

@@ -178,12 +178,14 @@ export const wakeErrorText = () => wakeError;
 /** Canlı sohbeti açar (düğme, Ctrl+Shift+V ya da her yerden çağırma kısayolu). */
 export async function open({ via = 'manual' } = {}) {
   if (L?.mode === 'active' || micLent) return;
-  if (via === 'manual' && !store('live.introduced') && await ready(true) && speaker) {
+  const first = via === 'manual' && !store('live.introduced');
+  if ((first || !L) && !(await ready(true))) return;
+  if (first && speaker) {
     // İlk açılış: sesini tanıtması bir kez önerilir.
     store('live.introduced', true);
     if (!speaker.enrolled) await introduce(true);
   }
-  if (!L && !(await ready(true))) return;
+  if (micLent) return;
   if (L) activate({ via }); // bekleme kipinden; ses motorları hâlâ yükleniyorsa da: ilk söz bekletilir
   else await boot('active', via);
 }
