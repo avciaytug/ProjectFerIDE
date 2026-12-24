@@ -726,13 +726,20 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             // Canlı sohbet (`purpose` verir) sürekli dinler: oyundaki ya da videodaki konuşma kullanıcının sözü değildir. Mikrofon
             // düğmesiyle yazdırılan ve Telegram'dan gelen kayıtlarda böyle bir eleme yok.
             let live = p["purpose"].is_string();
-            // `language`: kayıt net bir konuşmaya benzemiyor (kalabalık uğultusu olabilir); Türkçe olup olmadığına da bakılır.
-            let ask = feride_core::voice::Ask { mime, vad, quality: &quality, purpose, language: p["language"] == true };
+            let ask = feride_core::voice::Ask { mime, vad, quality: &quality, purpose };
             let text = async {
                 let mut t = core.voice.transcribe_with(audio, ask, busy, &start_cpu).await?;
-                if live && feride_core::voice::not_the_user(&t) {
-                    tracing::info!("ortamdaki konuşma atlandı ({} karakter)", t.text.chars().count());
-                    t.ambient = Some(std::mem::take(&mut t.text));
+                if live {
+                    // `check`: gerçekten Türkçe konuşma mı diye de bakılır. `strict`: kuşkulu olan da elenir (bkz. live.js DOUBT).
+                    if p["check"] == true {
+                        core.voice.check_language(audio, &mut t).await;
+                    } else {
+                        t.turkish = None;
+                    }
+                    if feride_core::voice::not_the_user(&t, p["strict"] == true) {
+                        tracing::info!("ortamdaki konuşma atlandı ({} karakter, Türkçe olasılığı {:?})", t.text.chars().count(), t.turkish);
+                        t.ambient = Some(std::mem::take(&mut t.text));
+                    }
                 }
                 anyhow::Ok(t)
             };

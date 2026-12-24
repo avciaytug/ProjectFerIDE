@@ -306,11 +306,32 @@ def remove_dc(x: np.ndarray, win: int = 801) -> np.ndarray:
     return x.astype(np.float32)
 
 
-def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None, check=False):
-    """faster-whisper ile çevirir; (metin, ortalama log-olasılık, Türkçe olma olasılığı) döndürür.
+def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None):
+    """faster-whisper ile çevirir; (metin, ortalama log-olasılık, Türkçe olma olasılığı ya da None) döndürür."""
+    # Dile bakmak için kayıt yeniden çözümlenmez: çevirinin ilk 30 saniyelik çözümü saklanır.
+    first = []
 
-    Sonuncusu yalnızca `check` verilince bulunur, yoksa None: çevirinin kendi ses çözümlemesinden hesaplanır, süre eklemez.
-    """
+    def encode(features):
+        out = type(model).encode(model, features)
+        if not first:
+            first.append(out)
+        return out
+
+    model.encode = encode
+    try:
+        text, logprob = _faster_text(model, audio_f32, lang, vad, prompt)
+    finally:
+        del model.encode
+    turkish = None
+    if first and text:
+        try:
+            turkish = float(dict(model.model.detect_language(first[0])[0]).get("<|tr|>", 0.0))
+        except Exception as e:
+            log.warning("Kaydın diline bakılamadı: %s", e)
+    return text, logprob, turkish
+
+
+def _faster_text(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None):
     kwargs = dict(
         language=lang or "tr",
         beam_size=BEAM_SIZE,
@@ -318,14 +339,6 @@ def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None, che
         initial_prompt=prompt,
         without_timestamps=True,
     )
-    heard = []
-    if check:
-        def encode(features):
-            out = type(model).encode(model, features)
-            if not heard:
-                heard.append(out)
-            return out
-        model.encode = encode
     try:
         # Arayüz konuşmayı zaten ayırdıysa (canlı sohbet) Silero VAD kapalı: kısık ya da alışılmadık
         # mikrofonlarda kaydın tamamını "konuşma yok" diye atabiliyordu.
@@ -336,15 +349,11 @@ def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None, che
         log.warning("VAD filtresi atlandı, doğrudan deşifre uygulanıyor: %s", vad_err)
         segments, _ = model.transcribe(audio_f32, vad_filter=False, **kwargs)
         seg_list = list(segments)
-    finally:
-        if check:
-            del model.encode
     # Konuşma arayüzde algılandıysa (vad=False) "konuşma yok" olasılığına daha az güven.
     keep = [g for g in seg_list if getattr(g, "no_speech_prob", 0.0) < (0.70 if vad else 0.90)]
     text = " ".join(g.text.strip() for g in keep)
     logprob = float(np.mean([g.avg_logprob for g in keep])) if keep else -9.0
-    turkish = dict(model.model.detect_language(heard[0])[0]).get("<|tr|>", 0.0) if heard else None
-    return text, logprob, turkish
+    return text, logprob
 
 
 def _clean(text: str) -> str:
@@ -353,9 +362,8 @@ def _clean(text: str) -> str:
     return re.sub(r"^[\.,\?!\s]+", "", text)
 
 
-def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = True, quality: str = "auto", hint: str = "off",
-                           check: bool = False):
-    """(metin, Türkçe olma olasılığı) döndürür; olasılık `check` verilmediyse None'dır."""
+def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = True, quality: str = "auto", hint: str = "off"):
+    """(metin, Türkçe olma olasılığı ya da None) döndürür."""
     raw = decode_audio_bytes_to_16k_float32(audio_bytes)
     if len(raw) == 0:
         return "", None
@@ -392,15 +400,15 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
     # de Türkçede belirgin hata yapıyor ("beni duyabiliyor musun" → "benim diyebiliyor musun").
     # "hybrid": önce small, emin değilse turbo (eski "auto").
     if quality in ("auto", "accurate"):
-        text, lp, turkish = _faster(_get(True), audio_f32, lang, vad, prompt, check)
+        text, lp, turkish = _faster(_get(True), audio_f32, lang, vad, prompt)
         used = "doğru"
     else:
-        text, lp, turkish = _faster(_get(False), audio_f32, lang, vad, prompt, check)
+        text, lp, turkish = _faster(_get(False), audio_f32, lang, vad, prompt)
         used = "hızlı"
         # Belirsiz ya da boş sonuç: doğru modelle bir kez daha dene.
         if quality == "hybrid" and _turbo_path and (lp < AUTO_LOGPROB or not _clean(text)):
             log.info("Hızlı model emin değil (logprob=%.3f, %d karakter) — turbo ile yeniden çevriliyor", lp, len(text))
-            text, lp, turkish = _faster(_get(True), audio_f32, lang, vad, prompt, check)
+            text, lp, turkish = _faster(_get(True), audio_f32, lang, vad, prompt)
             used = "hızlı→doğru"
     log.info("Çeviri: %s, %.2f sn, logprob=%.3f", used, _t.time() - t0, lp)
     return _clean(text), turkish
@@ -464,12 +472,11 @@ class STTRequestHandler(BaseHTTPRequestHandler):
                 vad = self.headers.get("X-Vad", "on").strip().lower() != "off"
                 quality = self.headers.get("X-Quality", "auto").strip().lower()
                 hint = self.headers.get("X-Hint", "off").strip().lower()
-                check = self.headers.get("X-Language-Check", "off").strip().lower() == "on"
                 with _work_lock:
                     if self._gone():
                         log.info("İstemci beklemiyor; kayıt atlandı")
                         return
-                    text, turkish = transcribe_audio_bytes(audio_data, lang=lang, vad=vad, quality=quality, hint=hint, check=check)
+                    text, turkish = transcribe_audio_bytes(audio_data, lang=lang, vad=vad, quality=quality, hint=hint)
                 # Gizlilik: söylenenler günlüğe yazılmaz ("Hey Feride" açıkken ortamdaki konuşmalar da çevrilir).
                 log.info("Deşifre tamamlandı (%d bayt) -> %d karakter", len(audio_data), len(text))
                 payload = json.dumps({"text": text, "turkish": turkish}, ensure_ascii=False).encode("utf-8")

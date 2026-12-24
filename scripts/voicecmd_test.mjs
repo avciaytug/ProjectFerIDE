@@ -23,6 +23,8 @@ eq('q', matchWake(''), null);
 eq('r', matchWake('Hey Ferhat'), null);
 // onay sorusuna sesli yanıt: yalnızca açık bir "evet" izin verir
 for (const t of ['Evet.', 'Evet, izin veriyorum.', 'İzin ver', 'Onaylıyorum', 'Tamam, devam et.', 'Olur', 'Peki, yap', 'Tabii ki yapabilirsin'.replace(' ki', ''), 'Evet lütfen', 'Hadi yap']) eq(`onay ${t}`, approvalAnswer(t), 'allow');
+for (const t of ['Anlayamadım. İzin veriyor musun?', 'Yine anlayamadım. Ekrandan da seçebilirsin.']) eq(`Feride'nin sözü ${t}`, approvalAnswer(t), null);
+eq('izin veriyorum', approvalAnswer('Evet, izin veriyorum.'), 'allow');
 for (const t of ['Hayır.', 'Hayır, yapma', 'İptal et', 'Dur', 'İzin verme', 'İzin vermiyorum', 'Tamam, vazgeç', 'Olmaz', 'İstemiyorum', 'Gerek yok', 'Devam etme', 'Onaylamıyorum']) eq(`ret ${t}`, approvalAnswer(t), 'deny');
 for (const t of ['Ne yapıyorsun?', 'Yapıyor musun?', 'Devamını oku', 'Tamam ama önce fiyatı söyle', 'Olur mu?', 'Evet ya da hayır', 'Tamam mı?', 'Bunu yapınca ne olur?', 'Bu işlem için iznin gerekiyor', 'Yarın hava nasıl', 'Tamam şimdi şu dosyayı da düzenle', '']) eq(`belirsiz ${t}`, approvalAnswer(t), null);
 // yankı: Feride'nin kendi sesi
@@ -41,9 +43,11 @@ eq('c2', voiceCommand('Durdur lütfen'), { kind: 'stop' });
 // Kısa sözün uzatılması ya da biraz yanlış yazılması
 for (const t of ['Duuur!', 'Dürr.', 'Dur dur.', 'Durr, dur']) eq(`dur ${t}`, voiceCommand(t), { kind: 'stop' });
 for (const t of ['Süs.', 'Suuss', 'Sus sus.']) eq(`sus ${t}`, voiceCommand(t), { kind: 'hush' });
-for (const t of ['Feride dur.', 'Dur artık.', 'Feride, dur artık!', 'Dur bir dakika.', 'Tamam, yeter artık.', 'Hemen dur.', 'Dursana Feride.']) eq(`dur ${t}`, voiceCommand(t), { kind: 'stop' });
-for (const t of ['Feride sus.', 'Artık sus.', 'Bir sus lütfen.', 'Sus artık Feride.']) eq(`sus ${t}`, voiceCommand(t), { kind: 'hush' });
-for (const t of ['Feride.', 'Tamam.', 'Bir konuşma.', 'Dur bakalım, yarın hava nasıl?', 'Arabayı durdur.', 'Hata çıkarsa dur.', 'Bir dakika.']) eq(`komut değil ${t}`, voiceCommand(t), null);
+for (const t of ['Feride dur.', 'Ferite, dur.', 'Dur Feride!', 'Dur artık.', 'Feride, dur artık!', 'Feride, yeter artık.', 'Tamam Feride, dur lütfen.', 'Hemen dur.', 'Dur bir dakika.', 'Bir dakika dur.', 'Hayır, dur.', 'Dursana Feride.'])
+  eq(`dur ${t}`, voiceCommand(t), { kind: 'stop' });
+for (const t of ['Feride sus.', 'Sus Feride.', 'Sus artık.', 'Artık sus.', 'Bir sus lütfen.', 'Sus artık Feride.', 'Tamam, sessiz ol lütfen.', 'Artık konuşma.']) eq(`sus ${t}`, voiceCommand(t), { kind: 'hush' });
+for (const t of ['Feride.', 'Tamam.', 'Tamam Feride.', 'Tamam artık.', 'Feride durum ne?', 'Dur, önce raporu bitir.', 'Dur bakalım, yarın hava nasıl?', 'Bir konuşma.', 'Arabayı durdur.', 'Hata çıkarsa dur.', 'Bir dakika.'])
+  eq(`komut değil ${t}`, voiceCommand(t), null);
 for (const t of ['Durum', 'Dürüm', 'Süslü', 'Durum nedir?', 'Susadım']) eq(`değil ${t}`, voiceCommand(t), null);
 eq('ret Dürr', approvalAnswer('Dürr.'), 'deny');
 eq('c3', voiceCommand('İptal et'), { kind: 'stop' });
@@ -170,11 +174,6 @@ eq('d4', spokenDuration(8), '10 saniye');
 eq('d5', spokenDuration(50), '1 dakika');
 eq('d6', spokenDuration(400), '6 buçuk dakika');
 // Kendi sesinin yarım kalan yankısı
-eq('yankı sonu 1', tailOf('Ağaç büyümüş.', 'Ertesi sabah kocaman bir ağaç büyümüş.'), true);
-eq('yankı sonu 2', tailOf('aç büyümüş', 'Ertesi sabah kocaman bir ağaç büyümüş.'), true);
-eq('yankı sonu 3', tailOf('Mavi.', 'Kırmızı mı olsun, mavi mi?'), false);
-eq('yankı sonu 4', tailOf('ağaç', 'Ertesi sabah kocaman bir ağaç büyümüş.'), false);
-eq('yankı sonu 5', tailOf('', 'Tamam.') || tailOf('Peki tamam.', 'Tamam.'), false);
 eq('yankı yarım 1', echoOf('Anlı.', 'Anladım.'), true);
 eq('yankı yarım 2', echoOf('Evet, din', 'Evet, dinliyorum.'), true);
 eq('yankı değil 1', echoOf('Anlat bana', 'Anladım.'), false);
@@ -218,6 +217,14 @@ eq('herkesi', voiceCommand('Herkesi dinle.')?.only, false);
 eq('sesimi tanı', voiceCommand('Sesimi yeniden tanı.')?.kind, 'enroll');
 for (const t of ['Beni dinle', 'Herkesi dinleyen bir program yaz', 'Sana bir şey sordum']) eq(`komut değil ${t}`, voiceCommand(t), null);
 for (const t of ['Evet, tabii ki izin veriyorum.', 'Evet, dosyayı silmene izin veriyorum.', 'Tabii ki.', 'Evet Feride, bunu yapabilirsin.']) eq(`uzun onay ${t}`, approvalAnswer(t), 'allow');
-for (const t of ['Evet ama önce bak, izin veriyorum', 'Sesini tam tanıyamadım. İznini biraz daha uzun bir cümleyle söyler misin?', 'İznini biraz daha', 'Ekrandan da seçebilirsin']) eq(`onay değil ${t}`, approvalAnswer(t), null);
+for (const t of ['Evet ama önce bak, izin veriyorum', 'Sesini tam seçemedim. İznini biraz daha uzun bir cümleyle söyler misin? Ekrandan da seçebilirsin.', 'Seçemedim', 'İznini biraz daha', 'Ekrandan da seçebilirsin']) eq(`onay değil ${t}`, approvalAnswer(t), null);
+// Geç gelen hoparlör sesinin sonu
+eq('yankı sonu 1', tailOf('Ağaç büyümüş.', 'Ertesi sabah kocaman bir ağaç büyümüş.'), true);
+eq('yankı sonu 2', tailOf('yümüş', 'Ertesi sabah kocaman bir ağaç büyümüş.'), true);
+eq('yankı sonu 3', tailOf('Mavi.', 'Kırmızı mı olsun, mavi mi?'), false);
+eq('yankı sonu 4', tailOf('ağaç', 'Ertesi sabah kocaman bir ağaç büyümüş.'), false);
+eq('yankı sonu 5', tailOf('', 'Tamam.') || tailOf('Peki tamam.', 'Tamam.'), false);
+eq('yankı sonu 6', tailOf('nasılsın', 'İyiyim, teşekkür ederim. Sen nasılsın?'), true);
+eq('yankı sonu 7', tailOf('aç büyümüş', 'Ertesi sabah kocaman bir ağaç büyümüş.'), true);
 console.log(fail ? `${fail} hata` : 'hepsi geçti');
 process.exit(fail ? 1 : 0);

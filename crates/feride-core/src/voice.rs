@@ -57,13 +57,13 @@ static INVENTED: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// Gürültüden uydurulan video vedaları. Yazdırılan bir mektup da böyle bitebilir; bu yüzden yalnızca canlı sohbette ve metnin
 /// tamamı buysa elenir (bkz. `not_the_user`). Tekiline dokunulmaz: Feride'ye "hoşça kal" denir.
 static FAREWELL: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"^((hosca ?kalin|saglicakla kalin|esen kalin|kendinize iyi bakin|allah a emanet olun)( |$))+$").unwrap()
+    regex::Regex::new(r"^((hosca ?kalin|saglicakla kalin|esen kalin|kendinize iyi bakin|allah a emanet olun|abone ol(un)?)( |$))+$").unwrap()
 });
-/// Yalnızca seslerden oluşan cümle ("Aaaaah!", "Huuu!", "Mmmm.", "Ha ha ha."): esneme, gülme, oyundaki yaratıklar. "Ama", "hem", "he" ve
-/// "hı hı" sözdür, dokunulmaz.
+/// Yalnızca seslerden oluşan cümle ("Aaaaah!", "Huuu!", "Mmmm.", "Ha ha ha.", "Awww."): esneme, gülme, oyundaki yaratıklar.
+/// "Ama", "hem", "he" ve "hı hı" sözdür, dokunulmaz.
 static SOUND_ONLY: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r"^((a{2,}h*|e{2,}h*|i{2,}h*|h*o{2,}[hw]*|h*u{2,}[hw]*|[ao]+w+|[aeou]h+|(h+a+)+h*|(h+e+){2,}h*|(h+[ou]+){2,}h*|h+i?m+|m{2,})( |$))+$",
+        r"^((a{2,}h*|e{2,}h*|i{2,}h*|h*o{2,}[hw]*|h*u{2,}[hw]*|h*[ao]*w{2,}|[ao]+w|[aeou]h+|(h+a+)+h*|(h+e+){2,}h*|(h+[ou]+){2,}h*|h+i?m+|m{2,})( |$))+$",
     )
     .unwrap()
 });
@@ -184,17 +184,21 @@ pub struct Ask<'a> {
     /// auto | fast | accurate (bkz. `VoiceSettings::stt_quality`)
     pub quality: &'a str,
     pub purpose: Purpose,
-    /// Kaydın Türkçe olma olasılığı da bulunsun (`Transcript::turkish`). Ekran kartında çeviriyi yarım saniye kadar uzatır; bu
-    /// yüzden yalnızca net bir konuşmaya benzemeyen kayıtlarda istenir.
-    pub language: bool,
 }
 
 impl Ask<'_> {
     /// Konuşması zaten ayrılmış WAV kaydı.
     fn wav(purpose: Purpose) -> Self {
-        Ask { mime: "audio/wav", vad: false, quality: "auto", purpose, language: false }
+        Ask { mime: "audio/wav", vad: false, quality: "auto", purpose }
     }
 }
+
+/// Kaydın Türkçe olma olasılığı birincinin altındaysa söz uydurulmuş ya da yabancıdır, ikincinin üstündeyse gerçektir; arası
+/// kuşkuludur (bkz. `not_the_user`; `live.js` DOUBT ile aynı).
+const LANGUAGE_MIN: f32 = 0.005;
+const LANGUAGE_SURE: f32 = 0.05;
+/// Kaydın diline bakmak için beklenecek en uzun süre (ekran kartı meşgulken söz bekletilmesin).
+const LANGUAGE_LIMIT: Duration = Duration::from_secs(8);
 
 /// Yazıya dökülen kayıt.
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -205,10 +209,10 @@ pub struct Transcript {
     /// Sözü kim söyledi; ses ayırma kapalıysa yok (bkz. `speaker`). Çevirinin yanında bulunur, onu etkilemez.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub who: Option<crate::speaker::Who>,
-    /// Kaydın Türkçe olma olasılığı (0..1); istenmediyse yok (bkz. `Ask::language`).
+    /// Kaydın Türkçe olma olasılığı (0..1); bakılmadıysa yok (bkz. `not_the_user`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turkish: Option<f32>,
-    /// Canlı sohbette kullanıcının sözü sayılmayan metin (bkz. `not_the_user`); `text` o zaman boştur.
+    /// Kullanıcının sözü sayılmayan metin; `text` o zaman boştur (bkz. `not_the_user`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambient: Option<String>,
 }
@@ -664,49 +668,77 @@ impl Voice {
             Purpose::Word => Some(STT_SHORT_PROMPT),
             _ => Some(""),
         };
-        let (mut text, turkish) = self.ask_gpu(port, key, wav, hint, ask.language).await?;
+        let mut text = self.ask_gpu(port, key, wav, hint).await?;
         let word = plain_words(&text);
         if purpose == Purpose::Word && ["iptal", "yeter"].contains(&word.as_str()) {
             // İpucu gürültüden "iptal" de yazabiliyor ("dur" ve "sus" hiç yazmadı): ipuçsuz çeviri doğrulamıyorsa kullanılmaz.
-            let (plain, _) = self.ask_gpu(port, key, wav, Some(""), false).await.unwrap_or_default();
+            let plain = self.ask_gpu(port, key, wav, Some("")).await.unwrap_or_default();
             if plain_words(&plain) != word && near_command(&plain) != Some(word.as_str()) {
                 text = plain;
             }
         } else if !matches!(purpose, Purpose::Wake | Purpose::Word) && wav_seconds(wav) < SHORT_SECS {
             // İkinci çeviri yalnızca yazımı düzeltir: ipuçsuz çevirinin yaklaştığı komutu doğrulamıyorsa kullanılmaz.
             if let Some(command) = near_command(&text) {
-                match self.ask_gpu(port, key, wav, Some(STT_SHORT_PROMPT), false).await {
-                    Ok((t, _)) if plain_words(&t) == command => text = t,
+                match self.ask_gpu(port, key, wav, Some(STT_SHORT_PROMPT)).await {
+                    Ok(t) if plain_words(&t) == command => text = t,
                     _ => {}
                 }
             }
         }
         // Gizlilik: söylenenler günlüğe yazılmaz ("Hey Feride" açıkken ortamdaki konuşmalar da çevrilir).
         tracing::info!("GPU konuşma tanıma: {:.2} sn → {} karakter", started.elapsed().as_secs_f64(), text.chars().count());
-        Ok(Transcript { text, engine: "gpu", who: None, turkish, ambient: None })
+        Ok(Transcript { text, engine: "gpu", who: None, turkish: None, ambient: None })
     }
 
-    /// Ekran kartı motoruna tek istek. `prompt`: sunucunun ipucunun yerine geçer (boş: ipucu yok). `language`: Türkçe olma
-    /// olasılığı da döner; sunucu bunun için sesi bir kez daha çözümler.
-    async fn ask_gpu(
-        &self,
-        port: u16,
-        key: &str,
-        wav: &[u8],
-        prompt: Option<&str>,
-        language: bool,
-    ) -> anyhow::Result<(String, Option<f32>)> {
+    /// Kaydı ekran kartı motorunda çevirir. `prompt`: sunucunun ipucunun yerine geçer (boş: ipucu yok).
+    async fn ask_gpu(&self, port: u16, key: &str, wav: &[u8], prompt: Option<&str>) -> anyhow::Result<String> {
+        let mut fields = vec![("response_format", "json")];
+        fields.extend(prompt.map(|p| ("prompt", p)));
+        let j = self.post_gpu(port, key, wav, &fields).await?;
+        Ok(clean_transcript(j["text"].as_str().unwrap_or_default()))
+    }
+
+    /// Kaydın Türkçe olma olasılığını ekler (canlı sohbet; bkz. `not_the_user`). Yalnızca söz çıkan kayda bakılır: gürültülerin
+    /// çoğundan söz çıkmaz, onlar ekran kartını iki kez uğraştırmaz. Cümlede önce yalnızca en olası dil sorulur (çabuk biter);
+    /// Türkçe çıkmazsa ("Spotify'da The Sound of Silence oynat") ve bir iki sözcükte olasılığın kendisi istenir. İşlemci motoru
+    /// olasılığı çeviriyle birlikte verir. Bakılamazsa söz elenmez.
+    pub async fn check_language(&self, audio_b64: &str, t: &mut Transcript) {
+        if t.turkish.is_some() || t.engine != "gpu" || t.text.is_empty() || not_the_user(t, false) {
+            return;
+        }
+        let Some((port, key)) = self.gpu.lock().unwrap().as_mut().map(Srv::touch) else { return };
+        let Ok(wav) = base64::engine::general_purpose::STANDARD.decode(audio_b64) else { return };
+        let ask = async |name_only| {
+            let fields = [("response_format", "verbose_json"), ("detect_language", "true"), ("no_language_probabilities", name_only)];
+            self.post_gpu(port, &key, &wav, &fields).await
+        };
+        let turkish = async {
+            if !few_words(&plain_words(&t.text)) && ask("true").await?["language"] == "turkish" {
+                return anyhow::Ok(Some(1.0));
+            }
+            // Listede yalnızca olasılığı binde birden büyük diller bulunur.
+            let all = ask("false").await?;
+            Ok(all["language_probabilities"].as_object().map(|p| p.get("tr").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32))
+        };
+        match tokio::time::timeout(LANGUAGE_LIMIT, turkish).await {
+            Ok(Ok(p)) => t.turkish = p,
+            Ok(Err(e)) => tracing::warn!("kaydın diline bakılamadı: {e}"),
+            Err(_) => tracing::info!("kaydın diline bakılamadı: ekran kartı meşgul"),
+        }
+    }
+
+    /// Ekran kartı motoruna tek istek.
+    async fn post_gpu(&self, port: u16, key: &str, wav: &[u8], fields: &[(&str, &str)]) -> anyhow::Result<serde_json::Value> {
         // multipart/form-data elle kurulur (reqwest'in multipart özelliğine gerek yok).
         let boundary = format!("feride{}", uuid::Uuid::new_v4().simple());
         let mut body: Vec<u8> = Vec::with_capacity(wav.len() + 1024);
         let field = |b: &mut Vec<u8>, name: &str, value: &str| {
             b.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
         };
-        field(&mut body, "response_format", if language { "verbose_json" } else { "json" });
         field(&mut body, "language", "tr");
         field(&mut body, "temperature", "0.0");
-        if let Some(p) = prompt {
-            field(&mut body, "prompt", p);
+        for (name, value) in fields {
+            field(&mut body, name, value);
         }
         body.extend(
             format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"ses.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
@@ -726,9 +758,7 @@ impl Voice {
         if let Some(e) = j["error"].as_str() {
             anyhow::bail!("{e}");
         }
-        // Listede yalnızca olasılığı binde birden büyük diller bulunur.
-        let turkish = j["language_probabilities"].as_object().map(|p| p.get("tr").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32);
-        Ok((clean_transcript(j["text"].as_str().unwrap_or_default()), turkish))
+        Ok(j)
     }
 
     fn gpu_slow(&self) -> bool {
@@ -777,7 +807,7 @@ impl Voice {
 
     /// Ses kaydını yazıya çevirir. `audio` base64 (webm/wav/ogg).
     pub async fn transcribe(&self, audio_b64: &str, mime: &str, vad: bool, quality: &str) -> anyhow::Result<String> {
-        let ask = Ask { mime, vad, quality, purpose: Purpose::Speech, language: false };
+        let ask = Ask { mime, vad, quality, purpose: Purpose::Speech };
         self.transcribe_with(audio_b64, ask, false, &|| {}).await.map(|t| t.text)
     }
 
@@ -912,7 +942,6 @@ impl Voice {
             .header("X-Feride-Key", key)
             .header("Content-Type", ask.mime)
             .header("X-Language", "tr")
-            .header("X-Language-Check", if ask.language { "on" } else { "off" })
             .header("X-Vad", if ask.vad { "on" } else { "off" })
             .header("X-Quality", quality)
             .header(
@@ -1069,9 +1098,17 @@ fn near_command(text: &str) -> Option<&'static str> {
 fn foreign(text: &str) -> bool {
     let words: Vec<&str> = text.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
     let low: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    // Gürültüden Vietnamca, Korece, Rusça video cümleleri de uyduruyor. Tek yabancı ad ("Señorita") bunun için yetmez.
+    let alien = |w: &&&str| w.contains(|c: char| c.is_alphabetic() && !c.is_ascii() && !"çğıöşüÇĞİÖŞÜâîûÂÎÛé".contains(c));
+    if words.iter().filter(alien).count() >= 2 {
+        return true;
+    }
     let turkish = |w: &String| TURKISH.contains(&w.as_str()) || w.contains("iyor") || w.contains("uyor");
     if text.contains(|c: char| "çğıöşüÇĞİÖŞÜâîû".contains(c)) || low.iter().any(turkish) {
         return false;
+    }
+    if let [word] = low.as_slice() {
+        return ["greetings", "traveler", "traveller", "stranger"].contains(&word.as_str());
     }
     let capital = |w: &&&str| w.chars().enumerate().all(|(i, c)| c.is_uppercase() == (i == 0));
     let mut long = words.iter().filter(|w| w.chars().count() >= 4).peekable();
@@ -1086,15 +1123,19 @@ fn foreign(text: &str) -> bool {
 }
 
 /// Sürekli dinleyen canlı sohbette kullanıcının sözü sayılmayan kayıt: Türkçe olmayan konuşma, bütünüyle bir video vedası ya da
-/// kalabalık uğultusundan ve yaratık seslerinden uydurulmuş bir söz. Uydurulan söz Türkçedir ("Tamam, bu ne?"), kayıt değildir:
-/// olasılığı 23 oyun sesinde en çok 0,02 çıktı; uzaktan ya da gürültüde söylenen cümlelerde ise 0,9'dan büyüktü. Bir iki
-/// sözcükte bu ölçü zayıftır (uzaktan "Merhaba" 0,007, "Evet" 0,013); tek başına da söylenen sözcüklerde sınır bu yüzden daha
-/// düşüktür. "Hırmızı." ve "O." gibi uydurmalar bunlardan değildir.
-pub fn not_the_user(t: &Transcript) -> bool {
+/// kalabalık uğultusundan ve yaratık seslerinden uydurulmuş bir söz. Uydurulan söz Türkçedir ("Tamam, bu ne?"), kayıt değildir.
+/// Yabancı konuşma da Türkçe yazılabilir ("Yes" → "Evet.", 0,001). `strict`: kuşkulu söz de elenir. Bir iki sözcükte ölçü
+/// zayıftır (uzaktan "Merhaba" 0,007, "Evet" 0,013): tek başına da söylenen sözcükler kuşkuluyken elenmez. "Hırmızı." ve "O."
+/// gibi uydurmalar bunlardan değildir.
+pub fn not_the_user(t: &Transcript, strict: bool) -> bool {
     let words = plain_words(&t.text);
     let answer = |w: &str| w.parse::<u32>().is_ok() || SHORT_ANSWERS.split_whitespace().any(|a| a == w);
-    let limit = if words.split(' ').count() < 3 && words.split(' ').all(answer) { 0.005 } else { 0.05 };
+    let limit = if strict && !(few_words(&words) && words.split(' ').all(answer)) { LANGUAGE_SURE } else { LANGUAGE_MIN };
     foreign(&t.text) || FAREWELL.is_match(&words) || (!words.is_empty() && t.turkish.is_some_and(|p| p < limit))
+}
+
+fn few_words(plain: &str) -> bool {
+    plain.split(' ').count() < 3
 }
 
 /// Whisper'ın uydurduğu cümleleri, söz olmayan sesleri ve [BLANK_AUDIO] gibi işaretleri siler.
@@ -1378,26 +1419,6 @@ mod tests {
         assert_eq!(heard(port, &short, Purpose::Word).await, "İptal.");
     }
 
-    /// Kaydın dili yalnızca istenince denetlenir: sunucu bunun için sesi bir kez daha çözümler.
-    #[tokio::test]
-    async fn the_language_is_checked_only_when_asked() {
-        let dir = tempfile::tempdir().unwrap();
-        let v = Voice::new(Paths::with_data_dir(dir.path().to_path_buf()));
-        let (port, jobs) = fake_server_with(Duration::ZERO, |b| match (b.contains("verbose_json"), b.contains("RIFF")) {
-            (true, true) => r#"Tamam, bu ne?","language_probabilities":{"en":0.95,"tr":0.25},"x":""#,
-            _ => "Tamam, bu ne?",
-        });
-        let ask = Ask::wav(Purpose::Speech);
-        assert_eq!(v.transcribe_gpu(port, "", &silent_wav(900), ask).await.unwrap(), heard("Tamam, bu ne?", None));
-        let ask = Ask { language: true, ..ask };
-        assert_eq!(v.transcribe_gpu(port, "", &silent_wav(900), ask).await.unwrap(), heard("Tamam, bu ne?", Some(0.25)));
-        assert_eq!(jobs.load(Ordering::Relaxed), 2);
-        // Listede bulunmayan dilin olasılığı binde birin altındadır.
-        let (port, _) = fake_server(Duration::ZERO, r#"Evet.","language_probabilities":{"en":0.95},"x":""#);
-        let t = v.transcribe_gpu(port, "", &silent_wav(900), ask).await.unwrap();
-        assert!(t.turkish == Some(0.0) && not_the_user(&t), "{t:?}");
-    }
-
     #[test]
     fn near_commands() {
         assert_eq!(near_command("İbtal"), Some("iptal"));
@@ -1424,6 +1445,10 @@ mod tests {
             "Greetings, Traveler.",
             "Well met.",
             "Good day, stranger.",
+            "Greetings.",
+            "Hãy subscribe cho kênh Ghiền Mì Gõ Để không bỏ lỡ những video hấp dẫn",
+            "Спасибо за просмотр!",
+            "시청해주셔서 감사합니다.",
         ] {
             assert!(foreign(t), "{t}");
         }
@@ -1447,6 +1472,9 @@ mod tests {
             "git push origin main",
             "Python'da for",
             "Yarın hava nasıl olacak?",
+            "Señorita",
+            "Señorita şarkısını aç",
+            "Beyoncé dinlet",
         ] {
             assert!(!foreign(t), "{t}");
         }
@@ -1457,34 +1485,77 @@ mod tests {
     }
 
     #[test]
-    fn words_invented_from_a_crowd() {
-        for (t, p) in [
-            ("-Tamam, bu ne? -Tamam, bu ne?", 0.0),
-            ("Evet.", 0.001),
-            ("Şarkı söylüyor.", 0.0),
-            ("Bir hatla ayette.", 0.03),
-            ("O.", 0.01),
-            ("Hırmızı.", 0.02),
-        ] {
-            assert!(not_the_user(&heard(t, Some(p))), "{t}");
-            assert!(!not_the_user(&heard(t, None)), "{t}"); // dil denetlenmediyse söz sayılır
+    fn video_farewells_in_live_chat() {
+        for t in ["Allah'a emanet olun.", "Kendinize iyi bakın, hoşça kalın.", "Hoşçakalın.", "Greetings, Traveler.", "abone ol"] {
+            assert!(not_the_user(&heard(t, None), false), "{t}");
         }
-        for (t, p) in [("Merhaba.", 0.007), ("Salı.", 0.02), ("İkisi de.", 0.01), ("15", 0.01), ("Işığı kapat.", 0.02), ("Kırmızı.", 0.02)] {
-            assert!(!not_the_user(&heard(t, Some(p))), "{t}");
-        }
-        for (t, p) in [("Evet.", 0.015), ("Dur!", 0.011), ("Yarın hava nasıl olacak?", 0.93), ("", 0.0)] {
-            assert!(!not_the_user(&heard(t, Some(p))), "{t}");
+        let said = ["Hoşça kal.", "Allah'a emanet ol.", "Kendine iyi bak.", "Mektubun sonuna hoşça kalın yaz.", "Kanala abone ol düğmesi ekle.", ""];
+        for t in said {
+            assert!(!not_the_user(&heard(t, None), true), "{t}");
         }
     }
 
+    /// Kalabalık uğultusundan uydurulan söz Türkçedir, kayıt değildir. Dile bakılmadıysa söz elenmez.
     #[test]
-    fn video_farewells_in_live_chat() {
-        for t in ["Allah'a emanet olun.", "Kendinize iyi bakın, hoşça kalın.", "Hoşçakalın.", "Greetings, Traveler."] {
-            assert!(not_the_user(&heard(t, None)), "{t}");
+    fn words_invented_from_a_crowd() {
+        for (t, p) in [("-Tamam, bu ne? -Tamam, bu ne?", 0.0), ("Teşekkürler.", 0.001), ("Şarkı söylüyor.", 0.0)] {
+            assert!(not_the_user(&heard(t, Some(p)), false), "{t}");
+            assert!(!not_the_user(&heard(t, None), true), "{t}");
         }
-        for t in ["Hoşça kal.", "Allah'a emanet ol.", "Kendine iyi bak.", "Mektubun sonuna hoşça kalın yaz.", "Merhaba.", ""] {
-            assert!(!not_the_user(&heard(t, None)), "{t}");
+        // Kuşkulu söz de elenir. Uzaktan ya da uğultuda söylenen tek sözcükte ise ölçü zayıftır: tek başına da söylenen sözcükler
+        // elenmez.
+        for (t, p) in [("Bir hatla ayette.", 0.03), ("GitHub'a push et.", 0.02), ("O.", 0.01), ("Hırmızı.", 0.02)] {
+            assert!(!not_the_user(&heard(t, Some(p)), false), "{t}");
+            assert!(not_the_user(&heard(t, Some(p)), true), "{t}");
         }
+        for (t, p) in [("Evet.", 0.013), ("Tamam.", 0.0065), ("Dur!", 0.011), ("Yarın hava nasıl olacak?", 0.94), ("", 0.0)] {
+            assert!(!not_the_user(&heard(t, Some(p)), true), "{t}");
+        }
+        for (t, p) in [("Merhaba.", 0.007), ("Salı.", 0.02), ("İkisi de.", 0.01), ("15", 0.01), ("Işığı kapat.", 0.02), ("Kırmızı.", 0.02)] {
+            assert!(!not_the_user(&heard(t, Some(p)), true), "{t}");
+        }
+    }
+
+    /// Kaydın diline yalnızca söz çıkınca bakılır. Cümlede en olası dil Türkçeyse yeter; değilse ve bir iki sözcükte olasılığın
+    /// kendisi istenir.
+    #[tokio::test]
+    async fn the_language_is_checked_only_for_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_data_dir(dir.path().to_path_buf());
+        let v = Voice::new(paths.clone());
+        let name_only = "name=\"no_language_probabilities\"\r\n\r\ntrue";
+        let (port, jobs) = fake_server_with(Duration::ZERO, move |b| {
+            assert!(b.contains("name=\"detect_language\"\r\n\r\ntrue"), "çeviri istenmemeli");
+            match b.contains(name_only) {
+                true => r#"","language":"english","x":""#,
+                false => r#"","language":"english","language_probabilities":{"en":0.7,"tr":0.25},"x":""#,
+            }
+        });
+        *v.gpu.lock().unwrap() = Some(slot_for(&paths, port));
+        let wav = base64::engine::general_purpose::STANDARD.encode(silent_wav(900));
+        let turkish = async |text: &str| {
+            let mut t = heard(text, None);
+            v.check_language(&wav, &mut t).await;
+            t.turkish
+        };
+        assert_eq!(turkish("Evet.").await, Some(0.25));
+        assert_eq!(jobs.load(Ordering::Relaxed), 1);
+        assert_eq!(turkish("Let It Be şarkısını aç.").await, Some(0.25));
+        assert_eq!(jobs.load(Ordering::Relaxed), 3);
+        for t in ["", "Take this letter to the captain before nightfall."] {
+            assert_eq!(turkish(t).await, None, "{t}");
+        }
+        assert_eq!(jobs.load(Ordering::Relaxed), 3);
+        let (port, jobs) = fake_server_with(Duration::ZERO, move |b| {
+            assert!(b.contains(name_only));
+            r#"","language":"turkish","x":""#
+        });
+        *v.gpu.lock().unwrap() = Some(slot_for(&paths, port));
+        assert_eq!(turkish("Yarın hava nasıl olacak?").await, Some(1.0));
+        assert_eq!(jobs.load(Ordering::Relaxed), 1);
+        // Motor o anda yoksa bakılamaz; söz elenmez.
+        *v.gpu.lock().unwrap() = None;
+        assert_eq!(turkish("Evet.").await, None);
     }
 
     #[test]
@@ -1492,6 +1563,7 @@ mod tests {
         assert_eq!(clean_transcript(" [BLANK_AUDIO]"), "");
         assert_eq!(clean_transcript(" Merhaba, beni duyabiliyor musun?"), "Merhaba, beni duyabiliyor musun?");
         assert_eq!(clean_transcript("Altyazı M.K."), "");
+        assert_eq!(clean_transcript("Awww. Huuu!"), "");
         assert_eq!(clean_transcript("Altyazı M."), "");
         assert_eq!(clean_transcript("Yarın hava nasıl olacak? Altyazı M."), "Yarın hava nasıl olacak?");
         assert_eq!(clean_transcript("Çeviri ve Altyazı M.K."), "");

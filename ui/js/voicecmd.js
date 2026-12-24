@@ -191,7 +191,8 @@ export function voiceCommand(text) {
   const s = norm(text);
   if (!s || s.split(' ').length > 8) return null;
   if (isStopOthers(s)) return { kind: 'stop_others' };
-  const bare = s.split(' ').filter((w) => !/^(hey|feride|tamam|artik|lutfen|hadi|haydi|hemen)$/.test(w)).join(' '); // "Feride dur artık"
+  // "Feride dur", "dur artık", "sus Feride": seslenme ve pekiştirme sözcükleri atılır.
+  const bare = s.split(' ').filter((w) => !isName(w, 1) && !/^(hey|tamam|artik|lutfen|hadi|haydi|hemen)$/.test(w)).join(' ');
   if (/^(hayir )?((bir |bi )?(dakika )?du+r+(sana)?( du+r+| (bir |bi )?dakika| bekle| yapma| orada| hele| bakalim)*|durdur|durun|iptal|iptal et|vazgec|vazgectim|birak|yeter|stop|gorevi durdur|isi durdur|durdur onu)$/.test(bare)) return { kind: 'stop' };
   if (/^((bir |bi |biraz )?su+s+(sana)?( su+s+)*|sessiz ol|sesini kes|kes sesini|konusma)$/.test(bare)) return { kind: 'hush' };
   if (isBye(s)) return { kind: 'bye' };
@@ -261,11 +262,16 @@ export function echoOf(heard, said) {
   return prev[t.length] >= Math.max(1, Math.ceil(h.length * 0.75));
 }
 
-/** Duyulan söz, söylenenin (`said`) son sözcükleri mi? İlk sözcüğün başı kesilmiş olabilir ("ağaç büyümüş" → "aç büyümüş"). */
+/**
+ * Duyulan söz, az önce biten cümlenin (`said`) sonu mu: sesi geç veren hoparlörden (Bluetooth, televizyon) gelen yankı? İlk
+ * sözcüğün başı kesilmiş olabilir ("büyümüş" → "yümüş"). Sorudaki seçenek ("Kırmızı mı, mavi mi?" → "mavi") cümlenin sonu
+ * değildir.
+ */
 export function tailOf(heard, said) {
   const h = norm(heard).split(' ').filter(Boolean);
-  const t = norm(said).split(' ').slice(-h.length);
-  return h.length > 0 && t.length === h.length && t.every((x, i) => alike(x, h[i]) || (i === 0 && x.endsWith(h[0])));
+  const end = norm(said).split(' ').filter(Boolean).slice(-h.length);
+  if (!h.length || end.length < h.length) return false;
+  return h.every((x, i) => alike(x, end[i]) || (i === 0 && x.length >= (h.length > 1 ? 2 : 3) && end[i].endsWith(x)));
 }
 
 /** Kalan süre, seslendirmek için yuvarlanmış: 114 → "2 dakika", 75 → "1 buçuk dakika", 25 → "30 saniye". */

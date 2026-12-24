@@ -33,25 +33,33 @@
 - Bir sesin konuşma olup olmadığına artık yazıya çevrilmeden bakılıyor. Konuşmaya benzemeyen sesler (tıkırtı, uğultu, oyun
   seslerinin bir bölümü) konuşma tanımayı hiç meşgul etmiyor. Belirsiz sesler Feride'nin sözünü kesmiyor, izin sayılmıyor ve
   sizin sözünüzden sonraya kalıyor. Kısık sesle söyledikleriniz de böyle duyulur; sessizce atılmaz.
-- Kalabalık uğultusundan ve yaratık seslerinden uydurulan sözler ("Tamam, bu ne?") mesaj olmuyor, izin sayılmıyor: net
-  gelmeyen bir sesin gerçekten Türkçe konuşma olup olmadığına bakılıyor. Ortamdan geldiği düşünülen son söz ekranda durur;
-  sizinse tek tıkla gönderirsiniz.
+- Oyunda ve filmde konuşulan İngilizcenin yaklaşık yedide biri Türkçe bir söz gibi yazılıyordu; "yes" her seferinde "Evet."
+  oluyordu. Yabancı bir konuşma duyulduktan sonra on dakika boyunca her sözün gerçekten Türkçe olup olmadığına bakılıyor.
+  İzin sorusuna verilen yanıtta ise buna her zaman bakılıyor ve kuşkulu bir "evet" hiçbir zaman izin sayılmıyor.
+- Kalabalık uğultusundan uydurulan sözler, ortam yeni gürültülenmişken de eleniyor. Ortamdan geldiği düşünülen son söz
+  ekranda durur; sizinse tek tıkla gönderirsiniz. Aynı şeyi bir dakika içinde yinelerseniz Feride kabul eder.
 - Konuşma tanıma meşgulken söyledikleriniz tek tek değil, sırası gelince bir arada yazıya dökülüyor. İzin sorusuna verdiğiniz
   yanıt hiçbir sözle birleştirilmiyor.
-- "Dur" ve "sus"un doğal söylenişleri de hemen uygulanıyor: "Feride dur", "dur artık", "bir dakika dur", "sus Feride".
-- Sesi gecikmeli veren hoparlörlerde (Bluetooth, televizyon) Feride kendi son sözcüğünü sizin sözünüz sanıp kendi kendine
-  konuşmayı sürdürebiliyordu; artık tanıyor.
+- Feride'nin sorusu biter bitmez verdiğiniz kısa yanıt, sesi geç veren hoparlörlerde de onun yankısı sanılmıyor.
 
-## v5.4.37 beta — Gürültü mesaja dönüşmüyor, oyun açıkken sesli sohbet gecikmiyor
+## v5.4.37 beta — Feride gürültüye ve kendi sesine yanıt vermiyor, oyun açıkken sesli sohbet gecikmiyor
 
 **Sesli sohbet**
 
 - Önceki sürümde ortamdaki sesler "Altyazı M." ya da "Hayır. Hayır. Hayır." gibi sizin söylemediğiniz mesajlara dönüşüyor,
-  Feride de bunlara yanıt veriyordu. Nedeni, konuşma tanımaya verilen ipucu metniydi: gürültüyü o metne benzeterek yazıyordu.
-  Sohbette artık ipucu verilmiyor.
+  Feride de bunlara yanıt veriyordu. Bulunan nedenler giderildi:
+  - Konuşma tanımaya verilen ipucu metni: gürültüyü o metne benzeterek yazıyordu. Sohbette artık ipucu verilmiyor.
+  - Konuşma tanıma, kalabalık uğultusundan ipucu olmadan da ara sıra "Şarkı söylüyor." gibi Türkçe cümleler uyduruyordu.
+    Söz yakından ve net değilse ya da ortam gürültülüyse artık kayıtta gerçekten Türkçe konuşuluyor mu diye de bakılıyor.
+    Denemelerde 276 oyun sesinin 14'ü mesaj oluyordu; yeni haliyle dinletilen 184 sesin hiçbiri olmadı.
+  - Sesi geç veren hoparlörlerde (Bluetooth, televizyon) Feride kendi son sözcüğünü duyup yanıtlıyor, "Tamam." "Tamam." diye
+    kendi kendine konuşmayı sürdürebiliyordu. Artık kendi sesinin sonunu tanıyor.
+- İzin sorusuna verilen yanıtı anlayamazsa ya da "evet" dediğinizden emin olamazsa Feride soruyu yineliyor, sessizce
+  beklemiyor. Ortamda konuşma sürse de en çok üç kez sesli soruyor; ekrandaki soru yanıtlanana kadar duruyor.
 - "Dur", "sus", "iptal" gibi kısa komutlar yine tanınıyor: yazılan söz bunlardan birine çok yakınsa ya da Feride'nin sözünü
   kesen kısa ses boş çıktıysa kayıt bir kez daha, yalnızca komut aranarak dinleniyor. Feride konuşurken söylediğiniz "dur",
-  konuşma tanıma o sırada başka bir sesle meşgulse artık atılmıyor, sırasını bekliyor.
+  konuşma tanıma o sırada başka bir sesle meşgulse artık atılmıyor, sırasını bekliyor. "Feride dur", "dur artık", "sus
+  Feride" gibi söyleyişler de hemen uygulanıyor; önceden modele mesaj olarak gidiyordu.
 - Oyundaki ve videodaki kişilerin İngilizce konuşmalarının çoğu artık mesaj olmuyor. Şarkı ve film adları ile Türkçe söz
   geçen cümleler elenmiyor. Mikrofon düğmesiyle yazdırdığınız ve Telegram'dan gönderdiğiniz sesli mesajlarda böyle bir
   eleme yok.
@@ -62,6 +70,8 @@
 - Oyun gibi ekran kartını dolduran bir program açıkken sesler sırada birikiyor, söylediğiniz söz bir dakikadan uzun süre
   bekleyebiliyordu. Artık birikmiyor: ekran kartı ve işlemci yarışıyor, önce bitiren kullanılıyor. Boş bellek azsa
   işlemci için ikinci bir konuşma modeli yüklenmiyor.
+- Bilinen eksik: dil denetimi yapay Türkçe seslerle denendi. Çok gürültülü bir ortamda ya da uzaktan söylenen sözler, özellikle
+  tek sözcükler ("tamam", "peki"), ortam sesi sanılabilir. Feride bunu ekranda yazar; biraz daha yakından yineleyin.
 - Bilinen eksik: televizyondan ya da odadaki başka birinden gelen **Türkçe** konuşma hâlâ sizin sözünüz sanılabilir. Bunun
   için Feride'ye sesinizi tanıtabileceğiniz bir özellik hazırlanıyor. O zamana kadar canlı sohbeti kapalı tutup "Hey Feride"
   ile açabilirsiniz: beklerken duyduğu sesler mesaj olmaz.
