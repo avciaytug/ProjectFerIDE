@@ -8,7 +8,7 @@
   sohbeti ilk açtığınızda ekrandaki kısa metni okumanızı önerir (yarım dakika). Atlayabilir, sonra Ayarlar → Ses'ten ya da
   "sesimi tanı" diyerek yapabilirsiniz.
 - Tanınan ses, FerIDE'yi o cihazda kullanan kişininkidir; her cihazda ayrıca tanıtılır. Ses kaydı saklanmaz; ses izi
-  yalnızca o cihazda, şifreli durur, hiçbir yere gönderilmez ve tek tıkla silinir. Ek program kurulmaz.
+  yalnızca o cihazda durur, başka hesaplar açamaz, hiçbir yere gönderilmez ve tek tıkla silinir. Ek program kurulmaz.
 - Hiçbir söz sessizce atılmaz. Feride emin değilse dinler; başkasının sözü sayarsa ekranda "Başka biri konuştu, yok saydım"
   yazar ve tek tıkla gönderebilirsiniz. Sizi art arda tanıyamazsa bu özelliği kendisi duraklatır ve söyler.
 - "Dur" ve "sus" kimden gelirse gelsin çalışır. İzin sorusuna verilen "evet" ise yalnızca sizin sesinizden sayılır; emin
@@ -42,6 +42,7 @@
 - Konuşma tanıma meşgulken söyledikleriniz tek tek değil, sırası gelince bir arada yazıya dökülüyor. İzin sorusuna verdiğiniz
   yanıt hiçbir sözle birleştirilmiyor.
 - Feride'nin sorusu biter bitmez verdiğiniz kısa yanıt, sesi geç veren hoparlörlerde de onun yankısı sanılmıyor.
+- Söylediklerinizin bir bölümü mesaja tırnak içinde yazılıyordu; artık tırnaksız yazılıyor.
 
 ## v5.4.37 beta — Feride gürültüye ve kendi sesine yanıt vermiyor, oyun açıkken sesli sohbet gecikmiyor
 

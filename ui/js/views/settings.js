@@ -425,7 +425,7 @@ function ownVoice(v, sp) {
     render();
   };
   const about = 'FerIDE\'yi bu cihazda kullanan kişinin sesi tanınır; canlı sohbette televizyon, sokak sesi ya da odadaki başka biri mesaja dönüşmez, izni de '
-    + 'yalnızca o verebilir. Başkasının sözü ekranda görünür ve tek tıkla gönderilebilir. Ses kaydı saklanmaz; ses izi yalnızca bu cihazda, şifreli durur.';
+    + 'yalnızca o verebilir. Başkasının sözü ekranda görünür ve tek tıkla gönderilebilir. Ses kaydı saklanmaz; ses izi yalnızca bu cihazda durur, başka hesaplar açamaz.';
   if (!sp.enrolled) return [field('Yalnızca beni dinle', about, h('button', { class: 'btn sm', onclick: introduce }, icon('mic'), 'Sesimi tanıt'))];
   return [
     field('Yalnızca beni dinle', about, h('div', { class: 'col', style: { gap: '6px' } },

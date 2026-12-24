@@ -1,7 +1,7 @@
 //! Canlı sohbette kullanıcının sesini ortamdaki başka seslerden ayırır (hesap: `feride-voiceprint`).
 //!
-//! Kullanıcı bir metin okuyarak sesini tanıtır; sesinin izi (bir vektör) yalnızca bu bilgisayarda, şifreli durur; ses kaydı
-//! saklanmaz. Karar yazıya çevirmenin yanında verilir, önünde değil: hiçbir söz burada atılmaz, yalnızca kimin olduğu
+//! Kullanıcı bir metin okuyarak sesini tanıtır; sesinin izi (bir vektör) yalnızca bu bilgisayarda durur (bkz. `secrets`); ses
+//! kaydı saklanmaz. Karar yazıya çevirmenin yanında verilir, önünde değil: hiçbir söz burada atılmaz, yalnızca kimin olduğu
 //! söylenir ve ne yapılacağına arayüz karar verir (`ui/js/views/live.js`). 2026-12-21'de konuşma tanımanın önüne konan
 //! süzgeç tek bir eşikle karar verip kullanıcının sözlerinin çoğunu sessizce atmıştı.
 
@@ -16,7 +16,7 @@ pub use feride_voiceprint::Who;
 /// Ses ayırma bu derlemede var mı? Yoksa arayüzde görünmez.
 pub const AVAILABLE: bool = Model::BUILT_IN;
 
-/// Diskteki ses izi (şifreli JSON).
+/// Diskteki ses izi (JSON; `secrets::protect` ile korunur).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Print {
     model: String,

@@ -1165,7 +1165,7 @@ fn few_words(plain: &str) -> bool {
     plain.split(' ').count() < 3
 }
 
-/// Whisper'ın uydurduğu cümleleri, söz olmayan sesleri ve [BLANK_AUDIO] gibi işaretleri siler.
+/// Whisper'ın uydurduğu cümleleri, söz olmayan sesleri, [BLANK_AUDIO] gibi işaretleri ve bütün sözü saran tırnağı siler.
 pub fn clean_transcript(t: &str) -> String {
     let t = SOUND_TAG.replace_all(t, " ");
     let mut kept = String::new();
@@ -1187,7 +1187,10 @@ pub fn clean_transcript(t: &str) -> String {
         rest = tail;
     }
     let t = kept.split_whitespace().collect::<Vec<_>>().join(" ");
-    t.trim_start_matches(|c: char| c == '.' || c == ',' || c == '?' || c == '!' || c.is_whitespace()).to_string()
+    let t = t.trim_start_matches(|c: char| c == '.' || c == ',' || c == '?' || c == '!' || c.is_whitespace());
+    // Bazı sözleri bütünüyle tırnak içinde yazıyor: ''Yarın hava nasıl olacak?''
+    let quoted = |q: &str| t.strip_prefix(q)?.strip_suffix(q).filter(|x| !x.contains(q));
+    quoted("''").or_else(|| quoted("\"")).unwrap_or(t).to_string()
 }
 
 #[cfg(test)]
@@ -1591,6 +1594,9 @@ mod tests {
     fn transcript_cleanup() {
         assert_eq!(clean_transcript(" [BLANK_AUDIO]"), "");
         assert_eq!(clean_transcript(" Merhaba, beni duyabiliyor musun?"), "Merhaba, beni duyabiliyor musun?");
+        assert_eq!(clean_transcript("''Yarın İstanbul'da hava nasıl olacak?''"), "Yarın İstanbul'da hava nasıl olacak?");
+        assert_eq!(clean_transcript("\"Bana bir hikaye anlat.\""), "Bana bir hikaye anlat.");
+        assert_eq!(clean_transcript("\"Evet\" yaz, altına \"hayır\""), "\"Evet\" yaz, altına \"hayır\"");
         assert_eq!(clean_transcript("Altyazı M.K."), "");
         assert_eq!(clean_transcript("Awww. Huuu!"), "");
         assert_eq!(clean_transcript("Altyazı M."), "");

@@ -1,4 +1,4 @@
-// Ses tanıtma: kullanıcı ekrandaki metni okur, sesinin izi yalnızca bu cihazda şifreli saklanır (bkz. speaker.rs).
+// Ses tanıtma: kullanıcı ekrandaki metni okur, sesinin izi yalnızca bu cihazda saklanır (bkz. speaker.rs).
 // Canlı sohbet ilk açıldığında bir kez önerilir; Ayarlar > Ses'ten yinelenir ya da silinir.
 import { S, saveSettings } from '../app.js';
 import { h, icon, modal } from '../util.js';
@@ -40,7 +40,7 @@ export function open({ first = false } = {}) {
           'Feride, FerIDE\'yi bu cihazda kullanan kişinin sesini öğrenir ve canlı sohbette yalnızca onu dinler: televizyon, sokak sesi ya da '
           + 'odadaki başka biri mesaja dönüşmez.'),
         h('p', {}, 'Sessiz bir yerde, her zaman oturduğun uzaklıktan ve her zamanki sesinle ekrandaki kısa metni okuyacaksın (yaklaşık yarım dakika).'),
-        h('p', { class: 'muted small' }, 'Ses kaydı saklanmaz. Yalnızca sesinin sayısal izi bu cihazda şifreli tutulur, hiçbir yere gönderilmez; istediğin an '
+        h('p', { class: 'muted small' }, 'Ses kaydı saklanmaz. Yalnızca sesinin sayısal izi bu cihazda durur: başka hesaplar açamaz, hiçbir yere gönderilmez; istediğin an '
           + 'Ayarlar > Ses\'ten silebilirsin. FerIDE\'yi başka bir cihaza kuran kişi orada kendi sesini tanıtır.'),
         buttons(cancel(first ? 'Şimdi değil' : 'Vazgeç'), start));
       start.focus?.();
