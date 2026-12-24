@@ -90,8 +90,8 @@ const SLOW_STT_MS = 2500; // çeviri bu kadar sürüyorsa (oyun ekran kartını 
 // içinde yinelenen ya da sürdürülen söz kabul edilir. Ölçü kiminin sesinde düşük çıkabilir; Feride ona sağır kalmamalı.
 const DOUBT = [0.005, 0.05];
 const DOUBT_MS = 60000;
-// Net olmayan bir "evet" bunun altındaysa ya da diline bakılamadıysa izin sayılmadan önce soru yinelenir (ölçüldü: yakından
-// söylenende en az 0,036, oyun seslerinin hemen hepsinde bundan düşük).
+// Bir "evet" bunun altındaysa ya da diline bakılamadıysa izin sayılmadan önce soru yinelenir (ölçüldü: yakından söylenende en
+// az 0,036; oyun seslerinin hemen hepsinde ve "Yap." yazılabilen İngilizce "yep"te bundan düşük).
 const SURE_YES = 0.03;
 const MAX_ASKS = 3; // anlaşılmayan izin yanıtında sorunun sesli yinelenme sayısı
 const ASK_MS = 2000; // …ve yinelenmeden önce beklenen sessizlik
@@ -598,10 +598,10 @@ function endSpeech() {
 const transcribe = (frames, purpose) => hear(frames, purpose).then((r) => r.text);
 
 /**
- * Aynısı; { text, ambient, turkish, clear } döndürür (`ambient`: ortamdan geldiği anlaşılan söz; `turkish`: Türkçe olma
- * olasılığı, bakıldıysa; `clear`: yakından söylenmiş, net). Kalabalık uğultusundan "Şarkı söylüyor." gibi Türkçe cümleler
- * uydurulabiliyor: kayıt net bir söze benzemiyorsa ya da ortam gürültülüyse söz çıkınca kayıtta gerçekten Türkçe konuşuluyor mu
- * diye de bakılır (~0,4 sn). `sure`: izin sorusuna yanıt, hep bakılır.
+ * Aynısı; { text, ambient, turkish } döndürür (`ambient`: ortamdan geldiği anlaşılan söz; `turkish`: Türkçe olma olasılığı,
+ * bakıldıysa). Kalabalık uğultusundan "Şarkı söylüyor." gibi Türkçe cümleler uydurulabiliyor: kayıt net bir söze benzemiyorsa
+ * ya da ortam gürültülüyse söz çıkınca kayıtta gerçekten Türkçe konuşuluyor mu diye de bakılır (~0,4 sn). `sure`: izin
+ * sorusuna yanıt, hep bakılır.
  */
 async function hear(frames, purpose = 'speech', sure = false) {
   const wav = encodeWav(frames, L.mic.rate);
@@ -619,9 +619,7 @@ async function hear(frames, purpose = 'speech', sure = false) {
     if (r.ambient || (!r.text && purpose !== 'word' && frames.length * me.frameMs >= NOISE_MS)) me.noisyAt = performance.now();
     // "Dur", "sus" ve "Hey Feride" gürültüden uydurulmuyor: uğultunun içinde söylenince de geçerlidir.
     const said = r.ambient && (findWake(r.ambient) !== null || ['stop', 'hush'].includes(voiceCommand(r.ambient)?.kind));
-    if (said) return { text: r.ambient };
-    r.clear = clear;
-    return r;
+    return said ? { text: r.ambient } : r;
   } finally {
     // Son çevirinin süresi: ekran kartı model sunucusuyla meşgulken uzar; uzun konuşmadaki ara denetimler seyrekleşir.
     me.sttMs = performance.now() - t0;
@@ -933,9 +931,9 @@ function endUtterance() {
     me.note = null;
     me.lastActivity = performance.now();
     if (u.approval && me.approval?.id === u.approval) {
-      // Kalabalık uğultusundan "Evet." de uydurulabiliyor: net olmayan, kuşkulu bir "evet" ancak soru yinelenince izin sayılır.
-      const sure = r.clear || r.turkish >= SURE_YES;
-      const ask = !sure && approvalAnswer(r.text) === 'allow' && !me.unsure;
+      // Kalabalık uğultusundan "Evet." uydurulabiliyor, yakındaki bir İngilizce "yep" de "Yap." yazılabiliyor: kuşkulu bir
+      // "evet", ne kadar net duyulursa duyulsun, ancak soru yinelenince izin sayılır.
+      const ask = !(r.turkish >= SURE_YES) && approvalAnswer(r.text) === 'allow' && !me.unsure;
       me.unsure ||= ask;
       voiceApproval(ask ? '' : r.text);
     } else handleText(r.text, u.inside);
