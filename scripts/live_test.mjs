@@ -116,7 +116,8 @@ async function transcribe({ audio, purpose, who, check, doubt }) {
   if (sim.garble && words.length && words.length < 3 && words.every((w) => w.who === 'feride')) text = 'evet'; // başı kesik yankı
   if (text) { text = text[0].toLocaleUpperCase('tr') + text.slice(1); if (!/[.!?,…]$/.test(text)) text += '.'; }
   // Kalabalığın sözü gerçekte sözsüz bir uğultudan uydurulmuştur: bu ancak dil denetimi istenirse anlaşılır.
-  const turkish = check && words.length && !sim.noLanguage ? Math.min(...words.map((w) => (w.who === 'kalabalık' ? 0 : w.turkish))) : undefined;
+  const alone = audio[0] instanceof Float32Array; // söz gürültüden ayrılmış (bkz. crest)
+  const turkish = check && words.length && !sim.noLanguage ? Math.min(...words.map((w) => (w.who === 'kalabalık' ? 0 : alone ? w.alone : w.turkish))) : undefined;
   const ambient = /\b(the|you|have)\b/i.test(text) || turkish < (doubt === 'keep' ? 0.005 : words.length > 2 ? 0.05 : doubt === 'drop' ? 0.02 : 0.005); // bkz. voice.rs
   return {
     engine: 'gpu', turkish, ...(ambient ? { text: '', ambient: text } : { text }),
@@ -277,11 +278,11 @@ async function say(text, opt) {
   return T;
 }
 /** Sözü zaman çizelgesine koyar (`ms` verilirse o süreye sığdırır); bittiği anı döndürür. */
-function speak(text, at, { who = 'ben', db = -28, speech = 0.995, ms = 0, turkish = 0.99 } = {}) {
+function speak(text, at, { who = 'ben', db = -28, speech = 0.995, ms = 0, turkish = 0.99, alone = turkish } = {}) {
   const words = text.split(' ').map((t) => ({ t, ms: 140 + 55 * t.replace(/\W/gu, '').length }));
   const fit = ms ? ms / words.reduce((n, w) => n + w.ms + 45, 0) : 1;
   for (const { t, ms: len } of words) {
-    const w = { text: t, who, turkish, frames: Math.floor((len * fit) / FRAME) };
+    const w = { text: t, who, turkish, alone, frames: Math.floor((len * fit) / FRAME) };
     sim.track.push({ at, end: at + len * fit, w, db, v: 0.85, who, speech });
     at += (len + 45) * fit;
   }
@@ -579,6 +580,16 @@ await scenario('onay: yabancı "yes" ve dili kuşkulu "evet" izin vermez', async
     await advance(1500);
     check(allowed(), `${turkish}: ${JSON.stringify(sim.answers)}`);
     await advance(3000);
+  }
+});
+await scenario('onay: kalabalıkta kuşkulu kalan "evet" gürültüden ayrılınca anlaşılırsa sayılır, yabancı "yes" sayılmaz', async () => {
+  for (const [turkish, alone, ok] of [[0.02, 0.3, true], [0.02, 0.03, false], [0.001, 0.3, false]]) {
+    await asked();
+    const n = sim.stt.length;
+    await say('evet', { turkish, alone });
+    await advance(2500);
+    check(allowed() === ok, `${turkish}, ayrılınca ${alone}: ${JSON.stringify([sim.answers, sim.stt.slice(n).map((j) => j.text)])}`);
+    await advance(6000);
   }
 });
 await scenario('onay: diline bakılamayan "evet" ancak yinelenince sayılır', async () => {

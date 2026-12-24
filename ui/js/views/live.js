@@ -134,7 +134,7 @@ const NOISE_MS = 2500; // baştaki ~0,45 ve sondaki en çok 0,8 sn sessizlikle b
 // Türkçe olma olasılığı bu aralıktaki söz kuşkuludur (voice.rs LANGUAGE_*): elenir, ama bir dakika içinde yinelenir ya da
 // sürdürülürse kabul edilir. Ölçü kiminin sesinde düşük çıkabilir; Feride ona sağır kalmamalı. "Tamam", "yarın" gibi tek başına
 // da söylenen sözcüklerin yalnızca en kuşkulusu, o da gürültülü ortamda ve bir yanıt beklenmiyorken elenir. İzin ise kuşkuluyken
-// hiç sayılmaz.
+// hiç sayılmaz (bkz. sureYes).
 const DOUBT = [0.005, 0.05];
 const DOUBT_MS = 60000;
 const MAX_ASKS = 3; // anlaşılmayan izin yanıtında sorunun sesli yinelenme sayısı
@@ -1195,12 +1195,13 @@ function overheard({ frames, voiced, chance, quiet, leak }) {
 /**
  * Kısa sözün kendisi: kaydın en yüksek yeri ile ona bitişik yüksek ses. İki yanında ses yavaşça kısılır ve sessizlik konur:
  * oradaki gürültü ve Feride'nin kaçan sesi söze karışıyordu ("dur" → "Bir durma."). Söz bir komuttan uzunsa boş döner.
+ * `drops`: en yüksek yerinden bu kadar (dB) alçak olan da sözdendir; söz uzun çıkarsa bir sonraki denenir.
  */
-function crest({ frames, near }) {
+function crest({ frames, near }, drops = [16, 12, 9]) {
   const ms = L.frameMs;
   const db = frames.map(levelDb);
   const top = db.reduce((best, x, i) => (x > db[best] ? i : best), 0);
-  for (const drop of [16, 12, 9]) {
+  for (const drop of drops) {
     const low = Math.max(db[top] - drop, near + 4);
     let [from, to] = [top, top];
     for (let i = top; i >= 0 && (from - i) * ms < WORD_END_MS; i--) if (db[i] > low) from = i;
@@ -1454,6 +1455,7 @@ function runQueue() {
     // Birlikte çevrilenlerin biri netse kayıt söz sayılır: yanındaki uğultu, kullanıcının sözünü eletmesin.
     .then((r) => r || (u.clips ? transcribe(joinClips(u.clips, me.mic.rate, GAP_MS), 'speech', !u.who, Math.max(...u.clips.map(clarity)))
       : transcribe(u.frames, 'speech', !u.who)))
+    .then((r) => sureYes(u, r))
     .then(async (r) => ({ ...r, text: (await stopWord(u, r.text || '')) || (r.text || '').trim() }))
     .catch((error) => ({ error }))
     .then((r) => {
@@ -1468,6 +1470,17 @@ function runQueue() {
       runQueue();
     })
     .catch((e) => console.error(e));
+}
+
+/**
+ * Dili kuşkulu "evet" (bkz. DOUBT), arkasındaki gürültüden ayrılıp bir kez daha dinlenir: kalabalıkta söylenen tek sözcüğün
+ * Türkçe olduğu çoğu kez anlaşılamıyordu.
+ */
+async function sureYes(u, r) {
+  const doubtful = r.turkish >= DOUBT[0] && r.turkish < DOUBT[1] && approvalAnswer(r.text) === 'allow';
+  const word = doubtful && u.approval && !u.who && !r.who && crest({ frames: u.frames, near: L.near }, [24, 16, 12]);
+  const again = word && (await transcribe(word, 'speech', false).catch(() => null));
+  return again?.turkish >= DOUBT[1] && approvalAnswer(again.text) === 'allow' ? { ...r, turkish: again.turkish } : r;
 }
 
 /** Yazıya çevrilen söz. */

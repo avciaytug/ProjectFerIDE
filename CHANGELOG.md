@@ -36,8 +36,8 @@
   sizin sözünüzden sonraya kalıyor. Kısık sesle söyledikleriniz de böyle duyulur; sessizce atılmaz.
 - Oyunda ve filmde konuşulan İngilizcenin yaklaşık yedide biri Türkçe bir söz gibi yazılıyordu; "yes" her seferinde "Evet."
   oluyordu. İlk sözün, uzun bir sessizlikten sonra gelen sözün ve yabancı bir konuşma duyulduktan sonra on dakika boyunca her
-  sözün gerçekten Türkçe olup olmadığına bakılıyor. İzin sorusuna verilen yanıtta ise buna her zaman bakılıyor ve kuşkulu bir
-  "evet" hiçbir zaman izin sayılmıyor.
+  sözün gerçekten Türkçe olup olmadığına bakılıyor. İzin sorusuna verilen yanıtta ise buna her zaman bakılıyor: kuşkulu bir
+  "evet" gürültüden ayrılıp bir kez daha dinleniyor, yine emin olunamazsa izin sayılmıyor ve soru yineleniyor.
 - Kalabalık uğultusundan uydurulan sözler, ortam yeni gürültülenmişken de eleniyor. Ortamdan geldiği düşünülen son söz
   ekranda durur; sizinse tek tıkla gönderirsiniz. Feride kuşkuda kalıp elediyse bir dakika içinde yinelemeniz de yeter.
 - Konuşma tanıma meşgulken söyledikleriniz tek tek değil, sırası gelince bir arada yazıya dökülüyor. İzin sorusuna verdiğiniz
