@@ -132,6 +132,15 @@ export function joinClips(clips, rate, gapMs) {
   return clips.flatMap((c, i) => (i ? [gap, leveled(c)] : [leveled(c)]));
 }
 
+/** İlk `lead` parçada sesi yavaşça açar, son `tail` parçada yavaşça kısar. */
+export function softEdges(frames, lead, tail) {
+  const gain = (i) => Math.min(1, lead ? i / lead : 1, tail ? (frames.length - i) / tail : 1);
+  return frames.map((f, i) => {
+    const [a, b] = [gain(i), gain(i + 1)];
+    return a === 1 && b === 1 ? f : f.map((v, k) => v * (a + ((b - a) * k) / f.length));
+  });
+}
+
 /** Float32 parçaları 16 kHz mono 16-bit WAV'a çevirir; kısık kayıtları duyulur düzeye getirir. */
 export function encodeWav(chunks, srcRate, dstRate = 16000) {
   const src = leveled(chunks);

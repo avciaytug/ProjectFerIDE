@@ -45,8 +45,8 @@
 - Feride konuşurken araya girip söylediğiniz kısa söz ("yok, gerek kalmadı", "evet, izin veriyorum") onun yankısı sanılıp
   atılabiliyordu; artık yerine ulaşıyor. Sorusu biter bitmez verdiğiniz kısa yanıt da yankı sanılmıyor.
 - Oyun, kalabalık ya da müzik sesi sürerken söylenen "dur" ve "sus" çoğu kez duyulmuyordu: ortam susmadığı için sözün
-  bittiği anlaşılmıyordu. Artık söz, arkasındaki sesten ayrılıyor. "Dur bir dakika" da, Feride'nin cümlesinde "bir" geçti
-  diye onun yankısı sanılmıyor.
+  bittiği anlaşılmıyordu. Artık söz, arkasındaki sesten ayrılıyor; Feride'nin kendi sesi hoparlörden mikrofona kaçarken de
+  daha iyi duyuluyor. "Dur bir dakika" da, Feride'nin cümlesinde "bir" geçti diye onun yankısı sanılmıyor.
 - Oyun sesleri Feride'nin sözünü iki kez boş yere kestikten sonra söyledikleriniz o yanıt bitene kadar duyulmuyordu. Artık
   Feride böyle durumda susmuyor, sesini kısıp dinliyor; siz konuştuysanız susup yanıtlıyor. Kısık sesle de araya
   girebiliyorsunuz.

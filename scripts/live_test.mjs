@@ -222,6 +222,7 @@ globalThis.__sim = {
   toast: (t) => sim.toasts.push(t), store: (k, v) => (v === undefined ? stored[k] : (stored[k] = v)),
   Mic, Player, encodeWav: (frames) => frames.slice(), bytesToB64: (x) => x, levelDb: (f) => f.db, voicing: (f) => ({ v: f.v, st: null }),
   joinClips: (clips, rate, gap) => clips.flatMap((c, i) => (i ? [...Array(Math.round(gap / FRAME)).fill(quiet), ...c] : c)),
+  softEdges: (frames) => frames,
   loadNet: async () => { if (sim.noVad) throw new Error('yok'); return {}; },
   /** Gerçeği gibi: olasılık sesin iki çerçeve arkasından gelir. */
   Vad: class { constructor() { this.reset(); } reset() { this.q = [0, 0]; } push(f) { this.q.push(f.speech ?? 0); return this.q.shift(); } },
@@ -628,6 +629,24 @@ await scenario('araya girme: Feride konuşurken söylenen kısa söz yankı san�
       await advance(2500);
       check(allowed(), `${where}, izin: ${JSON.stringify(sim.answers)}`);
       await advance(3000);
+    }
+  }
+});
+await scenario('yankı: Feride\'nin sesi mikrofona kaçarken de "dur" ve "sus" hemen susturur', async () => {
+  const story = 'Bir varmış bir yokmuş, uzak bir köyde yaşlı bir değirmenci yaşarmış. Değirmenci her sabah gün doğmadan kalkar, dereye iner ve suyun sesini dinlermiş. '
+    + 'Bir gün derenin kenarında parlayan küçük bir taş bulmuş. Taşı eline aldığında içinden ince bir ışık yükselmiş.';
+  for (const echo of [-44, -38]) {
+    for (const word of ['dur', 'sus', 'feride dur artık']) {
+      for (const at of [900, 2600, 4300, 6000]) {
+        await open({ echo: -100, model: () => ({ say: story }) });
+        await say('bana bir masal anlat');
+        sim.echo = echo;
+        while (!sim.player.busy) await advance(FRAME);
+        await advance(at);
+        await say(word, { db: -24 });
+        await advance(1100);
+        check(!sim.player.busy && users().length === 1, `${word}, yankı ${echo} dB, ${at} ms: ${JSON.stringify([users(), sim.stt.slice(-3).map((j) => j.text)])}`);
+      }
     }
   }
 });

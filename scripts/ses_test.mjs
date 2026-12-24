@@ -3,7 +3,7 @@
 //   node scripts/ses_test.mjs
 import { readFileSync } from 'node:fs';
 import { Vad, parseNet } from '../ui/js/vad.js';
-import { encodeWav, joinClips } from '../ui/js/audio.js';
+import { encodeWav, joinClips, softEdges } from '../ui/js/audio.js';
 
 const RATE = 48000;
 const FRAME = 1024;
@@ -75,6 +75,11 @@ const n = pcm(encodeWav(loud, RATE)).length;
 check(Math.abs(joined.length - (2 * n + 4800)) <= 2, `uzunluk: ${joined.length}, tek kayıt ${n}`);
 check(peak(joined.slice(n + 8, n + 4790)) < 0.001, 'arada sessizlik olmalı');
 check(peak(joined.slice(0, n)) > 0.6 && peak(joined.slice(n + 4800)) > 0.6, 'kısık kayıt da duyulur düzeye gelmeli');
+
+const ones = Array.from({ length: 12 }, () => new Float32Array(FRAME).fill(1));
+const soft2 = softEdges(ones, 4, 6).flatMap((f) => [f[0], f[FRAME - 1]]).map((v) => Math.round(v * 100));
+check(soft2.join() === '0,25,25,50,50,75,75,100,100,100,100,100,100,83,83,67,67,50,50,33,33,17,17,0', `kenarlar yavaşça kısılmalı: ${soft2}`);
+check(softEdges(ones, 0, 0).every((f, i) => f === ones[i]), 'kenar istenmezse ses değişmemeli');
 
 console.log(failed ? `${failed} hata` : 'hepsi geçti');
 process.exit(failed ? 1 : 0);

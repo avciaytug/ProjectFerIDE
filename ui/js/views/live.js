@@ -9,7 +9,7 @@
 // Her şey yerelde çalışır: konuşma algılama tarayıcıda, Whisper ve Türkçe ses FerIDE'nin ses sunucularında.
 import { S, renderStatusbar, saveSettings } from '../app.js';
 import { h, icon, toast, confirmBox, basename, store } from '../util.js';
-import { Mic, Player, encodeWav, joinClips, levelDb, voicing, bytesToB64 } from '../audio.js';
+import { Mic, Player, encodeWav, joinClips, levelDb, softEdges, voicing, bytesToB64 } from '../audio.js';
 import { Vad, loadNet } from '../vad.js';
 import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf, tailOf, sentenceState, joinParts, addressee, notForHer } from '../voicecmd.js';
 import * as Chat from './chat.js';
@@ -1090,26 +1090,42 @@ function justAsked() {
 
 const isStop = (text) => ['stop', 'hush'].includes(voiceCommand(text)?.kind);
 
+/** Feride'nin az önce söylediği sözcükler. */
+function saidWords() {
+  const now = performance.now();
+  return new Set(norm(L.said.filter((x) => now - x.at < 12000).map((x) => x.text).join(' ')).split(' '));
+}
+
 /**
  * Feride az önce bunu söyledi mi? Öyleyse duyulan, hoparlörden kaçan kendi sesi olabilir. Sözcüklerin en az yarısına bakılır:
  * "bir" gibi sözcükler her cümlede geçer.
  */
 function saidIt(text) {
-  const now = performance.now();
-  const said = new Set(norm(L.said.filter((x) => now - x.at < 12000).map((x) => x.text).join(' ')).split(' '));
+  const said = saidWords();
   const words = norm(text).split(' ');
   const stops = words.filter(isStop);
   const key = stops.length ? stops : words;
   return key.filter((x) => said.has(x)).length * 2 >= key.length;
 }
 
-/** Kayıtta "dur" ya da "sus" gibi bir komut varsa metni, yoksa boş. Gürültüde yanındaki sözcük yanlış yazılabilir ("Dur art."). */
-async function hearStop(frames) {
+const STOP_WORD = /^(dur|sus)$/;
+/** "Dur", Feride'nin kaçan sesiyle karışınca böyle de yazılıyor ("Duş.", "Feride durak."). */
+const STOP_BLUR = /^(sus|dur(ak?|art?)?|d[ou]s|dosu)$/;
+
+/**
+ * Kayıtta "dur" ya da "sus" gibi bir komut varsa metni, yoksa boş. Feride'nin kaçan sözcükleri ayıklanır ("Bir varmış bir yokmuş.
+ * Sus."); yanında yanlış yazılmış bir iki sözcük kalabilir ("Dur art."). `like`: komut sayılacak sözcük.
+ */
+async function hearStop(frames, like = STOP_WORD) {
   const me = L;
   const { text } = await transcribe(frames, 'word').catch(() => ({ text: '' }));
-  if (L !== me || saidIt(text)) return '';
-  const words = norm(text).split(' ');
-  return isStop(text) ? text : (words.length <= 3 && words.find((x) => x === 'dur' || x === 'sus')) || '';
+  if (L !== me) return '';
+  if (isStop(text)) return saidIt(text) ? '' : text;
+  const said = saidWords();
+  const words = norm(text).split(' ').filter((x) => x !== 'feride' && !said.has(x));
+  const word = words.length <= 3 && words.find((x) => like.test(x));
+  if (!word) return '';
+  return word === 'sus' ? word : 'dur';
 }
 
 /**
@@ -1132,7 +1148,11 @@ function shortWord(f, db, thr, ms) {
   if (!w) {
     if (db <= Math.max(thr, L.near + 6)) return;
     // Sözün başı ön kayıtta.
-    w = L.word = { frames: (L.inSpeech ? L.utt : L.pre).slice(-Math.ceil(450 / ms)), at: performance.now(), ms: 0, loud: 0, voiced: 0, quiet: 0, peak: -100, chance: 0, leak: leakBefore(), near: L.near, reply: continuesLast({ startAt: performance.now() }) };
+    const at = performance.now();
+    w = L.word = {
+      frames: (L.inSpeech ? L.utt : L.pre).slice(-Math.ceil(450 / ms)), at, ms: 0, loud: 0, voiced: 0, quiet: 0, peak: -100, chance: 0,
+      leak: leakBefore(), near: L.near, reply: continuesLast({ startAt: at }),
+    };
   } else {
     w.frames.push(f);
   }
@@ -1173,8 +1193,8 @@ function overheard({ frames, voiced, chance, quiet, leak }) {
 }
 
 /**
- * Kısa sözün kendisi: kaydın en yüksek yeri ile ona bitişik yüksek ses. İki yanına sessizlik konur: kalan gürültüden "evet"
- * gibi sözler uyduruluyordu. Söz bir komuttan uzunsa boş döner.
+ * Kısa sözün kendisi: kaydın en yüksek yeri ile ona bitişik yüksek ses. İki yanında ses yavaşça kısılır ve sessizlik konur:
+ * oradaki gürültü ve Feride'nin kaçan sesi söze karışıyordu ("dur" → "Bir durma."). Söz bir komuttan uzunsa boş döner.
  */
 function crest({ frames, near }) {
   const ms = L.frameMs;
@@ -1187,7 +1207,9 @@ function crest({ frames, near }) {
     for (let i = top; i < db.length && (i - to) * ms < WORD_END_MS; i++) if (db[i] > low) to = i;
     if ((to - from) * ms > WORD_MAX_MS) continue;
     const still = Array(Math.ceil(400 / ms)).fill(new Float32Array(frames[0].length));
-    return [...still, ...frames.slice(Math.max(0, from - Math.ceil(150 / ms)), to + Math.ceil(200 / ms)), ...still];
+    const lead = Math.min(from, Math.ceil(100 / ms));
+    const tail = Math.min(frames.length - 1 - to, Math.ceil(150 / ms));
+    return [...still, ...softEdges(frames.slice(from - lead, to + 1 + tail), lead, tail), ...still];
   }
   return null;
 }
@@ -1214,7 +1236,7 @@ async function checkWord(w) {
   const early = reply();
   let r = early ? await own() : null;
   const core = !r && valid() && crest(w);
-  if (core) r = { text: await hearStop(core) };
+  if (core) r = { text: await hearStop(core, STOP_BLUR) };
   if (!r?.text && !early && reply()) r = await own(); // Feride sözünü bu sırada bitirdi
   const next = me.wordNext;
   me.wordBusy = false;
