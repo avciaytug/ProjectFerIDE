@@ -191,8 +191,10 @@ export function voiceCommand(text) {
   const s = norm(text);
   if (!s || s.split(' ').length > 8) return null;
   if (isStopOthers(s)) return { kind: 'stop_others' };
-  if (/^(tamam |hayir |lutfen )?(du+r+( du+r+)*|durdur|durun|iptal|iptal et|vazgec|vazgectim|birak|yeter|stop|gorevi durdur|isi durdur|durdur onu|hemen dur)( lutfen)?$/.test(s)) return { kind: 'stop' };
-  if (/^(tamam )?(su+s+( su+s+)*|sessiz ol|sesini kes|kes sesini|biraz sus|sus artik|konusma)( lutfen)?$/.test(s)) return { kind: 'hush' };
+  // "Feride dur", "dur artık", "sus Feride": seslenme ve pekiştirme sözcükleri atılır.
+  const bare = s.split(' ').filter((w) => !isName(w, 1) && !/^(hey|tamam|artik|lutfen|hadi|hemen)$/.test(w)).join(' ');
+  if (/^(hayir )?(du+r+( du+r+)*|dur (bir|bi) dakika|(bir|bi) dakika dur|durdur|durun|iptal|iptal et|vazgec|vazgectim|birak|yeter|stop|gorevi durdur|isi durdur|durdur onu)$/.test(bare)) return { kind: 'stop' };
+  if (/^(su+s+( su+s+)*|sessiz ol|sesini kes|kes sesini|biraz sus|konusma)$/.test(bare)) return { kind: 'hush' };
   if (isBye(s)) return { kind: 'bye' };
   if (/^(yeni (bir )?sohbet( ac| baslat| olustur)?|sohbeti sifirla|yeni konusma( baslat| ac)?)$/.test(s)) return { kind: 'new_chat' };
   if (/^(dusunme(yi)?|dusunme modunu|dusunerek calismayi) (ac|etkinlestir)$/.test(s)) return { kind: 'thinking', on: true };
@@ -250,6 +252,17 @@ export function echoOf(heard, said) {
     prev = cur;
   });
   return prev[t.length] >= Math.max(1, Math.ceil(h.length * 0.75));
+}
+
+/**
+ * Duyulan söz, az önce biten cümlenin (`said`) sonu mu: sesi geç veren hoparlörden (Bluetooth, televizyon) gelen yankı? Başı
+ * kesilmiş olabilir ("büyümüş" → "yümüş"). Sorudaki seçenek ("Kırmızı mı, mavi mi?" → "mavi") cümlenin sonu değildir.
+ */
+export function tailOf(heard, said) {
+  const h = norm(heard).split(' ').filter(Boolean);
+  const end = norm(said).split(' ').filter(Boolean).slice(-h.length);
+  if (!h.length || end.length < h.length) return false;
+  return h.every((x, i) => x === end[i] || (i === 0 && x.length >= 3 && end[i].endsWith(x)) || (x.length >= 4 && lev(x, end[i]) <= 1));
 }
 
 /** Kalan süre, seslendirmek için yuvarlanmış: 114 → "2 dakika", 75 → "1 buçuk dakika", 25 → "30 saniye". */

@@ -106,6 +106,15 @@ export function voicing(frame, rate, prev) {
   return { v: best, st: { buf: cur, last } };
 }
 
+/**
+ * Kayıt yakından söylenmiş net bir söze benziyor mu? `v`: sesli çerçevelerin insan sesine benzerliği (bkz. voicing). Yakın
+ * konuşmada ünlüler belirgin perdelidir; üst üste binen sesler (kalabalık uğultusu) ve yaratık sesleri böyle değildir.
+ */
+export function clearSpeech(v) {
+  const s = v.filter((x) => x > 0).sort((a, b) => a - b);
+  return s.length > 2 && s[Math.floor(s.length * 0.75)] >= 0.72;
+}
+
 /** Float32 parçaları 16 kHz mono 16-bit WAV'a çevirir; kısık kayıtları duyulur düzeye getirir. */
 export function encodeWav(chunks, srcRate, dstRate = 16000) {
   let total = 0;

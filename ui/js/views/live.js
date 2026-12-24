@@ -7,8 +7,8 @@
 // Her şey yerelde çalışır: konuşma algılama tarayıcıda, Whisper ve Türkçe ses FerIDE'nin ses sunucularında.
 import { S, renderStatusbar, saveSettings } from '../app.js';
 import { h, icon, toast, confirmBox, basename, store } from '../util.js';
-import { Mic, Player, encodeWav, levelDb, voicing, bytesToB64 } from '../audio.js';
-import { matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf } from '../voicecmd.js';
+import { Mic, Player, clearSpeech, encodeWav, levelDb, voicing, bytesToB64 } from '../audio.js';
+import { tailOf, matchWake, findWake, voiceCommand, pickModel, norm, spokenDuration, approvalAnswer, echoOf } from '../voicecmd.js';
 import * as Chat from './chat.js';
 import * as Think from '../thinking.js';
 
@@ -82,6 +82,21 @@ const HOLD_MS = 2500;
 const MISSED_MS = 120000;
 const EXPECT_MS = 20000;
 const QUIET_MS = 3500;
+// Ortamdan söz olmayan ya da yabancı bir ses geldikten sonra bu süre boyunca her kaydın diline bakılır (bkz. hear).
+const NOISY_MS = 120000;
+const NOISE_MS = 2500; // baştaki ~0,45 ve sondaki en çok 0,8 sn sessizlikle birlikte: öksürük ve kapı sesi sayılmaz
+const SLOW_STT_MS = 2500; // çeviri bu kadar sürüyorsa (oyun ekran kartını dolduruyor) net söz ayrıca bekletilmez
+// Türkçe olma olasılığı bu aralıktaysa karar kuşkuludur (voice.rs LANGUAGE_*): gürültülü ortamda ilki elenir, ama bir dakika
+// içinde yinelenen ya da sürdürülen söz kabul edilir. Ölçü kiminin sesinde düşük çıkabilir; Feride ona sağır kalmamalı.
+const DOUBT = [0.005, 0.05];
+const DOUBT_MS = 60000;
+// Net olmayan bir "evet" bunun altındaysa izin sayılmadan önce soru yinelenir (ölçüldü: yakından söylenende en az 0,036, oyun
+// seslerinin hemen hepsinde bundan düşük).
+const SURE_YES = 0.03;
+const MAX_ASKS = 3; // anlaşılmayan izin yanıtında sorunun sesli yinelenme sayısı
+const ASK_MS = 2000; // …ve yinelenmeden önce beklenen sessizlik
+// Sesi geç veren hoparlörden (Bluetooth, televizyon) gelen son sözcükler, Feride sustuktan en çok bu kadar sonra biter.
+const TAIL_MS = 500;
 // "Hey Feride" dinleyicisi açılamadıysa (mikrofon başka programda, bellek dolu…) yeniden denemeler (sn).
 const RETRY_S = [15, 30, 60, 120, 300];
 
@@ -224,7 +239,8 @@ function newState(mode, via) {
     work: null, soundAt: 0, spoke: false,
     missed: [], missedSaid: false, note: null, frameAt: 0, still: 0, watch: 0,
     // Seslendirme: söylenmekte olan cümleler, kesilince kalanlar, son söylenenler (yankı denetimi), gürültüyle kesilme sayısı.
-    saying: [], resume: [], said: [], cuts: 0, overPlay: false, uttApproval: null, clip: false,
+    saying: [], resume: [], said: [], cuts: 0, overPlay: false, playedAt: -TAIL_MS, bleed: 0, uttApproval: null, clip: false,
+    noisyAt: -NOISY_MS, doubtAt: -DOUBT_MS, asks: 0, unsure: false, unclear: false,
   };
 }
 
@@ -440,7 +456,11 @@ function setState(s) {
   if (s === 'listening') setSub(idleSub());
   if (s === 'thinking' && prev !== 'thinking') setSub(L.workSub || '');
   if (s === 'hearing' || s === 'transcribing') setSub('');
-  if (s === 'approval') setSub('"Evet" ya da "hayır" de, veya aşağıdan seç.');
+  if (s === 'approval') {
+    // Uzun söz tek sözcükten daha iyi anlaşılır. Bunu Feride sesli önermez: kendi sesinin yankısı izin sanılmasın.
+    setSub(L.unclear ? 'Anlayamadım. "Evet, izin veriyorum" ya da "hayır" de, veya aşağıdan seç.'
+      : '"Evet" ya da "hayır" de, veya aşağıdan seç.');
+  }
   if (s === 'speaking') setSub(L.bargeIn ? 'Araya girmek için konuşmaya başla ya da küreye dokun.' : 'Susturmak için küreye dokun.');
 }
 
@@ -494,6 +514,7 @@ function onFrame(f) {
   const vr = voicing(f, L.mic.rate, L.vst);
   L.vst = vr.st;
   const human = db > L.floor + 6 ? vr.v : 0;
+  f.v = human;
   L.voiced = human > VOICED;
   L.soft = human > SOFT;
   // Gürültü tabanı: son ~5 saniyedeki ses düzeylerinin alt %10'u. Konuşmadaki kısa duraklamalar tabanı gösterir;
@@ -556,6 +577,9 @@ function endSpeech() {
     frames: L.utt, speechMs: L.uttMs - L.preMs - L.silenceMs + (L.holdMs || 0), spec: L.spec, voicedMs: L.voicedMs, softMs: L.softMs,
     inside: L.wakeInside, overPlay: L.overPlay, approval: L.uttApproval,
   };
+  // Feride susar susmaz mı bitti? Ardından gelen sessizlik ve gürültü sayılmaz.
+  const after = L.utt.length - 1 - L.utt.findLastIndex((f) => f.v > SOFT);
+  r.tail = performance.now() - after * L.frameMs - L.playedAt < TAIL_MS;
   L.inSpeech = false;
   L.wakeInside = false;
   L.utt = [];
@@ -571,15 +595,33 @@ function endSpeech() {
  * erken çeviri; yalnızca boştaki ekran kartında), check (konuşma sürerken ara denetim), wake ("Hey Feride" denetimi). Ekran
  * kartı meşgulse early ve check atlanıp hata verir: üst üste binen işler asıl sözün çevrilmesini geciktirmesin.
  */
-async function transcribe(frames, purpose = 'speech') {
+const transcribe = (frames, purpose) => hear(frames, purpose).then((r) => r.text);
+
+/**
+ * Aynısı; { text, ambient, turkish, clear } döndürür (`ambient`: ortamdan geldiği anlaşılan söz; `turkish`: Türkçe olma
+ * olasılığı, bakıldıysa; `clear`: yakından söylenmiş, net). Kalabalık uğultusundan "Şarkı söylüyor." gibi Türkçe cümleler
+ * uydurulabiliyor: kayıt net bir söze benzemiyorsa ya da ortam gürültülüyse söz çıkınca kayıtta gerçekten Türkçe konuşuluyor mu
+ * diye de bakılır (~0,4 sn). `sure`: izin sorusuna yanıt, hep bakılır.
+ */
+async function hear(frames, purpose = 'speech', sure = false) {
   const wav = encodeWav(frames, L.mic.rate);
   const me = L;
   const t0 = performance.now();
+  const noisy = t0 - me.noisyAt < NOISY_MS;
+  const clear = clearSpeech(frames.map((f) => f.v));
+  const check = !['wake', 'word'].includes(purpose) && (sure || !clear || (noisy && (me.sttMs || 0) < SLOW_STT_MS));
   try {
     // Konuşma tarayıcıda zaten ayrıldı: sunucudaki ikinci VAD kapalı (kaydı bütünüyle atabiliyordu).
-    const r = await S.rpc.call('voice.transcribe', { audio: bytesToB64(wav), mime: 'audio/wav', vad: false, purpose, info: true });
+    const r = await S.rpc.call('voice.transcribe', {
+      audio: bytesToB64(wav), mime: 'audio/wav', vad: false, purpose, check, noisy: noisy && t0 - me.doubtAt > DOUBT_MS, info: true,
+    });
     me.sttRough = r.engine === 'cpu-fast'; // küçük modelle, kabaca çevrildi
-    return r.text;
+    if (r.ambient || (!r.text && purpose !== 'word' && frames.length * me.frameMs >= NOISE_MS)) me.noisyAt = performance.now();
+    // "Dur", "sus" ve "Hey Feride" gürültüden uydurulmuyor: uğultunun içinde söylenince de geçerlidir.
+    const said = r.ambient && (findWake(r.ambient) !== null || ['stop', 'hush'].includes(voiceCommand(r.ambient)?.kind));
+    if (said) return { text: r.ambient };
+    r.clear = clear;
+    return r;
   } finally {
     // Son çevirinin süresi: ekran kartı model sunucusuyla meşgulken uzar; uzun konuşmadaki ara denetimler seyrekleşir.
     me.sttMs = performance.now() - t0;
@@ -714,6 +756,10 @@ function activeFrame(f, db, ms) {
     return;
   }
   const playing = L.player.busy;
+  if (playing) {
+    L.playedAt = now;
+    L.bleed += (ms / 800) * ((db > L.floor + 10 && L.soft ? 1 : 0) - L.bleed);
+  }
   // Feride konuşurken araya girmek için daha kararlı bir ses gerekir (hoparlör sesi mikrofona kaçabilir). Gürültü ya da
   // yankı aynı yanıtı iki kez kestiyse o yanıt bitene kadar sesle kesilmez (küre ve Boşluk yine keser).
   if (playing && !L.inSpeech && (!L.bargeIn || L.cuts >= 2)) {
@@ -738,7 +784,7 @@ function activeFrame(f, db, ms) {
   const speechMs = L.uttMs - L.preMs - L.silenceMs + (L.holdMs || 0);
   // Kısa bir duraksamada konuşma şimdiden yazıya çevrilir; sessizlik sürerse bu sonuç kullanılır (~0,5 sn kazanç).
   if (!L.spec && L.silenceMs >= 350 && speechMs >= MIN_SPEECH_MS && L.softMs >= MIN_HUMAN_MS) {
-    L.spec = { p: transcribe(L.utt.slice(), 'early').catch(() => null) };
+    L.spec = { p: hear(L.utt.slice(), 'early', !!L.uttApproval).catch(() => null) };
   }
   // Gürültülü ortamda ses düzeyi düşmez, konuşmanın bittiği sessizlikten anlaşılamaz: insan sesinin kesilmesi de
   // bitiş sayılır. İnsan sesi hiç yoksa (uğultu, tıkırtı, hışırtı) kayıt Whisper'a gönderilmeden atılır.
@@ -828,13 +874,14 @@ function stabilityCheck() {
   const id = me.uttId;
   me.stab = true;
   me.stabAt = performance.now();
-  transcribe(me.utt.slice(), 'check').then((t) => (t || '').trim(), () => null).then((text) => {
+  hear(me.utt.slice(), 'check', !!me.uttApproval).catch(() => null).then((r) => {
     me.stab = false;
     if (L !== me || me.mode !== 'active' || !me.inSpeech || me.uttId !== id) return;
-    if (text === null) return; // denetim yapılamadı (ekran kartı meşgul): "söz yok" sayılmaz, konuşma atılmaz
+    if (!r) return; // denetim yapılamadı (ekran kartı meşgul): "söz yok" sayılmaz, konuşma atılmaz
+    const text = (r.text || '').trim();
     const key = meaningful(text, me.voicedMs) ? norm(text) : '';
     if (key && key === me.stabKey) {
-      me.spec = { p: Promise.resolve(text) }; // son metin kullanılır, yeniden çevrilmez
+      me.spec = { p: Promise.resolve(r) }; // son metin kullanılır, yeniden çevrilmez
       endUtterance();
       return;
     }
@@ -865,26 +912,32 @@ function endUtterance() {
   if (u.speechMs < MIN_SPEECH_MS || u.softMs < MIN_HUMAN_MS) { nothingHeard(); return; }
   const sess = me.sess;
   const job = (u.spec ? u.spec.p : Promise.resolve(null))
-    .then((t) => (t === null ? transcribe(u.frames) : t))
-    .then(async (t) => (await stopWord(u, t || '')) || (t || '').trim())
-    .then((text) => ({ text }), (error) => ({ error }));
+    .then((r) => r || hear(u.frames, 'speech', !!u.approval))
+    .then(async (r) => ({ ...r, text: (await stopWord(u, r.text || '')) || (r.text || '').trim() }))
+    .catch((error) => ({ error }));
   me.sttPending++;
   settle();
   me.stt = me.stt.then(() => job).then((r) => {
     me.sttPending--;
     if (L !== me || me.mode !== 'active' || me.sess !== sess) return;
-    const echo = !r.error && u.overPlay && isEcho(r.text);
+    if (r.turkish >= DOUBT[0] && r.turkish < DOUBT[1]) me.doubtAt = performance.now();
+    const echo = !r.error && ((u.overPlay && isEcho(r.text, u.tail)) || (u.tail && isTail(r.text)));
     if (r.error || echo || !meaningful(r.text, u.voicedMs)) {
-      if (echo) me.cuts = 2;
-      else missedSpeech(r.error, u.speechMs, u.voicedMs);
+      if (echo) { if (u.overPlay) me.cuts = 2; }
+      else if (u.approval && me.approval?.id === u.approval && approvalAnswer(r.ambient || '')) { voiceApproval(''); return; }
+      else missedSpeech(r.error, u, !!r.ambient);
       nothingHeard();
       return;
     }
     me.missedSaid = false;
     me.note = null;
     me.lastActivity = performance.now();
-    if (u.approval && me.approval?.id === u.approval) voiceApproval(r.text);
-    else handleText(r.text, u.inside);
+    if (u.approval && me.approval?.id === u.approval) {
+      // Kalabalık uğultusundan "Evet." de uydurulabiliyor: net olmayan, kuşkulu bir "evet" ancak soru yinelenince izin sayılır.
+      const ask = r.turkish < SURE_YES && !r.clear && approvalAnswer(r.text) === 'allow' && !me.unsure;
+      me.unsure ||= ask;
+      voiceApproval(ask ? '' : r.text);
+    } else handleText(r.text, u.inside);
   }).catch((e) => console.error(e));
 }
 
@@ -908,14 +961,30 @@ function resumeSpeaking() {
   if (L.text) pumpSentences(L.agentDone);
 }
 
-/** Feride konuşurken duyulan söz onun kendi sesi mi (hoparlörden mikrofona kaçan yankı)? */
-function isEcho(text) {
+/** Feride konuşurken duyulan söz onun kendi sesi mi (hoparlörden mikrofona kaçan yankı)? `cut`: o susar susmaz bitti. */
+function isEcho(text, cut) {
   if (voiceCommand(text)) return false; // "dur" ve "sus" her zaman geçerli
   const now = performance.now();
   const said = L.said.filter((x) => now - x.at < 20000).map((x) => x.text).join(' ');
+  // Kendi sesi araya girilmiş sayılınca yarıda kesilir, son sözcük yanlış yazılabilir ("hatırlatmayı ekl…" → "Hatırlatmayı ettik.").
+  const start = cut && norm(text).split(' ').slice(0, -1).join(' ');
+  if (start && echoOf(start, said)) return true;
   if (!echoOf(text, said)) return false;
   // Kısa söz, Feride sorusunu bitirirken verilmiş bir yanıt olabilir ("mavi"); sözünün ortasındaysa yankıdır.
   return norm(text).split(' ').length >= 3 || L.resume.length > 0;
+}
+
+/**
+ * Feride susar susmaz biten söz, onun son cümlesinden mi? Sesi geç veren hoparlörden (Bluetooth, televizyon) gelen son sözcükler
+ * mesaj oluyor, kısa yanıtlarda ("Tamam." → "Tamam." → …) kendi kendine konuşma sürüp gidiyordu. O konuşurken sesi mikrofona da
+ * geliyorsa (`bleed`) metne bakılmaz: başı kesik sözcük yanlış yazılabilir ("kapattım" → "Evet."). Soru sorduysa yalnızca
+ * cümlenin sonu yankı sayılır: yanıtta sorunun sözcükleri geçebilir ("Kırmızı mı, mavi mi?" → "mavi").
+ */
+function isTail(text) {
+  const last = L.said.at(-1)?.text;
+  if (!last || voiceCommand(text)) return false;
+  if (L.bleed > 0.4) return true;
+  return /\?["'”’)\s]*$/.test(last) ? tailOf(text, last) : echoOf(text, last);
 }
 
 /** Dinleme satırında kısa süreli not. */
@@ -928,22 +997,24 @@ function note(text, ms = 8000) {
  * İnsan sesi duyuldu ama yazıya dökülemedi: kullanıcı duyulmadığını sanmasın. Ekranda hemen yazar. Sesli olarak yalnızca
  * konuşması beklenirken (sohbet açıldıktan ya da Feride sustuktan sonraki 20 sn), ikinci kez olunca ve ardından sessizlik
  * gelirse bir kez söyler: konuşan kişi yanıt bekler; oyun, televizyon ve kalabalık sesi ise sürer. Yoksa Feride gürültüyle
- * konuşup duruyordu. Öksürük gibi kısa seslerde hiç uyarı yok.
+ * konuşup duruyordu. Öksürük gibi kısa seslerde hiç uyarı yok. `ambient`: söz çıktı ama ortamdan geldiği sanıldı.
  */
-function missedSpeech(error, speechMs, voicedMs) {
+function missedSpeech(error, u, ambient) {
   if (error) toast(`Konuşma tanıma: ${error.message}`, 'err', 8000);
-  else if (speechMs < 700 || voicedMs < 300) return;
+  if (L.approval) { missedAnswer(); return; }
+  if (!error && !ambient && (u.speechMs < 700 || u.voicedMs < 300)) return;
   const me = L;
   const now = performance.now();
   me.missed = me.missed.filter((t) => now - t < MISSED_MS);
   me.missed.push(now);
   note(error ? 'Şu an söylediğini yazıya çeviremedim. Bir daha söyler misin?'
-    : 'Bir ses duydum ama söz çıkaramadım. Konuştuysan biraz daha yakından söyler misin?');
+    : ambient ? 'Bir söz duydum ama ortamdan geldiğini sandım. Bana söylediysen biraz daha yakından söyler misin?'
+      : 'Bir ses duydum ama söz çıkaramadım. Konuştuysan biraz daha yakından söyler misin?');
   if (me.missedSaid || me.missed.length !== 2 || now - me.lastActivity > EXPECT_MS || me.inSpeech) return;
   const { sess, uttId } = me;
   setTimeout(() => {
     if (L !== me || me.mode !== 'active' || me.sess !== sess || me.uttId !== uttId || me.missed.length !== 2) return;
-    if (!me.agentDone || me.sttPending || me.resume.length || me.approval || me.player.busy || me.pendingTts) return;
+    if (!me.agentDone || me.sttPending || me.resume.length || me.player.busy || me.pendingTts) return;
     me.missedSaid = true;
     say(error ? 'Şu an söylediğini yazıya çeviremedim. Bir daha söyler misin?'
       : 'Seni duydum ama anlayamadım. Biraz daha yakından söyler misin?');
@@ -1282,6 +1353,9 @@ export function onAgentEvent(ev) {
       if (!L.hush) pumpSentences(true); else L.text = '';
       L.hush = false;
       L.approval = ev;
+      L.asks = 0;
+      L.unsure = false;
+      L.unclear = false;
       showApproval(ev);
       say(APPROVAL_TEXT);
       break;
@@ -1486,13 +1560,29 @@ function hideApproval() {
   settle();
 }
 
-/** Onay sorusuna sesli yanıt: yalnızca açık bir "evet" izin verir (bkz. approvalAnswer). */
+/**
+ * Onay sorusuna sesli yanıt: yalnızca açık bir "evet" izin verir (bkz. approvalAnswer). Anlaşılmazsa soru en çok MAX_ASKS kez
+ * yinelenir: ortamdaki konuşmaya (televizyon) durmadan yanıt vermesin. Ekrandaki soru durur, sonraki "evet" yine geçerlidir.
+ */
 function voiceApproval(text) {
   L.you.textContent = text;
   // Kullanıcının sözü bitti: işin sonucu seslendirilir (konuşmaya başlayınca susturulmuştu).
   L.resume = [];
   if (L.hush === 'speech') L.hush = false;
   const a = approvalAnswer(text);
-  if (a) Chat.answerApproval(L.approval.id, a, 'voice');
-  else say('Anlayamadım. İzin veriyor musun?');
+  if (a) { Chat.answerApproval(L.approval.id, a, 'voice'); return; }
+  L.unclear = true;
+  settle();
+  if (++L.asks <= MAX_ASKS) say(L.asks < MAX_ASKS ? 'Anlayamadım. İzin veriyor musun?' : 'Yine anlayamadım. Ekrandan da seçebilirsin.');
+}
+
+/** İzin beklenirken yazıya dökülemeyen ses, kaçan bir "evet" olabilir: ekranda yazar, sessizlik gelirse soru yinelenir. */
+function missedAnswer() {
+  const me = L;
+  const { sess, uttId, approval } = me;
+  me.unclear = true;
+  setTimeout(() => {
+    if (L !== me || me.mode !== 'active' || me.sess !== sess || me.uttId !== uttId || me.approval !== approval) return;
+    if (me.asks < MAX_ASKS && !me.sttPending && !me.player.busy && !me.pendingTts) voiceApproval('');
+  }, ASK_MS);
 }
