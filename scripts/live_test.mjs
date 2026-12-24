@@ -511,7 +511,8 @@ async function asked(opt) {
   await open({ model: () => ({ tool: 'dosyayı sil', approval: 'o1', toolMs: 300 }), ...opt });
   await say('şu eski dosyayı sil');
   await advance(6500);
-  check(sim.run?.approval === 'o1' && !sim.player.busy, `izin sorulmuş olmalı: ${JSON.stringify(answers().at(-1))}`);
+  while (sim.player.busy) await advance(FRAME);
+  check(sim.run?.approval === 'o1', `izin sorulmuş olmalı: ${JSON.stringify(answers().at(-1))}`);
 }
 const allowed = () => sim.answers.some((a) => a.a === 'allow');
 const asks = () => answers().filter((a) => /nlayamadım|seçemedim/.test(a.text)).length;
@@ -572,8 +573,8 @@ await scenario('onay: diline bakılamayan "evet" ancak yinelenince sayılır', a
   await advance(3000);
 });
 await scenario('onay: Feride\'nin sorusunun gecikmeli yankısı izin sayılmaz', async () => {
-  for (const echo of [-50, -40, -30]) {
-    for (const echoLag of [150, 300, 450]) {
+  for (const echo of [-50, -40, -30, -20]) {
+    for (const echoLag of [90, 150, 300, 450, 560, 640]) {
       await asked({ echo, echoLag, garble: true });
       await advance(8000);
       check(!sim.answers.length && users().length === 1, `${echo} dB, ${echoLag} ms: ${JSON.stringify([sim.answers, users()])}`);
@@ -584,14 +585,44 @@ await scenario('onay: Feride\'nin sorusunun gecikmeli yankısı izin sayılmaz',
     }
   }
 });
+await scenario('araya girme: Feride konuşurken söylenen kısa söz yankı sanılmaz', async () => {
+  const tale = 'Bir varmış bir yokmuş. Uzak bir ülkede küçük bir kız yaşarmış. Bir gün ormanda yaşlı bir adamla karşılaşmış.';
+  // Ses ayırma açıkken Feride, konuşanı tanıyana kadar kısık sesle sürdürür. `echo`: sesi mikrofona da geliyor.
+  for (const [onlyMe, echo] of [[false, 0], [true, 0], [false, -40], [true, -32]]) {
+    for (const at of [300, 900, 1700, 2600]) {
+      const where = `${onlyMe ? 'yalnız o' : 'herkes'}, yankı ${echo} dB, ${at} ms`;
+      for (const reply of ['yok gerek kalmadı', 'başka bir masal anlat', 'hayır onu istememiştim']) {
+        await open({ onlyMe, model: (t) => ({ say: /masal/i.test(t) ? tale : 'Tamam.' }) });
+        await say('bana bir masal anlat');
+        sim.echo = echo;
+        while (!sim.player.busy) await advance(FRAME);
+        await advance(at);
+        await say(reply, { db: -26 });
+        await advance(5000);
+        check(low(users().at(-1)).includes(reply.split(' ')[0]), `${where}, "${reply}": ${JSON.stringify(users())}`);
+      }
+      if (echo) continue; // iki ses karışınca "evet" net çıkmaz, soru yinelenir
+      await asked({ onlyMe });
+      await say('şimdi tam olarak bilemedim');
+      while (!sim.player.busy) await advance(FRAME);
+      await advance(at);
+      await say('evet izin veriyorum', { db: -26 });
+      await advance(2500);
+      check(allowed(), `${where}, izin: ${JSON.stringify(sim.answers)}`);
+      await advance(3000);
+    }
+  }
+});
 await scenario('yankı: sonu yanlış yazılan kendi sesi mesaj olmaz', async () => {
   for (const answer of ['Tamam, kapattım.', 'Alarmı sekize kuruyorum, olur mu?']) {
     for (const echo of [-46, -34]) {
-      await open({ echoLag: 350, garble: true, model: () => ({ say: answer }) });
-      await say('bana bir alarm kur');
-      sim.echo = echo;
-      await advance(9000);
-      check(users().length === 1, `${answer} ${echo} dB: ${JSON.stringify(users())}`);
+      for (const echoLag of [350, 450, 640]) {
+        await open({ echoLag, garble: true, model: () => ({ say: answer }) });
+        await say('bana bir alarm kur');
+        sim.echo = echo;
+        await advance(9000);
+        check(users().length === 1, `${answer} ${echo} dB, ${echoLag} ms: ${JSON.stringify(users())}`);
+      }
     }
   }
 });
@@ -947,6 +978,22 @@ await scenario('başkası: kullanıcı tanındıysa televizyon süzgeci duraklat
   await advance(64000);
   check(users().length === 1 && guard() === 'Yalnızca seni dinliyor', `${guard()} ${JSON.stringify(users())}`);
   check(skips().length >= 3, `televizyonun sözleri ekranda görünmeli: ${skips().length}`);
+});
+await scenario('başkası: biri konuştuktan sonra kullanıcının alçalan sesi susmuş sayılmaz', async () => {
+  // Cümlenin son sözcükleri çoğu zaman 6–10 dB alçalır; ötekinin sesi de kullanıcınınkinden bu kadar kısık olabilir.
+  for (const other of [-33, -36, -40]) {
+    for (const [gap, drop] of [[600, 6], [600, 9], [3000, 6], [20000, 9]]) {
+      await open({ onlyMe: true });
+      await say('bugün hava nasıl olacak acaba', { db: -28 });
+      await advance(8000);
+      await say('ben birazdan dışarı çıkıyorum haberin olsun', { who: 'anne', db: other });
+      await advance(gap);
+      const at = speak('masaüstündeki eski raporun', T, { db: -28 });
+      await advance(speak('son halini göster', at + 45, { db: -28 - drop }) - T);
+      await advance(6000);
+      check(low(users().at(-1)) === 'masaüstündeki eski raporun son halini göster.', `öteki ${other} dB, ${gap} ms önce, ${drop} dB alçalıyor: ${JSON.stringify(users())}`);
+    }
+  }
 });
 await scenario('başkası: televizyon açıkken soru anlaşılır, yanıt kesilmez', async () => {
   for (const db of [-50, -44, -38, -34, -31]) {

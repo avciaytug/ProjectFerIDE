@@ -40,7 +40,7 @@ export function open({ first = false } = {}) {
           'Feride, FerIDE\'yi bu cihazda kullanan kişinin sesini öğrenir ve canlı sohbette yalnızca onu dinler: televizyon, sokak sesi ya da '
           + 'odadaki başka biri mesaja dönüşmez.'),
         h('p', {}, 'Sessiz bir yerde, her zaman oturduğun uzaklıktan ve her zamanki sesinle ekrandaki kısa metni okuyacaksın (yaklaşık yarım dakika).'),
-        h('p', { class: 'muted small' }, 'Ses kaydı saklanmaz. Yalnızca sesinin sayısal izi bu cihazda durur: başka hesaplar açamaz, hiçbir yere gönderilmez; istediğin an '
+        h('p', { class: 'muted small' }, 'Ses kaydı saklanmaz. Yalnızca sesinin sayısal izi bu cihazda durur; başka kullanıcı hesapları onu açamaz, hiçbir yere gönderilmez. İstediğin an '
           + 'Ayarlar > Ses\'ten silebilirsin. FerIDE\'yi başka bir cihaza kuran kişi orada kendi sesini tanıtır.'),
         buttons(cancel(first ? 'Şimdi değil' : 'Vazgeç'), start));
       start.focus?.();

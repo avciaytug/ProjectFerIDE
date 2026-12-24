@@ -293,7 +293,7 @@ ikisinin de önüne geçer. Kullanılan klasör Ayarlar → Genel'de ve `feride 
 | `sessions/` | Sohbetler (JSONL) ve geri alma noktaları |
 | `memory.db` | Kalıcı hafıza |
 | `mcp_config.json` | MCP sunucuları |
-| `voice_print.bin` | Sesinizin izi (tanıttıysanız; ses kaydı içermez, başka hesaplar açamaz) |
+| `voice_print.bin` | Sesinizin izi (tanıttıysanız; ses kaydı içermez, başka kullanıcı hesapları açamaz) |
 | `schedules.json` | Zamanlanmış görevler |
 | `telegram.json` | Telegram bağlantı durumu (bot anahtarı burada değil, şifreli saklanır) |
 | `browser/webview/` | FerIDE'nin içindeki tarayıcının oturumları ve çerezleri (Windows) |
