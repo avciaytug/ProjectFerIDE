@@ -77,7 +77,7 @@ export function open({ first = false } = {}) {
         bar.style.width = `${Math.min(100, (r.spoken / ENOUGH_MS) * 100)}%`;
         end.disabled = r.spoken < LEAST_MS;
         const mid = r.levels.slice(-100).sort((a, b) => a - b)[Math.min(50, r.levels.length >> 1)];
-        hint.textContent = r.quiet > 4000 && !r.spoken ? 'Seni duyamıyorum. Mikrofonun açık ve doğru mikrofonun seçili olduğuna bak.'
+        hint.textContent = !r.spoken ? (r.quiet > 4000 ? 'Seni duyamıyorum. Mikrofonun açık ve doğru mikrofonun seçili olduğuna bak.' : 'Mikrofon açık, okumaya başlayabilirsin.')
           : mid < -52 ? 'Sesin çok kısık geliyor; biraz yaklaş ya da daha yüksek sesle oku.'
             : r.spoken < ENOUGH_MS ? 'Seni duyuyorum, okumayı sürdür…' : 'Bu kadarı yeterli; metni bitirebilirsin.';
         if ((r.spoken >= ENOUGH_MS && r.quiet >= PAUSE_MS) || r.ms >= LIMIT_MS) finish();
