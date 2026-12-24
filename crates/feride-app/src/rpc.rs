@@ -853,7 +853,7 @@ fn b64(s: &str) -> Result<Vec<u8>> {
 
 /// Kayıttaki sözü kim söyledi (bkz. `speaker`)? "Yalnızca beni dinle" kapalıysa ya da ses tanıtılmadıysa `None`.
 async fn who_speaks(core: &Arc<feride_core::Core>, audio: &str) -> Option<feride_core::speaker::Who> {
-    if !core.settings().voice.only_me || !core.speaker.enrolled() {
+    if !feride_core::speaker::AVAILABLE || !core.settings().voice.only_me || !core.speaker.enrolled() {
         return None;
     }
     let (c, wav) = (Arc::clone(core), b64(audio));

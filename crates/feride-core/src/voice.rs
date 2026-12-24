@@ -45,8 +45,9 @@ const SHORT_SECS: f64 = 1.8;
 
 /// [BLANK_AUDIO], (müzik) gibi işaretler.
 static SOUND_TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\[[^\]]*\]|\([^)]*müzik[^)]*\)").unwrap());
-/// "Bugün günlerden ne?" ile "bugün günlerde anne" aynı duyulur; Whisper ikincisini yazıyor.
-static DAY_QUESTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(günlerde) anne\b[.?!]*").unwrap());
+/// "Bugün günlerden ne?" ile "bugün günlerde anne" aynı duyulur; Whisper ikincisini yazıyor. Yalnızca cümle sonunda: "o günlerde
+/// anne babalar" gerçek sözdür.
+static DAY_QUESTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(günlerde) anne([.?!…]+|$)").unwrap());
 /// Whisper'ın gürültüde ve sessizlikte uydurduğu cümleler (video altyazılarından öğrenmiş); klavye sesi ya da kapı vuruşu çoğu
 /// kez "İzlediğiniz için teşekkür ederim." oluyor. Küçük harfe çevrilmiş, aksansız ve noktalamasız **bütün** cümleyle
 /// karşılaştırılır: "sonuna izlediğiniz için teşekkürler yaz" ya da "videoya altyazı ekle" gerçek sözdür, dokunulmaz.
@@ -1610,7 +1611,9 @@ mod tests {
         assert_eq!(clean_transcript("Tamam. (müzik)"), "Tamam.");
         assert_eq!(clean_transcript("Bugün günlerde anne."), "Bugün günlerden ne?");
         assert_eq!(clean_transcript("Günlerde anne? Saat kaç?"), "Günlerden ne? Saat kaç?");
-        assert_eq!(clean_transcript("O günlerde annemle kalıyordum."), "O günlerde annemle kalıyordum.");
+        for t in ["O günlerde annemle kalıyordum.", "O günlerde anne babalar masal anlatırdı.", "Zor günlerde anne, baba hep yanımdaydı."] {
+            assert_eq!(clean_transcript(t), t);
+        }
         // Gürültüde uydurulan cümleler (büyük "İ" ile başlar); gerçek sözün ardına eklenmişse yalnızca o atılır.
         for t in [
             "İzlediğiniz için teşekkür ederim.",
