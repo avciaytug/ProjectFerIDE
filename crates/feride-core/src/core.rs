@@ -208,6 +208,11 @@ impl Core {
         let to_start = to_start.filter(|_| s.provider.kind == "local");
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            // llama.cpp eksikse ya da açılmıyorsa önce kendi kendine onarılır (yalnızca yerel model kullanılıyorsa).
+            let st = me.settings();
+            if st.provider.kind == "local" {
+                me.deps.self_heal(&st).await;
+            }
             // Diskte daha yeni bir llama.cpp derlemesi varsa model başlatılmadan önce ona geçilir.
             me.deps.adopt_newest_llama().await;
             if let Some(m) = to_start {

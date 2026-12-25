@@ -248,6 +248,7 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             json!({
                 "deps": core.deps.check(&s),
                 "state": core.deps.state(),
+                "busy": core.deps.installing(),
                 "smart_app_control": feride_core::winsec::smart_app_control(),
                 "sac_blocked": feride_core::winsec::engine_blocked(),
                 "sac_help": feride_core::winsec::SAC_HELP,
@@ -260,14 +261,7 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             tokio::spawn(async move {
                 let s = c.settings();
                 let results = c.deps.install_selected(&s, &ids, force).await;
-                let list: Vec<Value> = results
-                    .into_iter()
-                    .map(|(id, r)| match r {
-                        Ok(m) => json!({"id": id, "ok": true, "message": m}),
-                        Err(e) => json!({"id": id, "ok": false, "message": e}),
-                    })
-                    .collect();
-                c.events.emit("setup.finished", json!({"results": list}));
+                c.events.emit("setup.finished", json!({"results": feride_core::deps::results_json(&results)}));
             });
             json!({"started": true})
         }

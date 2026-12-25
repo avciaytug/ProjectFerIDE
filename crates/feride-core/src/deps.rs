@@ -67,6 +67,9 @@ pub struct SetupState {
     pub resources_version: Option<String>,
     /// Güncelleme için yeniden başlatılırken yüklü olan model: yeni sürüm açılınca yeniden yüklenir.
     pub resume_model: Option<PathBuf>,
+    /// llama.cpp kurulamadı ve hemen yeniden denemek işe yaramaz (ağ hatası değil): (FerIDE sürümü, zaman). Kendi kendine onarım aynı
+    /// sürümle bir gün geçmeden yeniden denemez; elle kurulum her zaman denenir.
+    pub llama_failed: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -89,6 +92,33 @@ pub struct Deps {
     http: reqwest::Client,
     state: Mutex<SetupState>,
     busy: tokio::sync::Mutex<()>,
+    /// Bir kurulum dizisi (elle ya da kendi kendine onarım) sürüyor; ikincisi bekler ve durumu yeniden denetler.
+    batch: tokio::sync::Mutex<()>,
+    github_api: String,
+}
+
+/// llama-server indirildi ama çalıştırılamadı.
+#[derive(Debug)]
+struct LaunchError {
+    code: Option<i32>,
+    /// Windows ilkesi engelledi: başka derleme ya da kitaplık denemek işe yaramaz.
+    blocked: bool,
+    message: String,
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+impl LaunchError {
+    /// Eksik, eski ya da bozuk Visual C++ çalışma zamanının verdiği kodlar: DLL yok, giriş noktası yok, açılışta çökme.
+    fn runtime_suspect(&self) -> bool {
+        !self.blocked && matches!(self.code.map(|c| c as u32), Some(0xC000_0135 | 0xC000_0139 | 0xC000_0005))
+    }
 }
 
 pub fn exe(name: &str) -> String {
@@ -97,6 +127,28 @@ pub fn exe(name: &str) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Kopan bağlantılarda yeniden denemeden önceki beklemeler.
+#[cfg(not(test))]
+const RETRY_WAITS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(8), Duration::from_secs(20)];
+#[cfg(test)]
+const RETRY_WAITS: [Duration; 3] = [Duration::from_millis(5); 3];
+
+#[derive(Debug)]
+struct Stalled;
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("indirme 2 dakikadır ilerlemiyor")
+    }
+}
+
+impl std::error::Error for Stalled {}
+
+/// Yeniden denemekle geçebilecek ağ hatası mı? (Bağlantı kopması, sunucu hatası, 408/429; 404 gibi yanıtlar değil.)
+fn transient(e: &reqwest::Error) -> bool {
+    e.status().is_none_or(|s| s.is_server_error() || matches!(s.as_u16(), 408 | 429))
 }
 
 /// Windows ROCm derlemeleri: AMD Lemonade projesi (GPU ailesine özel, hipBLAS/rocBLAS dahil).
@@ -242,7 +294,15 @@ impl Deps {
             .connect_timeout(Duration::from_secs(20))
             .build()
             .unwrap();
-        Self { paths, events, http, state: Mutex::new(state), busy: tokio::sync::Mutex::new(()) }
+        Self {
+            paths,
+            events,
+            http,
+            state: Mutex::new(state),
+            busy: tokio::sync::Mutex::new(()),
+            batch: tokio::sync::Mutex::new(()),
+            github_api: "https://api.github.com".into(),
+        }
     }
 
     pub fn state(&self) -> SetupState {
@@ -448,35 +508,61 @@ impl Deps {
         v
     }
 
-    async fn latest_llama_release(&self) -> anyhow::Result<Release> {
+    /// GitHub API isteği; geçici ağ hatalarında yeniden denenir.
+    async fn github<T: serde::de::DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
+        let url = format!("{}/repos/{path}", self.github_api);
+        let mut wait = RETRY_WAITS.iter();
+        loop {
+            let r = async { self.http.get(&url).send().await?.error_for_status()?.json::<T>().await }.await;
+            match (r, wait.next()) {
+                (Ok(v), _) => return Ok(v),
+                (Err(e), Some(w)) if transient(&e) => {
+                    tracing::warn!("GitHub'a ulaşılamadı, yeniden denenecek: {e}");
+                    tokio::time::sleep(*w).await;
+                }
+                (Err(e), _) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Denenecek llama.cpp derlemeleri: en yenisi ve (o çalışmazsa) listedeki en eskisi, yaklaşık bir gün öncesi.
+    async fn llama_releases(&self) -> anyhow::Result<Vec<Release>> {
         // Not: llama.cpp derlemeleri "ön sürüm" olarak yayınlanıyor; /releases/latest artık
-        // derleme döndürmüyor. Listeyi alıp varlıkları olan ilk "bNNNN" etiketini seçiyoruz.
-        let list: Vec<Release> = self
-            .http
-            .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        list.into_iter()
-            .find(|r| r.tag_name.starts_with('b') && r.assets.iter().any(|a| a.name.contains("-bin-")))
-            .ok_or_else(|| anyhow::anyhow!("llama.cpp sürümü bulunamadı"))
+        // derleme döndürmüyor. Listeyi alıp varlıkları olan "bNNNN" etiketlerini seçiyoruz.
+        let mut list: Vec<Release> = self.github("ggml-org/llama.cpp/releases?per_page=10").await?;
+        list.retain(|r| r.tag_name.starts_with('b') && r.assets.iter().any(|a| a.name.contains("-bin-")));
+        if list.is_empty() {
+            anyhow::bail!("llama.cpp sürümü bulunamadı");
+        }
+        if list.len() > 2 {
+            list.drain(1..list.len() - 1);
+        }
+        Ok(list)
     }
 
     async fn github_latest(&self, repo: &str) -> anyhow::Result<Release> {
-        Ok(self
-            .http
-            .get(format!("https://api.github.com/repos/{repo}/releases/latest"))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        self.github(&format!("{repo}/releases/latest")).await
     }
 
-    /// Dosyayı ilerleme bildirerek indirir.
+    /// Dosyayı ilerleme bildirerek indirir; bağlantı koparsa yeniden dener.
     pub async fn download(&self, id: &str, url: &str, dest: &Path, label: &str) -> anyhow::Result<()> {
+        let mut wait = RETRY_WAITS.iter();
+        loop {
+            let Err(e) = self.download_once(id, url, dest, label).await else { return Ok(()) };
+            // Disk dolu, 404 gibi hatalar yeniden denemekle düzelmez.
+            let retry = e.downcast_ref::<reqwest::Error>().is_some_and(transient) || e.is::<Stalled>();
+            match wait.next().filter(|_| retry) {
+                Some(w) => {
+                    tracing::warn!("{label} indirilemedi, yeniden denenecek: {e}");
+                    self.progress(id, &format!("{label}: bağlantı koptu, yeniden deneniyor"), 0, 0);
+                    tokio::time::sleep(*w).await;
+                }
+                None => return Err(e),
+            }
+        }
+    }
+
+    async fn download_once(&self, id: &str, url: &str, dest: &Path, label: &str) -> anyhow::Result<()> {
         use futures::StreamExt;
         use tokio::io::AsyncWriteExt;
         if let Some(p) = dest.parent() {
@@ -491,7 +577,7 @@ impl Deps {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = tokio::time::timeout(Duration::from_secs(120), stream.next())
             .await
-            .map_err(|_| anyhow::anyhow!("indirme 2 dakikadır ilerlemiyor"))?
+            .map_err(|_| Stalled)?
         {
             let chunk = chunk?;
             f.write_all(&chunk).await?;
@@ -538,6 +624,19 @@ impl Deps {
     /// `force`: istenen bileşenler kurulu olsa da yeniden kurulur ("Kur / güncelle" düğmesi; yoksa kurulu llama.cpp
     /// atlanır ve seçilen derleme hiç kurulmazdı).
     pub async fn install_selected(&self, settings: &Settings, ids: &[String], force: bool) -> Vec<(String, Result<String, String>)> {
+        let r = self.install_batch(settings, ids, force).await;
+        self.update_state(|s| s.first_run_done = true);
+        r
+    }
+
+    /// Şu anda bir kurulum dizisi sürüyor mu?
+    pub fn installing(&self) -> bool {
+        self.batch.try_lock().is_err()
+    }
+
+    async fn install_batch(&self, settings: &Settings, ids: &[String], force: bool) -> Vec<(String, Result<String, String>)> {
+        // Durum kilitten sonra denetlenir: bekleyen ikinci istek, birincinin kurduklarını yeniden kurmaz.
+        let _g = self.batch.lock().await;
         let status = self.check(settings);
         let wanted = |d: &DepStatus| ids.is_empty() && d.required || ids.contains(&d.id);
         let mut results = vec![];
@@ -570,8 +669,73 @@ impl Deps {
         if !admin_ids.is_empty() && !admin_first {
             results.push(("admin".to_string(), self.install_admin(&admin_ids).await));
         }
-        self.update_state(|s| s.first_run_done = true);
         results
+    }
+
+    /// Kendi kendine onarım (açılışta, model başlatılmadan önce): modelleri çalıştıran llama.cpp eksikse ya da
+    /// açılmıyorsa kullanıcı bir şey yapmadan kurar; gerekiyorsa önce Visual C++ çalışma zamanını yeniler. Yönetici izni
+    /// daha önce reddedildiyse yeniden sormaz. Kullanıcının kendi llama-server'ına dokunmaz.
+    pub async fn self_heal(&self, settings: &Settings) {
+        // İnternet henüz yoksa (bilgisayar yeni açıldı) birkaç dakika içinde yeniden denenir.
+        for wait in [0, 60, 300] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            if self.heal_once(settings).await {
+                return;
+            }
+        }
+    }
+
+    /// `true`: yapılacak bir şey kalmadı (sağlam, onarıldı ya da yeniden denemek işe yaramaz).
+    async fn heal_once(&self, settings: &Settings) -> bool {
+        if crate::winsec::engine_blocked() || self.installing() {
+            return true;
+        }
+        let server = find_llama_server(&self.paths, settings);
+        let broken = match &server {
+            None => None,
+            Some(p) if !p.starts_with(self.paths.llama_root()) => return true,
+            Some(p) => {
+                let mut r = self.try_llama_server(p).await;
+                if r.is_err() {
+                    // Virüs taraması ya da açılıştaki yoğunluk geçici olabilir; sağlam kurulumu boşuna yenileme.
+                    tokio::time::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 5 })).await;
+                    r = self.try_llama_server(p).await;
+                }
+                match r {
+                    Ok(()) => return true,
+                    Err(e) if e.blocked => return true,
+                    Err(e) => Some(e),
+                }
+            }
+        };
+        let st = self.state();
+        if recently_failed(&st, chrono::Utc::now()) {
+            return true;
+        }
+        let need_vc = !vcruntime_installed();
+        if need_vc && st.admin_declined_at.is_some() {
+            return true;
+        }
+        tracing::warn!(
+            "kendi kendine onarım: llama.cpp {}",
+            broken.as_ref().map_or("kurulu değil".to_string(), |e| format!("çalışmıyor ({e})"))
+        );
+        self.events.emit("setup.auto", json!({}));
+        let mut results = vec![];
+        // Çalışan bir derleme çöküyorsa ve kitaplık eskimişse yalnızca kitaplığı yenilemek yeter.
+        let mut fixed = false;
+        if let (Some(p), true) = (&server, need_vc) {
+            results = self.install_batch(settings, &["vcredist".to_string()], false).await;
+            fixed = self.try_llama_server(p).await.is_ok();
+        }
+        if !fixed && (!need_vc || server.is_none() || vcruntime_installed()) {
+            results.extend(self.install_batch(settings, &["llama".to_string()], broken.is_some()).await);
+        }
+        let ok = results.iter().all(|(_, r)| r.is_ok());
+        self.events.emit("setup.finished", json!({"auto": true, "results": results_json(&results)}));
+        // İndirilip çalıştırılamadıysa ya da izin verilmediyse hemen yeniden denemek aynı sonucu verir.
+        let st = self.state();
+        ok || recently_failed(&st, chrono::Utc::now()) || !vcruntime_installed()
     }
 
     async fn install_admin(&self, ids: &[String]) -> Result<String, String> {
@@ -705,6 +869,20 @@ impl Deps {
     }
 
     async fn install_llama(&self, backend_pref: &str) -> anyhow::Result<String> {
+        let r = self.install_llama_repairing(backend_pref).await;
+        // Ağ hatası ve bekleyen Visual C++ kurulumu (yeniden başlatma, izin) kendiliğinden geçebilir; ötekiler
+        // (açılmıyor, GPU'yu görmüyor, disk dolu) hemen yeniden indirmekle düzelmez.
+        let failed = matches!(&r, Err(e) if !e.is::<reqwest::Error>() && !e.is::<Stalled>()) && vcruntime_installed();
+        if r.is_ok() || failed {
+            self.update_state(|s| {
+                s.llama_failed = failed.then(|| (env!("CARGO_PKG_VERSION").to_string(), chrono::Utc::now().to_rfc3339()))
+            });
+        }
+        r
+    }
+
+    /// Yeni derleme bu bilgisayarda açılmazsa bir öncekini dener.
+    async fn install_llama_repairing(&self, backend_pref: &str) -> anyhow::Result<String> {
         let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
         let backend = match backend_pref {
             "auto" | "" => {
@@ -730,7 +908,8 @@ impl Deps {
         // Windows'ta llama.cpp'nin kendi ROCm paketi hipBLAS/rocBLAS kitaplıklarını içermiyor (AMD HIP SDK ister) ve GPU'yu
         // görmüyor; AMD'nin Lemonade projesinin GPU ailesine özel, kitaplıkları içeren ve donanımda doğrulanmış
         // derlemesi kullanılır.
-        let (tag, assets, checksums, label) = if os == "windows" && is_hip {
+        let mut builds = vec![];
+        if os == "windows" && is_hip {
             let family = self.rocm_family_here().await?;
             let rel = self.github_latest(LEMONADE_ROCM_REPO).await?;
             let want = format!("-windows-rocm-{}-x64.zip", family.to_lowercase());
@@ -745,16 +924,32 @@ impl Deps {
                 None => anyhow::bail!("Lemonade sürümünde checksums.txt yok; doğrulanamayan derleme kurulmaz."),
             };
             let label = format!("{} (ROCm, Lemonade {family})", rel.tag_name);
-            (rel.tag_name, vec![a], Some(sums), label)
+            builds.push(LlamaBuild { tag: rel.tag_name, assets: vec![a], checksums: Some(sums), label });
         } else {
-            let rel = self.latest_llama_release().await?;
-            let assets = pick_llama_assets(&rel.assets, os, std::env::consts::ARCH, &backend);
-            let label = format!("{} ({backend})", rel.tag_name);
-            (rel.tag_name, assets, None, label)
-        };
-        if assets.is_empty() {
-            anyhow::bail!("Bu platform için llama.cpp derlemesi bulunamadı ({os}, {backend}).");
+            for rel in self.llama_releases().await? {
+                let assets = pick_llama_assets(&rel.assets, os, std::env::consts::ARCH, &backend);
+                let label = format!("{} ({backend})", rel.tag_name);
+                if !assets.is_empty() {
+                    builds.push(LlamaBuild { tag: rel.tag_name, assets, checksums: None, label });
+                }
+            }
         }
+        let mut last = anyhow::anyhow!("Bu platform için llama.cpp derlemesi bulunamadı ({os}, {backend}).");
+        for b in builds {
+            let label = b.label.clone();
+            match self.install_llama_build(b, &backend, require_gpu, is_hip).await {
+                Err(e) if e.downcast_ref::<LaunchError>().is_some_and(|l| !l.blocked) => {
+                    tracing::warn!("llama.cpp {label} çalışmadı: {e}");
+                    last = e;
+                }
+                r => return r,
+            }
+        }
+        Err(last)
+    }
+
+    async fn install_llama_build(&self, build: LlamaBuild, backend: &str, require_gpu: bool, is_hip: bool) -> anyhow::Result<String> {
+        let LlamaBuild { tag, assets, checksums, label } = build;
         let dir_name = format!("{tag}-{backend}");
         let root = self.paths.llama_root();
         let target = root.join(&dir_name);
@@ -808,9 +1003,18 @@ impl Deps {
         }
         // Çalışıyor mu?
         self.progress("llama", "llama-server deneniyor", 0, 0);
-        if let Err(e) = self.try_llama_server(&server).await {
+        let mut launched = self.try_llama_server(&server).await;
+        // Sürümü yeterli görünse de kitaplık bozuk ya da bu derleme için eski olabilir: en yenisini kurup yeniden dene.
+        if cfg!(windows) && self.state().admin_declined_at.is_none() && matches!(&launched, Err(e) if e.runtime_suspect()) {
+            tracing::warn!("llama-server açılmadı; Visual C++ çalışma zamanı yenileniyor");
+            match self.run_admin_batch(&["vcredist".to_string()]).await {
+                Ok(_) => launched = self.try_llama_server(&server).await,
+                Err(e) => tracing::warn!("Visual C++ çalışma zamanı yenilenemedi: {e}"),
+            }
+        }
+        if let Err(e) = launched {
             let _ = tokio::fs::remove_dir_all(&staging).await;
-            return Err(e);
+            return Err(e.into());
         }
         if require_gpu {
             self.progress("llama", "GPU denetleniyor", 0, 0);
@@ -836,28 +1040,32 @@ impl Deps {
         crate::util::write_atomic(&root.join("current.txt"), current.to_string_lossy().as_bytes())?;
         self.update_state(|s| {
             s.llama_tag = Some(label.clone());
-            s.llama_backend = Some(backend.clone());
+            s.llama_backend = Some(backend.to_string());
         });
         self.cleanup_old_llama(&dir_name);
         Ok(format!("llama.cpp {label} kuruldu."))
     }
 
     /// Yeni açılmış llama-server çalışıyor mu? Çalışmıyorsa nedenini söyler.
-    async fn try_llama_server(&self, server: &Path) -> anyhow::Result<()> {
+    async fn try_llama_server(&self, server: &Path) -> Result<(), LaunchError> {
+        let fail = |code, message: String| Err(LaunchError { code, blocked: false, message });
+        let blocked = |code| Err(LaunchError { code, blocked: true, message: crate::winsec::SAC_HELP.to_string() });
         let mut cmd = crate::proc::command(&self.paths, &server.to_string_lossy(), &["--version".to_string()]);
         // Süre uzun: virüs tarayıcısı yeni dosyaları ilk açılışta tarar.
         match crate::proc::run_capture(&mut cmd, Duration::from_secs(120)).await {
             Ok((Some(0), ..)) => Ok(()),
-            Ok((_, _, _, true)) => anyhow::bail!("llama-server iki dakikada yanıt vermedi; virüs programı engelliyor olabilir. Yeniden deneyin."),
+            Ok((_, _, _, true)) => {
+                fail(None, "llama-server iki dakikada yanıt vermedi; virüs programı engelliyor olabilir. Yeniden deneyin.".into())
+            }
             Ok((code, out, err, _)) => {
                 let all = format!("{out}\n{err}");
                 if crate::winsec::note_engine_result(code, &all) {
-                    anyhow::bail!(crate::winsec::SAC_HELP);
+                    return blocked(code);
                 }
-                anyhow::bail!(launch_failure(code, &all))
+                fail(code, launch_failure(code, &all))
             }
-            Err(e) if crate::winsec::is_policy_block(&e) => anyhow::bail!(crate::winsec::SAC_HELP),
-            Err(e) => anyhow::bail!("llama-server başlatılamadı: {e}"),
+            Err(e) if crate::winsec::is_policy_block(&e) => blocked(None),
+            Err(e) => fail(None, format!("llama-server başlatılamadı: {e}")),
         }
     }
 
@@ -1243,12 +1451,13 @@ impl Deps {
         let mut args: Vec<String> = vec!["admin-setup".into()];
         if ids.iter().any(|i| i == "vcredist") {
             let f = self.paths.cache().join("vc_redist.x64.exe");
-            let url = if std::env::consts::ARCH == "aarch64" {
-                "https://aka.ms/vs/17/release/vc_redist.arm64.exe"
-            } else {
-                "https://aka.ms/vs/17/release/vc_redist.x64.exe"
-            };
-            self.download("admin", url, &f, "Visual C++ çalışma zamanı").await?;
+            let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x64" };
+            // Microsoft'un "en yeni" bağlantısı; ulaşılamazsa Visual Studio 2022'nin bağlantısı.
+            let newest = format!("https://aka.ms/vc14/vc_redist.{arch}.exe");
+            if self.download("admin", &newest, &f, "Visual C++ çalışma zamanı").await.is_err() {
+                let vs2022 = format!("https://aka.ms/vs/17/release/vc_redist.{arch}.exe");
+                self.download("admin", &vs2022, &f, "Visual C++ çalışma zamanı").await?;
+            }
             args.extend(["--vcredist".into(), quote(&f)]);
         }
         if ids.iter().any(|i| i == "longpaths") {
@@ -1268,6 +1477,7 @@ impl Deps {
         let out = std::fs::read_to_string(&result).unwrap_or_default();
         let _ = std::fs::remove_file(&result);
         let _ = std::fs::remove_file(self.paths.cache().join("vc_redist.x64.exe"));
+        self.update_state(|s| s.admin_declined_at = None);
         let vc_failed = ids.iter().any(|i| i == "vcredist") && !vcruntime_installed();
         self.update_state(|s| {
             for i in ids.iter().filter(|i| !(vc_failed && *i == "vcredist")) {
@@ -1510,6 +1720,32 @@ fn pe_file_version(b: &[u8]) -> Option<(u16, u16)> {
     Some(((ms >> 16) as u16, ms as u16))
 }
 
+struct LlamaBuild {
+    tag: String,
+    assets: Vec<Asset>,
+    checksums: Option<String>,
+    label: String,
+}
+
+/// Bu FerIDE sürümü llama.cpp'yi son bir günde kuramadı mı (ağ hatası dışında)?
+fn recently_failed(st: &SetupState, now: chrono::DateTime<chrono::Utc>) -> bool {
+    st.llama_failed.as_ref().is_some_and(|(ver, at)| {
+        ver == env!("CARGO_PKG_VERSION")
+            && chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| now.signed_duration_since(t) < chrono::Duration::days(1))
+    })
+}
+
+/// Kurulum sonuçlarının arayüze giden biçimi.
+pub fn results_json(results: &[(String, Result<String, String>)]) -> Vec<serde_json::Value> {
+    results
+        .iter()
+        .map(|(id, r)| match r {
+            Ok(m) => json!({"id": id, "ok": true, "message": m}),
+            Err(e) => json!({"id": id, "ok": false, "message": e}),
+        })
+        .collect()
+}
+
 /// Yönetici adımı öteki kurulumlardan önce mi yapılmalı? Visual C++ çalışma zamanı llama.cpp'den önce gerekir; yoksa
 /// yönetici onayı sonda istenir.
 fn admin_first(admin_ids: &[String]) -> bool {
@@ -1578,6 +1814,127 @@ mod tests {
             let (a, b) = pe_file_version(&std::fs::read(p).unwrap()).unwrap();
             assert_eq!(format!("{a}.{b}"), want, "{p}");
         }
+    }
+
+    /// Sahte GitHub: `releases` listesi ve arşivler. `drop_first`: ilk istekte bağlantıyı yanıtsız kapatır.
+    #[cfg(target_os = "linux")]
+    async fn fake_github(scripts: &[(&str, &str)], drop_first: bool) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let mut files = std::collections::HashMap::new();
+        let mut rels = vec![];
+        for (tag, script) in scripts {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(vec![], flate2::Compression::fast()));
+            let mut h = tar::Header::new_gnu();
+            h.set_size(script.len() as u64);
+            h.set_mode(0o755);
+            tar.append_data(&mut h, "build/llama-server", script.as_bytes()).unwrap();
+            let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x64" };
+            let name = format!("llama-{tag}-bin-ubuntu-vulkan-{arch}.tar.gz");
+            files.insert(format!("/{name}"), tar.into_inner().unwrap().finish().unwrap());
+            rels.push(json!({"tag_name": tag, "assets": [{"name": name, "size": 1, "browser_download_url": format!("{base}/{name}")}]}));
+        }
+        let list = serde_json::to_vec(&rels).unwrap();
+        let log = std::sync::Arc::new(Mutex::new(vec![]));
+        let seen = log.clone();
+        tokio::spawn(async move {
+            let mut first = drop_first;
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut b = vec![0u8; 8192];
+                let n = c.read(&mut b).await.unwrap_or(0);
+                if std::mem::take(&mut first) {
+                    continue;
+                }
+                let path = String::from_utf8_lossy(&b[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let body = if path.starts_with("/repos/") { Some(&list) } else { files.get(&path) };
+                let (status, body) = body.map_or(("404 Not Found", &[][..]), |b| ("200 OK", &b[..]));
+                let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = c.write_all(head.as_bytes()).await;
+                let _ = c.write_all(body).await;
+            }
+        });
+        (base, log)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn heal_setup(base: String) -> (tempfile::TempDir, Deps, Settings) {
+        let d = tempfile::tempdir().unwrap();
+        let mut deps = Deps::new(Paths::with_data_dir(d.path().to_path_buf()), EventBus::new());
+        deps.github_api = base;
+        deps.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        (d, deps, Settings::default())
+    }
+
+    #[cfg(target_os = "linux")]
+    const GOOD: &str = "#!/bin/sh\necho version: 1\n";
+    #[cfg(target_os = "linux")]
+    const BAD: &str = "#!/bin/sh\nexit 9\n";
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn heals_missing_then_broken_llama() {
+        // İlk bağlantı kopuyor, en yeni derleme çalışmıyor: onarım yeniden dener ve eski derlemeye geçer.
+        let (base, log) = fake_github(&[("b30", BAD), ("b29", BAD), ("b20", GOOD)], true).await;
+        let (_d, deps, s) = heal_setup(base);
+        assert!(deps.heal_once(&s).await);
+        let server = find_llama_server(&deps.paths, &s).unwrap();
+        assert!(server.starts_with(deps.paths.llama_root().join("b20-vulkan")), "{server:?}");
+        assert!(deps.state().llama_failed.is_none() && !deps.state().first_run_done);
+
+        // Sağlamken hiçbir şey indirmez.
+        let n = log.lock().unwrap().len();
+        assert!(deps.heal_once(&s).await);
+        assert_eq!(log.lock().unwrap().len(), n);
+
+        // Kurulu sunucu bozulursa yeniden kurulur.
+        std::fs::write(&server, BAD).unwrap();
+        assert!(deps.heal_once(&s).await);
+        assert!(deps.try_llama_server(&find_llama_server(&deps.paths, &s).unwrap()).await.is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn heal_gives_up_when_nothing_runs() {
+        let (base, log) = fake_github(&[("b30", BAD), ("b20", BAD)], false).await;
+        let (_d, deps, s) = heal_setup(base);
+        assert!(deps.heal_once(&s).await);
+        assert!(find_llama_server(&deps.paths, &s).is_none_or(|p| !p.starts_with(deps.paths.llama_root())));
+        assert!(deps.state().llama_failed.is_some());
+        // Aynı gün, aynı sürümle yeniden indirmez.
+        let n = log.lock().unwrap().len();
+        assert!(deps.heal_once(&s).await);
+        assert_eq!(log.lock().unwrap().len(), n);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn heal_retries_later_when_offline() {
+        let (_d, deps, s) = heal_setup("http://127.0.0.1:1".into());
+        assert!(!deps.heal_once(&s).await);
+        assert!(deps.state().llama_failed.is_none());
+    }
+
+    #[test]
+    fn heal_failure_expires() {
+        let now = chrono::Utc::now();
+        let st = |v: &str, h: i64| SetupState {
+            llama_failed: Some((v.into(), (now - chrono::Duration::hours(h)).to_rfc3339())),
+            ..Default::default()
+        };
+        let v = env!("CARGO_PKG_VERSION");
+        assert!(recently_failed(&st(v, 1), now));
+        assert!(!recently_failed(&st(v, 25), now));
+        assert!(!recently_failed(&st("0.0.1", 1), now));
+        assert!(!recently_failed(&SetupState::default(), now));
+    }
+
+    #[test]
+    fn runtime_codes_trigger_repair() {
+        let e = |code: u32, blocked| LaunchError { code: Some(code as i32), blocked, message: String::new() };
+        assert!(e(0xC000_0135, false).runtime_suspect() && e(0xC000_0005, false).runtime_suspect());
+        assert!(!e(1, false).runtime_suspect() && !e(0xC000_0135, true).runtime_suspect());
     }
 
     #[test]

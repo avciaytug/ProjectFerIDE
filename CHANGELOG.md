@@ -1,6 +1,17 @@
 # Sürüm notları
 
-## v5.4.39 beta — llama.cpp kurulumu eski Visual C++ yüzünden yarıda kalmıyor
+## v5.4.39 beta — FerIDE eksik ya da bozuk llama.cpp'yi kendisi onarıyor
+
+**Kendi kendine onarım**
+
+- FerIDE her açılışta llama.cpp'nin gerçekten çalıştığını denetliyor. Eksikse ya da açılmıyorsa siz bir şey yapmadan
+  kuruyor. Windows'un istediği tek şey, Visual C++ gerekiyorsa bir yönetici onayı; reddederseniz açılışta yeniden sorulmaz.
+- llama.cpp kurulduktan sonra açılmazsa Visual C++ çalışma zamanı en yeni sürüme yükseltilip yeniden deneniyor; yine
+  açılmazsa bir gün kadar eski llama.cpp derlemesi deneniyor.
+- Bağlantı koparsa indirme kendiliğinden yeniden başlıyor. İnternet yoksa onarım birkaç dakika içinde yeniden deneniyor.
+- Kendi seçtiğiniz llama-server'a dokunulmuyor. Akıllı Uygulama Denetimi engelliyorsa FerIDE onu kapatamaz; nedenini söyler.
+
+**llama.cpp kurulumu**
 
 - **llama.cpp kurulamıyordu ("Arşiv açılıyor" yazısında kalıyordu):** güncel llama.cpp, Visual C++ çalışma zamanının
   14.40'tan eski sürümleriyle açılır açılmaz çöküyor. FerIDE bu kitaplıkların yalnızca var olup olmadığına bakıyor, eski

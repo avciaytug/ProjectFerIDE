@@ -20,6 +20,8 @@ export function open(isFirstRun = false) {
     subscribed = true;
     S.rpc.on('setup.progress', (p) => { progress.set(p.id, p); if (el?.isConnected) renderProgress(); });
     S.rpc.on('setup.done', () => load());
+    // FerIDE eksik ya da bozuk bir bileşeni kendisi onarmaya başladı.
+    S.rpc.on('setup.auto', () => { busy = true; results = null; render(); });
     S.rpc.on('setup.finished', async (r) => {
       busy = false;
       results = r.results;
@@ -37,6 +39,7 @@ async function load() {
     const r = await S.rpc.call('setup.status');
     deps = r.deps;
     state = r.state;
+    busy = r.busy;
     // Akıllı Uygulama Denetimi'nin açık olması tek başına sorun değil (çoğu bileşen itibarıyla çalışır); uyarı yalnızca
     // Windows bir bileşeni gerçekten engellediğinde gösterilir.
     sac = r.smart_app_control === 1 && r.sac_blocked ? r.sac_help : null;
