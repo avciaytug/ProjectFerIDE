@@ -132,7 +132,7 @@ Claude Code ──stdio (satır başına JSON-RPC, MCP)──► feride mcp  (k�
 
 1. `deps` modülü eksikleri listeler: llama.cpp (gerekli), Git/bash, uv + Python ortamı (belge/ses), Node.js (MCP), WebView2, VC++ çalışma zamanı.
 2. Yönetici gerektirmeyenler doğrudan `~/.feride/tools` ve `~/.feride/bin` altına kurulur.
-3. Yönetici gerektirenler (VC++ çalışma zamanı, uzun dosya yolları; Linux'ta sistem paketleri) **tek bir betikte** toplanır ve tek UAC/pkexec onayıyla çalıştırılır. Sonuç `state.json`'a yazılır; bir daha sorulmaz.
+3. Yönetici gerektirenler (VC++ çalışma zamanı, uzun dosya yolları; Linux'ta sistem paketleri) **tek bir betikte** toplanır ve tek UAC/pkexec onayıyla çalıştırılır. Sonuç `state.json`'a yazılır; bir daha sorulmaz. VC++ çalışma zamanı bunun dışındadır: sürümü her seferinde dosyasından denetlenir (llama.cpp en az 14.40 ister) ve gerekiyorsa yönetici adımı llama.cpp'den önce yapılır.
 
 ## Yol haritası
 

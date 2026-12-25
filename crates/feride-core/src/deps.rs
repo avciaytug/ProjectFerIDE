@@ -394,10 +394,17 @@ impl Deps {
                 applicable: true,
             });
             let vc = vcruntime_installed();
+            let vc_old = (!vc).then(vcruntime_version).flatten();
             v.push(DepStatus {
                 id: "vcredist".into(),
                 name: "Visual C++ çalışma zamanı".into(),
-                description: "llama.cpp ve Python paketlerinin ihtiyaç duyduğu Microsoft kitaplıkları.".into(),
+                description: match vc_old {
+                    Some((a, b)) => format!(
+                        "Bu bilgisayardaki sürüm eski ({a}.{b}); llama.cpp en az {}.{} ister, eskisiyle açılmadan çöker. Güncellenecek.",
+                        MIN_VCRUNTIME.0, MIN_VCRUNTIME.1
+                    ),
+                    None => "llama.cpp ve Python paketlerinin ihtiyaç duyduğu Microsoft kitaplıkları.".into(),
+                },
                 required: true,
                 installed: vc,
                 version: None,
@@ -515,12 +522,15 @@ impl Deps {
         };
         match &r {
             Ok(m) => self.events.emit("setup.done", json!({"id": id, "ok": true, "message": m})),
-            Err(e) => self.events.emit("setup.done", json!({"id": id, "ok": false, "message": e.to_string()})),
+            Err(e) => {
+                tracing::warn!("kurulum başarısız ({id}): {e}");
+                self.events.emit("setup.done", json!({"id": id, "ok": false, "message": e.to_string()}));
+            }
         }
         r
     }
 
-    /// Eksik olanları kurar: önce yönetici gerektirmeyenler, en sonda (gerekirse) TEK yönetici onayı.
+    /// Eksik olanları kurar; yönetici gerektirenler TEK onayla yapılır (bkz. `admin_first`).
     pub async fn install_missing(&self, settings: &Settings, ids: &[String]) -> Vec<(String, Result<String, String>)> {
         self.install_selected(settings, ids, false).await
     }
@@ -532,14 +542,22 @@ impl Deps {
         let wanted = |d: &DepStatus| ids.is_empty() && d.required || ids.contains(&d.id);
         let mut results = vec![];
         let order = ["vcredist", "longpaths", "vulkan", "webview2", "llama", "git", "uv", "node", "pydocs", "voice"];
-        let mut admin_ids = vec![];
+        let todo = |id: &str| {
+            status.iter().find(|d| d.id == id).filter(|d| wanted(d) && (!d.installed || (force && ids.contains(&d.id))))
+        };
+        let mut admin_ids: Vec<String> =
+            order.iter().filter(|id| todo(id).is_some_and(|d| d.needs_admin)).map(|id| id.to_string()).collect();
+        // llama.cpp, Visual C++ çalışma zamanı eksik ya da eskiyken çalışmaz: yalnızca llama.cpp istense de eklenir.
+        let vc_missing = status.iter().any(|d| d.id == "vcredist" && !d.installed);
+        if vc_missing && todo("llama").is_some() && !admin_ids.iter().any(|i| i == "vcredist") {
+            admin_ids.insert(0, "vcredist".into());
+        }
+        let admin_first = admin_first(&admin_ids);
+        if admin_first {
+            results.push(("admin".to_string(), self.install_admin(&admin_ids).await));
+        }
         for id in order {
-            let Some(d) = status.iter().find(|d| d.id == id) else { continue };
-            if (d.installed && !(force && ids.contains(&d.id))) || !wanted(d) {
-                continue;
-            }
-            if d.needs_admin {
-                admin_ids.push(id.to_string());
+            if todo(id).is_none_or(|d| d.needs_admin) {
                 continue;
             }
             if (id == "pydocs" || id == "voice") && self.which("uv").is_none() {
@@ -549,12 +567,18 @@ impl Deps {
             let r = self.install(id, settings).await.map_err(|e| e.to_string());
             results.push((id.to_string(), r));
         }
-        if !admin_ids.is_empty() {
-            let r = self.run_admin_batch(&admin_ids).await.map_err(|e| e.to_string());
-            results.push(("admin".to_string(), r));
+        if !admin_ids.is_empty() && !admin_first {
+            results.push(("admin".to_string(), self.install_admin(&admin_ids).await));
         }
         self.update_state(|s| s.first_run_done = true);
         results
+    }
+
+    async fn install_admin(&self, ids: &[String]) -> Result<String, String> {
+        self.run_admin_batch(ids).await.map_err(|e| {
+            tracing::warn!("yönetici adımı başarısız ({}): {e}", ids.join(", "));
+            e.to_string()
+        })
     }
 
     // ------------------------------------------------------------------ llama.cpp
@@ -698,6 +722,10 @@ impl Deps {
         // (yoksa model sessizce işlemcide, ~3 kat yavaş çalışır) ve önceki derleme korunur.
         let require_gpu = !matches!(backend_pref, "auto" | "" | "cpu");
         let is_hip = matches!(backend.as_str(), "hip" | "rocm");
+        // Yüzlerce MB indirmeden önce: bu kitaplıklar olmadan (ya da eskiyken) llama-server açılmaz.
+        if !vcruntime_installed() {
+            anyhow::bail!(vcruntime_problem());
+        }
         self.progress("llama", "llama.cpp sürümü sorgulanıyor", 0, 0);
         // Windows'ta llama.cpp'nin kendi ROCm paketi hipBLAS/rocBLAS kitaplıklarını içermiyor (AMD HIP SDK ister) ve GPU'yu
         // görmüyor; AMD'nin Lemonade projesinin GPU ailesine özel, kitaplıkları içeren ve donanımda doğrulanmış
@@ -779,10 +807,10 @@ impl Deps {
             }
         }
         // Çalışıyor mu?
-        let ver = self.version_of(&server, "--version");
-        if ver.is_none() {
+        self.progress("llama", "llama-server deneniyor", 0, 0);
+        if let Err(e) = self.try_llama_server(&server).await {
             let _ = tokio::fs::remove_dir_all(&staging).await;
-            anyhow::bail!("llama-server kuruldu ama çalıştırılamadı (eksik sürücü ya da çalışma zamanı olabilir).");
+            return Err(e);
         }
         if require_gpu {
             self.progress("llama", "GPU denetleniyor", 0, 0);
@@ -812,6 +840,25 @@ impl Deps {
         });
         self.cleanup_old_llama(&dir_name);
         Ok(format!("llama.cpp {label} kuruldu."))
+    }
+
+    /// Yeni açılmış llama-server çalışıyor mu? Çalışmıyorsa nedenini söyler.
+    async fn try_llama_server(&self, server: &Path) -> anyhow::Result<()> {
+        let mut cmd = crate::proc::command(&self.paths, &server.to_string_lossy(), &["--version".to_string()]);
+        // Süre uzun: virüs tarayıcısı yeni dosyaları ilk açılışta tarar.
+        match crate::proc::run_capture(&mut cmd, Duration::from_secs(120)).await {
+            Ok((Some(0), ..)) => Ok(()),
+            Ok((_, _, _, true)) => anyhow::bail!("llama-server iki dakikada yanıt vermedi; virüs programı engelliyor olabilir. Yeniden deneyin."),
+            Ok((code, out, err, _)) => {
+                let all = format!("{out}\n{err}");
+                if crate::winsec::note_engine_result(code, &all) {
+                    anyhow::bail!(crate::winsec::SAC_HELP);
+                }
+                anyhow::bail!(launch_failure(code, &all))
+            }
+            Err(e) if crate::winsec::is_policy_block(&e) => anyhow::bail!(crate::winsec::SAC_HELP),
+            Err(e) => anyhow::bail!("llama-server başlatılamadı: {e}"),
+        }
     }
 
     /// Bu bilgisayardaki AMD GPU'nun ROCm ailesi: önce kurulu llama-server'ın gördüğü GPU adı, yoksa Windows'un
@@ -1175,7 +1222,12 @@ impl Deps {
     // ------------------------------------------------------------------ yönetici adımı
     /// Yönetici gerektiren işleri toplar ve tek onayla yapar.
     pub async fn run_admin_batch(&self, ids: &[String]) -> anyhow::Result<String> {
-        let ids: Vec<String> = ids.iter().filter(|i| !self.state().admin_done.contains(i)).cloned().collect();
+        let ids: Vec<String> = ids
+            .iter()
+            // Visual C++ çalışma zamanı dosyalarından denetlenir; bir kez kurulmuş (ya da kurulamamış) olması yetmez.
+            .filter(|i| *i == "vcredist" || !self.state().admin_done.contains(i))
+            .cloned()
+            .collect();
         if ids.is_empty() {
             return Ok("Yönetici gerektiren iş yok.".into());
         }
@@ -1215,13 +1267,22 @@ impl Deps {
         }
         let out = std::fs::read_to_string(&result).unwrap_or_default();
         let _ = std::fs::remove_file(&result);
+        let _ = std::fs::remove_file(self.paths.cache().join("vc_redist.x64.exe"));
+        let vc_failed = ids.iter().any(|i| i == "vcredist") && !vcruntime_installed();
         self.update_state(|s| {
-            for i in ids {
+            for i in ids.iter().filter(|i| !(vc_failed && *i == "vcredist")) {
                 if !s.admin_done.contains(i) {
                     s.admin_done.push(i.clone());
                 }
             }
         });
+        if vc_failed {
+            // 3010/1641: dosyalar kullanımda, yeniden başlatınca değişecek.
+            if out.lines().any(|l| matches!(l.trim(), "vcredist=3010" | "vcredist=1641")) {
+                anyhow::bail!("Visual C++ çalışma zamanı kuruldu, ama bilgisayarı yeniden başlatmanız gerekiyor. Sonra Kurulum'u yeniden çalıştırın.");
+            }
+            anyhow::bail!("{} (kurucu: {})", vcruntime_problem(), out.trim().replace('\n', ", "));
+        }
         Ok(format!("Yönetici adımları tamamlandı. {}", out.trim().replace('\n', ", ")))
     }
 
@@ -1397,14 +1458,77 @@ pub fn webview2_version() -> Option<String> {
     None
 }
 
+/// llama.cpp'nin istediği en eski Visual C++ çalışma zamanı. Güncel derlemeler 14.40'tan eski `msvcp140.dll` ile
+/// `--version` derken bile çöküyor (0xC0000005; b13713 ile 14.24, 14.29 ve 14.34 denendi, 14.40 çalışıyor):
+/// `std::mutex` o sürümde değişti, eski kitaplık yeni derlenmiş programın mutex'ini tanımıyor.
+pub const MIN_VCRUNTIME: (u16, u16) = (14, 40);
+
+#[cfg(windows)]
+fn system32(dll: &str) -> PathBuf {
+    std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32").join(dll)
+}
+
+/// Kurulu Visual C++ çalışma zamanının sürümü (`msvcp140.dll`); yoksa ya da okunamazsa `None`.
+pub fn vcruntime_version() -> Option<(u16, u16)> {
+    #[cfg(windows)]
+    {
+        pe_file_version(&std::fs::read(system32("msvcp140.dll")).ok()?)
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Visual C++ çalışma zamanı kurulu ve llama.cpp için yeterince yeni mi?
 pub fn vcruntime_installed() -> bool {
     #[cfg(windows)]
     {
-        let sys = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
-        ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"].iter().all(|d| sys.join("System32").join(d).is_file())
+        ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"].iter().all(|d| system32(d).is_file())
+            && vcruntime_version().is_none_or(|v| v >= MIN_VCRUNTIME)
     }
     #[cfg(not(windows))]
     true
+}
+
+fn vcruntime_problem() -> String {
+    let state = match vcruntime_version() {
+        Some((a, b)) if (a, b) < MIN_VCRUNTIME => format!("eski ({a}.{b}; en az {}.{} gerekli)", MIN_VCRUNTIME.0, MIN_VCRUNTIME.1),
+        _ => "eksik".into(),
+    };
+    format!(
+        "Visual C++ çalışma zamanı {state}; llama.cpp onsuz açılmaz. Kurulum'u yeniden çalıştırıp yönetici iznini onaylayın \
+         ya da https://aka.ms/vs/17/release/vc_redist.x64.exe dosyasını kurup bilgisayarı yeniden başlatın."
+    )
+}
+
+/// PE dosyasının sürüm kaynağındaki (VS_FIXEDFILEINFO) dosya sürümü: (büyük, küçük).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pe_file_version(b: &[u8]) -> Option<(u16, u16)> {
+    // dwSignature = 0xFEEF04BD, dwStrucVersion = 0x00010000, dwFileVersionMS = büyük << 16 | küçük
+    const SIG: [u8; 8] = [0xBD, 0x04, 0xEF, 0xFE, 0, 0, 1, 0];
+    let i = b.windows(SIG.len()).position(|w| w == SIG)?;
+    let ms = u32::from_le_bytes(b.get(i + 8..i + 12)?.try_into().ok()?);
+    Some(((ms >> 16) as u16, ms as u16))
+}
+
+/// Yönetici adımı öteki kurulumlardan önce mi yapılmalı? Visual C++ çalışma zamanı llama.cpp'den önce gerekir; yoksa
+/// yönetici onayı sonda istenir.
+fn admin_first(admin_ids: &[String]) -> bool {
+    admin_ids.iter().any(|i| i == "vcredist")
+}
+
+/// Yeni kurulan llama-server açılamadıysa çıkış kodundan anlaşılır neden.
+fn launch_failure(code: Option<i32>, output: &str) -> String {
+    let why = match code.map(|c| c as u32) {
+        Some(0xC000_0135) => "gerekli bir DLL bulunamadı (0xC0000135)".to_string(),
+        Some(0xC000_0139) => "bir DLL'in sürümü uyumsuz (0xC0000139)".to_string(),
+        Some(0xC000_0005) => "açılırken çöktü (0xC0000005); çoğunlukla eski bir Visual C++ çalışma zamanından olur".to_string(),
+        Some(0xC000_001D) => "bu işlemcinin desteklemediği bir komut kullanıyor (0xC000001D)".to_string(),
+        Some(c) if c >= 0xC000_0000 => format!("çöktü (0x{c:08X})"),
+        Some(c) => format!("çıkış kodu {}", c as i32),
+        None => "bir sinyalle kapandı".to_string(),
+    };
+    let out = crate::util::truncate_end(output.trim(), 300);
+    format!("llama-server indirildi ama çalıştırılamadı: {why}.{}{out}", if out.is_empty() { "" } else { "\n" })
 }
 
 pub fn long_paths_enabled() -> bool {
@@ -1437,6 +1561,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn pe_version_and_minimum() {
+        let mut b = vec![0u8; 100];
+        b.extend([0xBD, 0x04, 0xEF, 0xFE, 0, 0, 1, 0]);
+        b.extend(((14u32 << 16) | 34).to_le_bytes());
+        b.extend([0u8; 40]);
+        assert_eq!(pe_file_version(&b), Some((14, 34)));
+        assert!((14, 34) < MIN_VCRUNTIME && (14, 40) >= MIN_VCRUNTIME && (14, 51) >= MIN_VCRUNTIME);
+        assert_eq!(pe_file_version(&b[..108]), None);
+        assert_eq!(pe_file_version(b"MZ"), None);
+        // Gerçek DLL'lerle denemek için: FERIDE_TEST_MSVCP="yol=14.34;yol=14.44"
+        for t in std::env::var("FERIDE_TEST_MSVCP").unwrap_or_default().split(';').filter(|t| !t.is_empty()) {
+            let (p, want) = t.split_once('=').unwrap();
+            let (a, b) = pe_file_version(&std::fs::read(p).unwrap()).unwrap();
+            assert_eq!(format!("{a}.{b}"), want, "{p}");
+        }
+    }
+
+    #[test]
+    fn vcredist_runs_before_llama() {
+        assert!(admin_first(&["vcredist".into(), "longpaths".into()]));
+        assert!(!admin_first(&["longpaths".into()]));
+    }
+
+    #[test]
+    fn launch_failure_explains() {
+        assert!(launch_failure(Some(0xC000_0005_u32 as i32), "").contains("Visual C++"));
+        assert!(launch_failure(Some(0xC000_0135_u32 as i32), "").contains("DLL"));
+        assert!(launch_failure(Some(1), "hata: x").ends_with("çıkış kodu 1.\nhata: x"));
+    }
 
     fn a(n: &str) -> Asset {
         Asset { name: n.into(), browser_download_url: format!("https://x/{n}"), size: 1 }

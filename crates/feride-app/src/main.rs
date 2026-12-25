@@ -132,12 +132,20 @@ enum Cmd {
 fn admin_setup(vcredist: Option<std::path::PathBuf>, longpaths: bool, result: &std::path::Path) -> i32 {
     let mut log: Vec<String> = vec![];
     if let Some(v) = vcredist {
-        let code = std::process::Command::new(&v)
-            .args(["/install", "/quiet", "/norestart"])
-            .status()
-            .ok()
-            .and_then(|s| s.code())
-            .unwrap_or(-1);
+        let run = |mode: &str| {
+            std::process::Command::new(&v)
+                .args([mode, "/quiet", "/norestart"])
+                .status()
+                .ok()
+                .and_then(|s| s.code())
+                .unwrap_or(-1)
+        };
+        let mut code = run("/install");
+        // Kayıtlarda kurulu görünüp dosyaları eksik ya da eskiyse (başka bir program üzerine yazmış) kurucu bir şey
+        // yapmaz; onarım dosyaları yeniler. 3010/1641: yeniden başlatma bekleniyor.
+        if !matches!(code, 3010 | 1641) && !feride_core::deps::vcruntime_installed() {
+            code = run("/repair");
+        }
         log.push(format!("vcredist={code}"));
     }
     if longpaths {

@@ -77,6 +77,8 @@ function render() {
   const sec = h('div', { class: 'section' });
   for (const d of deps) {
     const p = progress.get(d.id);
+    // Başarısız adımın nedeni kendi satırında görünür; yoksa son ilerleme yazısı ("Arşiv açılıyor") takılmış gibi kalır.
+    const failed = !d.installed && !busy && results?.find((r) => !r.ok && r.id === (d.needs_admin ? 'admin' : d.id));
     const st = d.installed
       ? h('span', { class: 'badge ok' }, icon('check'), d.version ? d.version.slice(0, 40) : 'Kurulu')
       : h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: selected.has(d.id), disabled: d.required || busy, onchange: (e) => { e.target.checked ? selected.add(d.id) : selected.delete(d.id); render(); } }), d.required ? 'Gerekli' : 'Kur');
@@ -86,7 +88,8 @@ function render() {
         h('div', { class: 'row' }, h('b', {}, d.name), d.needs_admin && !d.installed ? h('span', { class: 'badge warn' }, 'yönetici') : null, h('span', { class: 'tiny muted' }, d.size_hint)),
         h('div', { class: 'small muted' }, d.description),
         d.path ? h('div', { class: 'mono tiny muted nowrap' }, d.path) : null,
-        p && !d.installed ? h('div', { class: 'col', style: { marginTop: '6px', gap: '4px' }, 'data-prog': d.id }, progLine(p)) : null),
+        failed ? h('div', { class: 'small', style: { marginTop: '6px', color: 'var(--err)', whiteSpace: 'pre-wrap' } }, failed.message) : null,
+        p && !failed && !d.installed ? h('div', { class: 'col', style: { marginTop: '6px', gap: '4px' }, 'data-prog': d.id }, progLine(p)) : null),
       st));
   }
   inner.append(sec);

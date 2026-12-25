@@ -1,5 +1,16 @@
 # Sürüm notları
 
+## v5.4.39 beta — llama.cpp kurulumu eski Visual C++ yüzünden yarıda kalmıyor
+
+- **llama.cpp kurulamıyordu ("Arşiv açılıyor" yazısında kalıyordu):** güncel llama.cpp, Visual C++ çalışma zamanının
+  14.40'tan eski sürümleriyle açılır açılmaz çöküyor. FerIDE bu kitaplıkların yalnızca var olup olmadığına bakıyor, eski
+  sürümü "Kurulu" sayıyordu. Artık sürümüne de bakıyor ve eskiyse güncelliyor (tek yönetici onayı).
+- Visual C++ çalışma zamanı artık llama.cpp'den önce kuruluyor. Önceden en sona kalıyordu; bu kitaplıkların hiç olmadığı
+  bilgisayarda llama.cpp ilk denemede hep başarısız oluyordu.
+- Yarıda kalmış ya da başka bir programın bozduğu Visual C++ kurulumu onarılıyor; bir kez denendi diye atlanmıyor.
+- Kurulamayan bileşenin nedeni kendi satırında yazıyor ve günlüğe kaydediliyor. Akıllı Uygulama Denetimi engellediyse o da
+  söyleniyor.
+
 ## v5.4.38 beta — Uzun sohbette dakikalarca bekletmiyor, yalnızca sizi dinleyebiliyor, sözünüzü yarıda kesmiyor
 
 **Uzun sohbetler artık dakikalarca hazırlanmıyor**
