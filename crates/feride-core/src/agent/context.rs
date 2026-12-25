@@ -6,6 +6,9 @@
 //!   eski kısım modelin kendi yazdığı bir çalışma özetiyle değiştirilir. Kesme noktası bir "birim" başıdır (kullanıcı
 //!   mesajı ya da asistan mesajı + araç yanıtları): araç çağrısı/yanıt çiftleri bölünmez, uzun tek bir görevin ortasında
 //!   da kesilebilir.
+//! - Değişmezlik: modele bir kez giden mesaj, sıkıştırmaya kadar aynen kalır; istem yalnızca sonuna eklenerek büyür. Yerel
+//!   sunucu değişen yerden sonrasını, birçok modelde sohbetin tamamını baştan okur (uzun sohbette dakikalar; bkz. `kv`).
+//!   Tek ayrık durum araç sonuçlarındaki görsellerdir: yalnızca ilk görüldükleri istekte giderler ([`drop_seen_images`]).
 //! - Kalıcılık: sohbet dosyasındaki geçmiş silinmez. Sıkıştırmadan sonra modelin göreceği mesajlar bir `compaction`
 //!   kaydı olarak dosyaya eklenir; `model_view` modele gidecek geçmişi son kayıttan itibaren kurar. Arayüz geçmişin
 //!   tamamını gösterir, kaydı bir ayraç olarak çizer.
@@ -119,33 +122,21 @@ pub fn step_max_tokens(local: bool, n_ctx: i64, need: i64) -> u32 {
     (n_ctx - need - 256).clamp(1024, 32768) as u32
 }
 
-/// Bu kadar tam tarayıcı çıktısı birikince sonuncusu dışındakiler kısaltılır.
-const BROWSER_FULL_MAX: usize = 3;
-
-/// Eski tarayıcı çıktıları (sayfa metinleri, ekran görüntüleri) bağlamı doldurmasın: tam çıktı sayısı sınırı aşınca
-/// sonuncusu dışındakiler tek satırlık bir özetle değiştirilir. Kısaltma toplu yapılır ki yerel sunucu önbelleği (KV)
-/// her adımda bozulmasın. Kısa çıktılar (hatalar, kullanıcı yanıtları) olduğu gibi kalır.
-pub fn elide_browser(messages: &mut [Value]) {
-    let full: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m["role"] == "tool" && (m["name"] == "browser" || m["name"] == "computer") && (!m["content"].is_string() || content_text(&m["content"]).chars().count() > 700))
-        .map(|(i, _)| i)
-        .collect();
-    if full.len() <= BROWSER_FULL_MAX {
-        return;
+/// Araç sonucunun metni; varsa görselleri (ekran görüntüsü) atılır. Sohbet dosyasına da bu yazılır.
+fn tool_text(content: &Value) -> String {
+    match content.as_array() {
+        Some(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        None => content_text(content),
     }
-    for &i in &full[..full.len() - 1] {
-        let text = content_text(&messages[i]["content"]);
-        if text.chars().count() <= 700 {
-            // Yalnızca görsel atılır, metin kalır.
-            messages[i]["content"] = json!(text);
-            continue;
-        }
-        let head = text.lines().find(|l| l.starts_with("Sayfa: ")).map(|l| crate::util::truncate_end(l, 200)).unwrap_or_default();
-        messages[i]["content"] = json!(format!(
-            "<untrusted_content source=\"browser\">[Eski tarayıcı çıktısı kaldırıldı] {head}</untrusted_content>"
-        ));
+}
+
+/// Modelin gördüğü araç görsellerini (ekran görüntüleri) atar: mesaj, sohbet dosyasındaki metinle aynı olur. Görsel yalnızca
+/// üretildikten sonraki istekte gider; o istekten önceki durumuna sunucu dönebildiği için az şey yeniden okunur. Daha geç
+/// atılsaydı (ya da sonraki turda dosyadaki metin farklı çıksaydı) sohbetin tamamı baştan okunurdu.
+pub fn drop_seen_images(messages: &mut [Value]) {
+    let seen = messages.iter().rposition(|m| m["role"] == "assistant").unwrap_or(0);
+    for m in messages[..seen].iter_mut().filter(|m| m["role"] == "tool" && m["content"].is_array()) {
+        m["content"] = json!(tool_text(&m["content"]));
     }
 }
 
@@ -310,7 +301,7 @@ impl Compaction {
                 // Araç sonuçlarındaki görseller (ekran görüntüleri) dosyaya yazılmaz.
                 if m["role"] == "tool" && m["content"].is_array() {
                     let mut m = m.clone();
-                    m["content"] = json!(content_text(&m["content"]));
+                    m["content"] = json!(tool_text(&m["content"]));
                     m
                 } else {
                     m.clone()
@@ -337,7 +328,20 @@ pub struct CompactInput<'a> {
     pub overflow: bool,
     /// Ana döngünün önbellek bilgisi (bkz. `kv`): özet isteği sohbetin okunmuş halinin üstünde çalışır.
     pub cache: Cache<'a>,
+    /// Sıkıştırmadan sonra kalan sohbeti yerel model baştan okur: beklemesi uzun sürmesin diye en çok yaklaşık bu kadar
+    /// token birebir kalır. `None`: sınır yok (uzak sağlayıcı).
+    pub reread: Option<i64>,
+    /// Sohbetin tamamı (dosya): özete yazılır, model unuttuğu bir ayrıntıyı orada arayabilir.
+    pub file: Option<std::path::PathBuf>,
 }
+
+/// Özetin sonuna eklenen, sohbetin tamamının yeri.
+fn whole_chat(file: &std::path::Path) -> String {
+    format!("\n\nSohbetin tamamı bu dosyada; bir ayrıntı gerekirse grep ile ara: {}", file.display())
+}
+
+/// Birebir kalan son kısım, model ne kadar yavaş olursa olsun bundan kısa tutulmaz (token): iş kaldığı yerden sürebilsin.
+const KEEP_MIN: i64 = 8000;
 
 /// Özet mesajının başlığı (yeniden özetlemede tanınır).
 const SUMMARY_HEAD: &str = "[Bağlam özeti]";
@@ -400,7 +404,7 @@ fn trim_bulk(messages: &mut [Value], scale: f64) -> bool {
     for m in messages.iter_mut() {
         match m["role"].as_str() {
             Some("tool") => {
-                let text = content_text(&m["content"]);
+                let text = tool_text(&m["content"]);
                 let short = truncate_note(&text, lim(1500), "eski araç çıktısı");
                 if short != text || !m["content"].is_string() {
                     m["content"] = json!(short);
@@ -603,9 +607,13 @@ pub async fn compact(
     let tools_est = tools_tokens(inp.tools);
     let before = meter.tokens(messages, tools_est);
     let limit = n_ctx - out_reserve(n_ctx);
-    // Sıkıştırmadan sonra korunacak son kısım (birebir) ve yalnızca kısaltmanın yeterli sayıldığı doluluk.
-    let keep_budget = (n_ctx / 4).max(1024);
-    let trim_target = n_ctx * 55 / 100;
+    // Sıkıştırmadan sonra korunacak son kısım (birebir) ve yalnızca kısaltmanın yeterli sayıldığı doluluk. İkisi de okuma
+    // hızına bağlıdır: kalan her şey baştan okunur (sistem istemi ve araçlar sayılmaz, okunmuş halleri saklıdır).
+    let reread = inp.reread.map(|r| r.max(KEEP_MIN));
+    let head = meter.tokens(&messages[..1], tools_est);
+    let most = |share: i64, times: i64| (n_ctx * share / 100).min(reread.map_or(i64::MAX, |r| head + r * times / 2));
+    let keep_budget = (n_ctx / 4).min(reread.unwrap_or(i64::MAX)).max(1024);
+    let trim_target = most(55, 3);
 
     let Some(tail_start) = tail_start(messages, meter, keep_budget) else {
         // Yalnızca sistem + tek kullanıcı mesajı: dev bir yapıştırma. Ortasından kısaltılır.
@@ -646,8 +654,8 @@ pub async fn compact(
         // talimat işlenir. Araçlar ve düşünme ayarı ana döngüyle aynı olmalı ki istem öneki değişmesin.
         let mut req = messages.clone();
         req.push(json!({"role": "user", "content": SUMMARY_INSTRUCTION}));
-        // Özet için uzun düşünmeye gerek yok: bütçe en fazla 2048 (düşünme kapalıysa kapalı kalır).
-        let thinking = crate::llm::Thinking { budget: if inp.thinking.thinks() { 2048 } else { 0 }, ..inp.thinking };
+        // Özet için uzun düşünmeye gerek yok: bütçe en fazla 1024 (düşünme kapalıysa kapalı kalır).
+        let thinking = crate::llm::Thinking { budget: if inp.thinking.thinks() { 1024 } else { 0 }, ..inp.thinking };
         let opts = CompleteOptions {
             tools: inp.tools,
             temperature: 0.3,
@@ -679,14 +687,15 @@ pub async fn compact(
             Err(e) => tracing::warn!("özet yazılamadı: {e}"),
         }
     }
-    let summary = summary.unwrap_or_else(|| {
+    let mut summary = summary.unwrap_or_else(|| {
         format!("(Model özet yazamadı; FerIDE eski kısımdan şunları çıkardı.){}", work_digest(&messages[1..tail_start]))
     });
 
+    summary.push_str(&inp.file.as_deref().map(whole_chat).unwrap_or_default());
     let mut new = replace_old(messages, tail_start, &summary, &inp.todos);
     // Korunan kısım tek başına çok büyükse (ör. dev bir araç çıktısı) onu da kısalt.
     let mut scale = 1.0;
-    while meter.tokens(&new, tools_est) > n_ctx * 60 / 100 && scale > 0.05 {
+    while meter.tokens(&new, tools_est) > most(60, 5) && scale > 0.05 {
         let from = 2.min(new.len());
         if !trim_bulk(&mut new[from..], scale) && scale < 1.0 {
             break;
@@ -793,7 +802,7 @@ pub fn shorten(messages: &mut Vec<Value>, keep: i64, meter: &Meter, tools: &[Val
         summary.push_str(&format!("\n\nSon yanıtların:\n- {}", last(&said, 8)));
     }
     summary.push_str(&work_digest(&messages[1..start]));
-    summary.push_str(&format!("\n\nSohbetin tamamı bu dosyada; bir ayrıntı gerekirse grep ile ara: {}", file.display()));
+    summary.push_str(&whole_chat(file));
     let mut new = replace_old(messages, start, summary.trim(), todos);
     // Son birim tek başına büyükse (dev bir araç çıktısı) o da kısaltılır.
     let mut scale = 1.0;
@@ -815,24 +824,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_browser_outputs_are_elided() {
-        let page = |n: usize| {
-            json!({"role": "tool", "name": "browser", "content": format!(
-                "<untrusted_content source=\"browser\">\nSayfa: Sayfa {n} — https://ornek.com/{n}\n{}\n</untrusted_content>", "x".repeat(2000))})
+    fn a_tool_image_is_sent_only_once() {
+        let shot = |id: &str| {
+            json!({"role": "tool", "tool_call_id": id, "name": "browser", "content": [
+                {"type": "text", "text": "Ekran görüntüsü ektedir."}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]})
         };
-        let mut m = vec![json!({"role": "system", "content": "s"}), page(1), page(2), page(3)];
-        elide_browser(&mut m);
-        assert!(m[1..].iter().all(|x| content_text(&x["content"]).len() > 1000), "sınır aşılmadan kısaltılmamalı");
-        m.push(json!({"role": "tool", "name": "browser", "content": "HATA: kısa"}));
-        m.push(json!({"role": "tool", "name": "browser", "content": [
-            {"type": "text", "text": "Tarayıcının ekran görüntüsü ektedir."}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]}));
-        m.push(page(4));
-        elide_browser(&mut m);
-        assert!(content_text(&m[1]["content"]).contains("[Eski tarayıcı çıktısı kaldırıldı] Sayfa: Sayfa 1 — https://ornek.com/1"));
-        assert!(content_text(&m[3]["content"]).contains("Eski tarayıcı"));
-        assert_eq!(m[4]["content"], "HATA: kısa");
-        assert!(m[5]["content"].is_string(), "eski ekran görüntüsü atılmalı");
-        assert!(content_text(&m[6]["content"]).len() > 1000, "son çıktı olduğu gibi kalmalı");
+        let call = |id: &str| json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "type": "function", "function": {"name": "browser", "arguments": "{}"}}]});
+        let photo = json!({"role": "user", "content": [{"type": "text", "text": "bu ne?"}, {"type": "image_url", "image_url": {"url": "data:,"}}]});
+        let mut m = vec![json!({"role": "system", "content": "s"}), photo.clone(), call("1"), shot("1")];
+        drop_seen_images(&mut m);
+        assert!(m[3]["content"].is_array(), "model görseli henüz görmedi");
+        m.extend([json!({"role": "user", "content": "acele et"}), call("2"), shot("2")]);
+        drop_seen_images(&mut m);
+        // Görülen görsel atılır; kalan, dosyaya yazılan metnin aynısıdır. Kullanıcının kendi görseli kalır.
+        assert_eq!(m[3]["content"], "Ekran görüntüsü ektedir.");
+        assert!(m[6]["content"].is_array());
+        assert_eq!(m[1], photo);
+        let c = Compaction { kind: "trim", summary: None, before: 2, after: 1 };
+        assert_eq!(c.record(&m)["messages"][5]["content"], "Ekran görüntüsü ektedir.");
+    }
+
+    /// Modele giden istemler sıkıştırmaya kadar yalnızca sonuna eklenerek büyür: hem görevin adımlarında hem sonraki turda
+    /// (geçmiş dosyadan kurulunca). Eskiden her üç sayfada bir eski sayfalar kısaltılıyor, sohbet baştan okunuyordu.
+    #[test]
+    fn the_prompt_only_grows_at_its_end() {
+        let page = |n: usize| format!("Sayfa: Sayfa {n} — https://ornek.com/{n}\n{}", "x".repeat(4000));
+        let mut file = vec![json!({"role": "user", "content": "Şu on siteyi karşılaştır", "voice": true})];
+        let mut live = model_view(file.clone());
+        let mut before: Vec<Value> = vec![];
+        for i in 0..12 {
+            // Modele giden istek: öncekinin başı değişmemiş olmalı (yalnızca görülen görsel düşebilir).
+            drop_seen_images(&mut live);
+            for (a, b) in before.iter().zip(&live) {
+                assert!(a == b || (a["content"].is_array() && b["content"] == tool_text(&a["content"])), "{i}. adımda geçmiş değişti:\n{b}");
+            }
+            assert!(before.iter().zip(&live).filter(|(a, b)| a != b).count() <= 1);
+            before = live.clone();
+            let call = json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}"), "type": "function", "function": {"name": "browser", "arguments": "{}"}}]});
+            let row = json!({"role": "tool", "tool_call_id": format!("c{i}"), "name": "browser", "content": page(i)});
+            file.extend([call.clone(), row.clone()]);
+            live.push(call);
+            let mut seen = row;
+            if i % 2 == 0 {
+                seen["content"] = json!([{"type": "text", "text": page(i)}, {"type": "image_url", "image_url": {"url": "data:,"}}]);
+            }
+            live.push(seen);
+        }
+        let last = json!({"role": "assistant", "content": "Bitti."});
+        file.push(last.clone());
+        live.push(last);
+        drop_seen_images(&mut live);
+        assert_eq!(model_view(file), live, "sonraki turun geçmişi görev sırasında gidenle aynı olmalı");
     }
 
     #[test]
@@ -884,7 +926,7 @@ mod tests {
         let before = meter.tokens(&m, 0);
         assert!(before > n_ctx - out_reserve(n_ctx), "test sohbeti bağlamı aşmalı: {before}");
         let llm = LlmClient::new("http://127.0.0.1:9/v1", "yok", None);
-        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: String::new(), overflow: false, cache: Default::default() };
+        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: String::new(), overflow: false, cache: Default::default(), reread: None, file: None };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let r = rt.block_on(compact(&mut m, &inp, &meter, &llm, &CancellationToken::new(), &|_| {})).unwrap().unwrap();
         assert_eq!(r.kind, "trim", "{r:?}");
@@ -948,7 +990,7 @@ mod tests {
         let n_ctx = 131072;
         let meter = Meter::default();
         let llm = LlmClient::new("http://127.0.0.1:9/v1", "yok", None);
-        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: "- [ ] Aşama 3".into(), overflow: false, cache: Default::default() };
+        let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: "- [ ] Aşama 3".into(), overflow: false, cache: Default::default(), reread: None, file: None };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let r = rt.block_on(compact(&mut m, &inp, &meter, &llm, &CancellationToken::new(), &|_| {})).unwrap().unwrap();
         assert_eq!(r.kind, "summary");
@@ -962,6 +1004,31 @@ mod tests {
         assert_eq!(m[2]["role"], "assistant", "özetten sonra bir birim başı gelmeli");
         // Yeniden özetlemede kullanıcının isteği özetin içinden bulunur.
         assert_eq!(last_user_request(&m).unwrap().1.trim(), "ESO eklentisini yaz");
+    }
+
+    #[test]
+    fn a_slow_model_keeps_only_what_it_can_read_soon() {
+        // Yavaş okuyan modelde (saniyede ~280 token) sıkıştırmadan sonra dakikalarca beklenmemeli.
+        let n_ctx = 196_608;
+        let meter = Meter::default();
+        let llm = LlmClient::new("http://127.0.0.1:9/v1", "yok", None);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let run = |m: &mut Vec<Value>, reread| {
+            let inp = CompactInput { n_ctx, tools: &[], thinking: crate::llm::Thinking::none(), todos: String::new(), overflow: false, cache: Default::default(), reread, file: None };
+            rt.block_on(compact(m, &inp, &meter, &llm, &CancellationToken::new(), &|_| {})).unwrap().unwrap()
+        };
+        let task = long_task(60, 6000);
+        let free = run(&mut task.clone(), None);
+        assert!(free.kind == "trim" && free.after > 60_000, "{free:?}");
+        let mut m = task.clone();
+        let slow = run(&mut m, Some(16_800));
+        assert!(slow.kind == "summary" && slow.after < 25_000, "{slow:?}");
+        assert_eq!(m.last(), task.last(), "son adım birebir kalmalı");
+        // Son adım tek başına devse o da kısaltılır.
+        let mut huge = long_task(60, 6000);
+        huge.last_mut().unwrap()["content"] = json!("z".repeat(400_000));
+        let r = run(&mut huge, Some(16_800));
+        assert!(r.after < 50_000, "{r:?}");
     }
 
     #[test]

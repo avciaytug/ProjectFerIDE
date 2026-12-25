@@ -1,6 +1,30 @@
 # Sürüm notları
 
-## v5.4.38 beta — Feride yalnızca sizi dinleyebiliyor ve sözünüzü yarıda kesmiyor
+## v5.4.38 beta — Uzun sohbette dakikalarca bekletmiyor, yalnızca sizi dinleyebiliyor, sözünüzü yarıda kesmiyor
+
+**Uzun sohbetler artık dakikalarca hazırlanmıyor**
+
+- Uzun bir sohbette "Sohbet geçmişi hazırlanıyor" yazısı, sohbetin boyuna göre 3–5 dakika sürebiliyordu: model sohbetin
+  tamamını baştan okuyordu. Son bir haftada eklenenlerle eski bir davranış bir araya gelince ortaya çıkan nedenler giderildi:
+  - FerIDE eski ekran görüntülerini ve sayfa metinlerini sohbetin ortasından çıkarıyordu. Bu modeller ortası değişen sohbeti
+    kaldığı yerden sürdüremez. Artık sohbetin modele gitmiş kısmına hiç dokunulmuyor, yalnızca sonuna ekleniyor.
+  - Bellekten kazanmak için modelin geri dönebildiği nokta sayısı ikiye indirilmişti (v5.4.32). Gerçek sunucuda ölçüldü: en
+    az üç gerekiyor.
+  - Okunmuş sohbeti diskte saklayan özellik (v5.4.36), FerIDE'nin kapanmasını model çökmesi sanıp kendini bir hafta
+    kapatıyordu.
+- Qwen4 35B ile ölçüldü: baştan okunması 4–7 dakika sürecek 127 bin tokenlık eski bir sohbette ilk yanıt 21 saniyede,
+  sonraki mesajların yanıtı yaklaşık 1 saniyede başladı. Başka bir sohbetten dönünce 2–3, FerIDE kapatılıp açılınca (model
+  yüklendikten sonra) 4 saniye. Sayfa açtıran görevlerde yalnızca yeni sayfalar okundu.
+- Bağlam dolduğunda eski kısım yine özetleniyor, ama artık en çok yaklaşık bir dakikada okunacak kadarı bırakılıyor; önceden
+  kalan kısmın okunması 3–8 dakika sürebiliyordu. Bağlamın yüzde 70'i dolan sohbet, siz bir dakika ara verince kendiliğinden
+  toparlanıyor; o sırada yazarsanız toparlama bırakılıyor ve yanıtınız beklemiyor.
+- Sesli sohbette bağlam dolunca özet ya da modelin yeniden yüklenmesi beklenmiyor: eski kısmın yerine hemen kısa dökümü
+  konuyor.
+- Büyütülmüş bağlam artık yeni bir sohbetin ilk mesajında değil, model on dakika kullanılmayınca küçültülüyor (son sohbet
+  küçük bağlama sığmayacaksa önce toparlanıyor). Önceden o mesaj, modelin yeniden yüklenmesini (bir iki dakika) bekliyordu.
+- "Otomatik" bağlam en çok 256K'ya büyüyor. Daha büyüğünde her adım yavaşlıyor ve sohbetin okunmuş hali saklanamıyordu.
+- Okunmuş hali herhangi bir nedenle yiten uzun sohbet baştan okunmuyor, eski kısmının dökümüyle sürüyor. Sohbet geçmişi hiçbir
+  durumda silinmiyor; Feride eski ayrıntı gerektiğinde dosyadan bakabiliyor.
 
 **Yalnızca sizi dinleme (isteğe bağlı)**
 
@@ -34,6 +58,8 @@
 
 **Gürültüde ve oyun oynarken daha hızlı**
 
+- Anlaşılmayan bir ses (gürültü, uzaktaki konuşma) işlemcide altı kez baştan çözülüyordu: üç saniyelik kayıt 40 saniye
+  sürebiliyor, o sırada söylediğiniz de bekliyordu. Artık en çok iki kez çözülüyor.
 - Bir sesin konuşma olup olmadığına artık yazıya çevrilmeden bakılıyor. Konuşmaya benzemeyen sesler (tıkırtı, uğultu, oyun
   seslerinin bir bölümü) konuşma tanımayı hiç meşgul etmiyor. Belirsiz sesler Feride'nin sözünü kesmiyor, izin sayılmıyor ve
   sizin sözünüzden sonraya kalıyor. Kısık sesle söyledikleriniz de böyle duyulur; sessizce atılmaz.

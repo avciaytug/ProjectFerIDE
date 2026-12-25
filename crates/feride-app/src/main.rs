@@ -320,7 +320,7 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths) {
     // Kilit dolu ama adres dosyası yok: önceki FerIDE kapanıyor (modelin okuduğu sohbeti diske yazıyor) ya da daha yeni
     // açılıyor. Birincisinde kilidi bırakması, ikincisinde adresini yazması beklenir.
     let since = std::time::Instant::now();
-    while lock.is_none() && !instance_file(&paths).exists() && since.elapsed() < std::time::Duration::from_secs(20) {
+    while lock.is_none() && !instance_file(&paths).exists() && since.elapsed() < std::time::Duration::from_secs(30) {
         std::thread::sleep(std::time::Duration::from_millis(150));
         lock = instance_lock(&paths);
     }

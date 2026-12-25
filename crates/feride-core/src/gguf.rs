@@ -47,6 +47,8 @@ pub struct GgufInfo {
     pub reasoning_efforts: Vec<String>,
     /// Şablon llama.cpp'nin düşünme bütçesini uygulayabildiği düşünme etiketlerini kullanıyor (bkz. `llm::ThinkingCaps`).
     pub thinking_tags: bool,
+    /// Şablon `preserve_thinking` seçeneğini tanıyor (bkz. `llm::ThinkingCaps::preserve`).
+    pub preserve_thinking: bool,
     /// Kelime dağarcığı (çıktı katmanının genişliği); bilinmiyorsa 0.
     pub vocab_size: u64,
     /// Bir katmandaki FFN ara genişliği (MoE'de etkin uzmanlar + paylaşılan uzman); bilinmiyorsa 0.
@@ -299,6 +301,9 @@ fn parse_file(path: &Path, want_meta: bool) -> std::io::Result<Parsed> {
                 if template_thinking_tags(&tpl) {
                     meta.insert("feride.thinking_tags".into(), Val::B(true));
                 }
+                if tpl.contains("preserve_thinking") {
+                    meta.insert("feride.preserve_thinking".into(), Val::B(true));
+                }
             }
             meta.insert(key, Val::B(true));
             continue;
@@ -512,6 +517,7 @@ fn read_inner(path: &Path) -> std::io::Result<GgufInfo> {
             _ => vec![],
         },
         thinking_tags: matches!(meta.get("feride.thinking_tags"), Some(Val::B(true))),
+        preserve_thinking: matches!(meta.get("feride.preserve_thinking"), Some(Val::B(true))),
         vocab_size: vocab,
         ffn_width,
         recurrent_state_bytes: n_recurrent * per_recurrent,

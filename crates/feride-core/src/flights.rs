@@ -51,8 +51,6 @@ pub struct Flights {
     voice_seen: Mutex<Option<(String, Instant)>>,
     /// Canlı sohbet ekranı kapandı (bir sonraki sesli etkinliğe kadar).
     voice_closed: AtomicBool,
-    /// Oturumların son turunun bittiği an.
-    ended: Mutex<HashMap<String, Instant>>,
 }
 
 /// Düşünce (istek bitince, hata verince ya da iptal edilince) kaydı siler.
@@ -157,15 +155,6 @@ impl Flights {
         let seen = self.voice_seen.lock().unwrap();
         seen.as_ref().is_some_and(|(s, at)| s != except && at.elapsed() < VOICE_HOLD && since.is_none_or(|t| *at > t))
     }
-
-    pub fn run_ended(&self, session: &str) {
-        self.ended.lock().unwrap().insert(session.to_string(), Instant::now());
-    }
-
-    /// Oturumun son turu `within` içinde mi bitti?
-    pub fn ended_within(&self, session: &str, within: Duration) -> bool {
-        self.ended.lock().unwrap().get(session).is_some_and(|t| t.elapsed() < within)
-    }
 }
 
 #[cfg(test)]
@@ -246,8 +235,5 @@ mod tests {
         assert!(f.voice_recent("a"));
         *f.voice_seen.lock().unwrap() = Some(("ses".into(), Instant::now() - VOICE_HOLD - Duration::from_secs(1)));
         assert!(!f.voice_recent("a"));
-        f.run_ended("b");
-        assert!(f.ended_within("b", Duration::from_secs(60)));
-        assert!(!f.ended_within("c", Duration::from_secs(60)));
     }
 }

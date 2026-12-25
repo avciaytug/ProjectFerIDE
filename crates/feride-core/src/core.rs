@@ -49,8 +49,6 @@ pub struct Core {
     pub schedules: crate::schedule::Scheduler,
     /// Telegram kanalı.
     pub telegram: crate::telegram::Telegram,
-    /// Otomatik bağlamı en son büyüten sohbet (aynı sohbette küçültülmez; önbelleği korunur).
-    ctx_grown_for: Mutex<Option<String>>,
     /// Yerel modele giden süren istekler ve sesli sohbet önceliği (bkz. `flights`).
     pub flights: Arc<crate::flights::Flights>,
     /// Uzman model sunucusu (orkestratör + uzman; bkz. `expert_llm`). Olayları "expert.status" / "expert.log".
@@ -184,7 +182,6 @@ impl Core {
             browser: Arc::new(crate::browser::BrowserManager::new(paths.clone(), events.clone())),
             schedules: crate::schedule::Scheduler::new(paths.schedules_file()),
             telegram: crate::telegram::Telegram::new(paths.telegram_file()),
-            ctx_grown_for: Mutex::new(None),
             flights: Arc::new(crate::flights::Flights::default()),
             expert: Arc::new(LlamaManager::named(paths.clone(), events.clone(), "expert")),
             expert_state: Mutex::new(ExpertState::default()),
@@ -218,19 +215,8 @@ impl Core {
                 let _ = me.llama.start(&st, StartRequest { model: m, mode: st.model.compute_mode, ctx: st.model.context, auto_base: None }).await;
             }
         });
-        // Kullanıcı ara verince modelin okuduğu sohbet diske yazılır: başka sohbete geçince, model yeniden yüklenince ya da
-        // FerIDE kapanınca baştan okunmaz (bkz. `kv`). Canlı sohbet sürerken yazılmaz: model bir an meşgul olur.
         let me = Arc::clone(self);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                if !me.flights.any() && !me.flights.voice_recent("") {
-                    if let Some(k) = me.llama.keeper() {
-                        k.save_idle(std::time::Duration::from_secs(60)).await;
-                    }
-                }
-            }
-        });
+        tokio::spawn(async move { me.idle_work().await });
         // Zamanlanmış görevler ve Telegram kanalı.
         crate::schedule::spawn(self);
         crate::telegram::restart(self);
@@ -244,6 +230,38 @@ impl Core {
                 tokio::time::sleep(crate::update::INTERVAL).await;
             }
         });
+    }
+
+    /// Kullanıcıyı bekletecek işler o ara vermişken yapılır (model kullanılmıyor, canlı sohbette de bir süredir ses yok):
+    /// - Dolmaya yaklaşan sohbet toparlanır (bkz. `agent::tidy`). Model uzun süredir kullanılmıyorsa ve bağlam büyütülmüşse,
+    ///   taban bağlama rahat sığmayan sohbet de.
+    /// - Modelin okuduğu sohbet diske yazılır: başka sohbete geçince, model yeniden yüklenince ya da FerIDE çökünce baştan
+    ///   okunmaz (bkz. `kv`).
+    /// - Büyütülmüş bağlamın belleği geri verilir.
+    async fn idle_work(self: Arc<Self>) {
+        // Toparlanması denenen sohbetin son kullanımı: olmazsa yeni bir istek gelene kadar yeniden denenmez.
+        let mut tried = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if self.flights.any() || self.flights.voice_recent("") || !self.runs.lock().unwrap().is_empty() {
+                continue;
+            }
+            let st = self.llama.status();
+            let (Some(k), Some(ctx)) = (self.llama.keeper(), st.ctx) else { continue };
+            let Some(idle) = k.idle(PAUSE) else { continue };
+            let tokens = idle.tokens as i64;
+            let base = st.base_ctx.filter(|b| *b < ctx && idle.since.elapsed() > SHRINK_AFTER);
+            let limit = base.map_or(ctx * TIDY_AT / 100, |b| b / 2);
+            if let Some(chat) = idle.chat.filter(|_| tokens > limit && tried != Some(idle.since)) {
+                crate::agent::tidy(&self, &chat).await;
+                tried = k.idle(std::time::Duration::ZERO).map(|i| i.since);
+                continue;
+            }
+            k.save_idle(PAUSE).await;
+            if base.is_some() {
+                self.shrink_context(tokens).await;
+            }
+        }
     }
 
     pub fn settings(&self) -> Settings {
@@ -566,20 +584,24 @@ impl Core {
     }
 
     /// Otomatik bağlamda: `need` tokenlık istem mevcut bağlama sığmıyorsa ve bellek elveriyorsa modeli daha büyük
-    /// bağlamla yeniden başlatır (modelin eğitim sınırına kadar). Dönüş: yeni bağlantı ve bağlam boyu; büyütülemediyse
-    /// `None` (ajan o zaman eski konuşmayı özetler).
+    /// bağlamla yeniden başlatır (en çok [`GROW_MAX`] ve modelin eğitim sınırı). Dönüş: yeni bağlantı ve bağlam boyu;
+    /// büyütülemediyse `None` (ajan o zaman eski konuşmayı özetler).
     pub async fn grow_context(
         self: &Arc<Self>,
-        session: &str,
         need: i64,
         on_status: &(dyn Fn(String) + Send + Sync),
     ) -> Option<(LlmClient, i64)> {
         let st = self.resizable()?;
         let (cur, model) = (st.ctx?, st.model_path.clone()?);
+        // Model yeniden yüklenince sohbet diskten sürer. Saklanamayacaksa (disk dolu) her şey baştan okunurdu: büyütülmez.
+        if !self.llama.keeper().is_some_and(|k| k.can_keep(need.max(0) as u64)) {
+            tracing::info!("bağlam büyütülmedi: sohbetin okunmuş hali saklanamıyor (gereken ~{need})");
+            return None;
+        }
         let base = st.base_ctx.unwrap_or(cur);
         let m = model.clone();
         let info = tokio::task::spawn_blocking(move || crate::gguf::read(&m)).await.ok().flatten()?;
-        let train = info.context_length as i64;
+        let train = (info.context_length as i64).min(GROW_MAX);
         let s = self.settings();
         let mut target = None;
         for c in growth_candidates(cur, need, train) {
@@ -603,10 +625,7 @@ impl Core {
         tracing::info!("otomatik bağlam büyütülüyor: {cur} → {target} (gereken ~{need})");
         let req = StartRequest { model: model.clone(), mode: s.model.compute_mode, ctx: target as u32, auto_base: Some(base) };
         match self.llama.restart(&s, req).await {
-            Ok(new) if new.state == "ready" => {
-                *self.ctx_grown_for.lock().unwrap() = Some(session.to_string());
-                self.client_for(&new)
-            }
+            Ok(new) if new.state == "ready" => self.client_for(&new),
             other => {
                 tracing::warn!("bağlam büyütülemedi: {:?}", other.err());
                 on_status("Bağlam büyütülemedi; model önceki bağlamla yeniden açılıyor…".into());
@@ -617,40 +636,20 @@ impl Core {
         }
     }
 
-    /// Otomatik bağlam bir görev için büyütüldüyse ve şimdi başka, küçük bir sohbet başlıyorsa modeli taban bağlamla
-    /// yeniden açar: büyük bağlamın belleği serbest kalır. Aynı sohbette küçültülmez (önbelleği boşa gitmesin).
-    /// Sesli sohbette küçültülmez: model yüklenip sohbet baştan işlenirken kullanıcı dakikalarca yanıt beklerdi. Büyük
-    /// sohbet son `GROWN_KEEP` içinde kullanıldıysa da küçültülmez: ona dönülünce bağlamı yeniden büyütmek ve tüm
-    /// geçmişi baştan işlemek gerekirdi (uzun sohbette onlarca dakika).
-    pub async fn shrink_context(
-        self: &Arc<Self>,
-        session: &str,
-        need: i64,
-        voice: bool,
-        on_status: &(dyn Fn(String) + Send + Sync),
-    ) -> Option<(LlmClient, i64)> {
-        if voice || self.voice_reserved(session) || self.flights.voice_recent("") {
-            return None;
+    /// Otomatik bağlam büyütülmüştü; model uzun süredir kullanılmıyor ve son sohbet (`tokens`) taban bağlama rahat sığıyor:
+    /// model tabanla yeniden açılır, büyük bağlamın belleği serbest kalır. Yalnızca boştayken yapılır. Eskiden yeni bir
+    /// sohbetin ilk mesajında yapılıyordu; kullanıcı modelin yeniden yüklenmesini (1–2 dakika) beklerdi.
+    async fn shrink_context(&self, tokens: i64) {
+        let Some(st) = self.resizable() else { return };
+        let (Some(cur), Some(base), Some(model)) = (st.ctx, st.base_ctx, st.model_path) else { return };
+        if cur <= base || tokens > base / 2 {
+            return;
         }
-        let st = self.resizable()?;
-        let (cur, base) = (st.ctx?, st.base_ctx?);
-        let grown = self.ctx_grown_for.lock().unwrap().clone();
-        if cur <= base || need > base / 2 || grown.as_deref() == Some(session) {
-            return None;
-        }
-        if grown.is_some_and(|g| self.flights.ended_within(&g, GROWN_KEEP)) {
-            return None;
-        }
+        tracing::info!("otomatik bağlam küçültülüyor: {cur} → taban ({base})");
         let s = self.settings();
-        on_status(format!("Bağlam küçültülüyor: {}K → {}K (yeni sohbet; büyük bağlamın belleği serbest bırakılıyor)…", cur / 1024, base / 1024));
-        tracing::info!("otomatik bağlam küçültülüyor: {cur} → taban");
-        let req = StartRequest { model: st.model_path.clone()?, mode: s.model.compute_mode, ctx: 0, auto_base: None };
-        match self.llama.restart(&s, req).await {
-            Ok(new) if new.state == "ready" => {
-                *self.ctx_grown_for.lock().unwrap() = None;
-                self.client_for(&new)
-            }
-            _ => None,
+        let req = StartRequest { model, mode: s.model.compute_mode, ctx: 0, auto_base: None };
+        if let Err(e) = self.llama.restart(&s, req).await {
+            tracing::warn!("model tabanla yeniden açılamadı: {e}");
         }
     }
 
@@ -669,8 +668,16 @@ impl Core {
     }
 }
 
-/// Otomatik bağlamı büyüten sohbet bu süre içinde kullanıldıysa bağlam küçültülmez (bkz. `Core::shrink_context`).
-const GROWN_KEEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Otomatik bağlam en çok bu boya kadar büyütülür. Daha uzun sohbetin okunmuş hali diske sığmaz (yaklaşık 4–6 GB), her
+/// adımı yavaşlar ve bir kez baştan okunması gerekirse çeyrek saati aşar; onun yerine eski kısım özetlenir.
+pub const GROW_MAX: i64 = 262_144;
+
+/// Kullanıcı bu kadar süredir modelden bir şey istemediyse ara vermiştir (bkz. `Core::idle_work`).
+const PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Bağlamın bu yüzdesi dolunca sohbet ilk arada toparlanır.
+const TIDY_AT: i64 = 70;
+/// Büyütülmüş bağlam, model bu kadar süre kullanılmayınca küçültülür.
+const SHRINK_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Otomatik bağlamı büyütürken denenecek boylar (büyükten küçüğe), modelin eğitim sınırına kadar: ihtiyacın 1,5 katı ya
 /// da iki katı (sık yeniden yüklemeyi önler); o sığmazsa bir buçuk katı. Bellek bir anda modelin en büyük bağlamına

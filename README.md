@@ -49,9 +49,9 @@ Windows, Linux ve macOS'ta aynı davranış.
 - **Orkestratör ve uzman model:** hızlı ana model (ör. Qwen4-35B-A3B, Gemma 4 26B-A4B) sohbeti, notları,
   yapılacaklar listesini ve yönlendirmeyi yapar; derin kod, matematik, bilim ve siber güvenlik işlerini gerektiğinde
   yüklenen güçlü bir uzman modele (ör. Huihui-Qwen3.8-27B) verir. Ayarlar → Model.
-- **Uzun görevler:** bağlam dolunca görev durmaz. "Otomatik" bağlam bellek yettikçe modelin sınırına kadar büyür
-  (ör. 128K → 256K) ve yeni sohbette küçülür; büyüyemezse eski konuşma görevin ortasında da kısaltılır ya da modelin
-  yazdığı bir çalışma özetiyle değiştirilir. Sohbet geçmişi silinmez.
+- **Uzun görevler:** bağlam dolunca görev durmaz. "Otomatik" bağlam bellek yettikçe 256K'ya kadar büyür, uzun süre
+  kullanılmayınca küçülür; büyüyemezse eski konuşma kısaltılır ya da modelin yazdığı bir çalışma özetiyle değiştirilir.
+  Bu iş çoğu kez siz ara vermişken yapılır. Sohbet geçmişi silinmez.
 - **Beklemeden devam:** modelin okuduğu sohbetler diskte saklanır. Başka bir sohbetten dönünce ya da FerIDE'yi yeniden
   açınca uzun geçmiş baştan okunmaz; yanıt birkaç saniyede başlar.
 - **IDE:** gezgin, git durumu, CodeMirror düzenleyici, gerçek terminal, model günlüğü.

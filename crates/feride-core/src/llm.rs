@@ -139,14 +139,17 @@ pub enum Delta<'a> {
 #[derive(Default)]
 pub struct Progress {
     last: Option<Instant>,
-    /// Sunucunun şimdiye kadar okuduğu token (önbellekten gelenler dahil).
+    /// Sunucunun şimdiye kadar okuduğu token (önbellekten gelenler dahil), istemin tamamı ve önbellekten gelen kısım.
     pub read: u64,
+    pub total: u64,
+    pub cached: u64,
 }
 
 impl Progress {
     pub fn read(&mut self, chunk: &Value) -> Option<Delta<'static>> {
         let p = chunk.get("prompt_progress").filter(|p| p.is_object())?;
-        self.read = p["processed"].as_u64().unwrap_or(0);
+        let num = |k: &str| p[k].as_u64().unwrap_or(0);
+        (self.read, self.total, self.cached) = (num("processed"), num("total"), num("cache"));
         let cache = p["cache"].as_i64().unwrap_or(0);
         let total = p["total"].as_i64().unwrap_or(0) - cache;
         let done = self.read as i64 - cache;
@@ -192,6 +195,10 @@ pub struct ThinkingCaps {
     /// düşünmeden). Böylece istem öneki seviye değişse de aynı kalır ve sunucu önbelleği korunur (Gemma'da düşünme
     /// anahtarı istemin en başını değiştirir).
     pub budget: bool,
+    /// Şablon eski yanıtların düşünme bölümünü isteğe bağlı tutar (`preserve_thinking`; Qwen 3.6+). Hep tutması istenir:
+    /// yoksa her yeni kullanıcı mesajında önceki adımların yazımı değişir ve yerel model o adımları baştan okur.
+    #[serde(default)]
+    pub preserve: bool,
 }
 
 /// İstek başına düşünme ayarı. `level` sohbet şablonuna gider (Qwen 3.8'de sistem isteminin başına bir talimat ekler):
@@ -278,11 +285,27 @@ impl LlmClient {
         Some(k.prepared(&want))
     }
 
+    /// Az önce kesilen bir istek (ön hazırlık) yerel sunucudan kalkana kadar kısa süre bekler (bkz. `Keeper::settle`).
+    pub async fn settle(&self) {
+        if let Some(k) = &self.keeper {
+            k.settle().await;
+        }
+    }
+
+    /// Yerel sunucunun ölçülen okuma hızı (token/sn; henüz ölçülmediyse `Some(None)`). Yuvası izlenmeyen (uzak) sağlayıcıda
+    /// `None`.
+    pub fn read_speed(&self) -> Option<Option<f64>> {
+        Some(self.keeper.as_ref()?.speed())
+    }
+
     /// Yerel sunucuya giden düşünme alanları (`complete_once` istek gövdesine ekler).
     fn thinking_fields(&self, t: Thinking, body: &mut Value) {
         let mut kw = json!({ "enable_thinking": if self.caps.budget { true } else { t.thinks() } });
         if let Some(e) = effort_for(&self.caps.efforts, t.level) {
             kw["reasoning_effort"] = json!(e);
+        }
+        if self.caps.preserve {
+            kw["preserve_thinking"] = json!(true);
         }
         body["chat_template_kwargs"] = kw;
         if t.budget >= 0 && (self.caps.budget || t.budget > 0) {
@@ -460,7 +483,7 @@ impl LlmClient {
                     on_delta(d);
                 }
                 if let Some(s) = seat.as_mut() {
-                    s.read = progress.read;
+                    s.saw(&progress, first_token.is_some());
                 }
                 if let Some(u) = j.get("usage").filter(|u| u.is_object()) {
                     turn.prompt_tokens = u["prompt_tokens"].as_u64().or(turn.prompt_tokens);
@@ -796,7 +819,7 @@ mod tests {
 
     #[test]
     fn request_keeps_the_prompt_prefix_when_only_the_budget_changes() {
-        let caps = ThinkingCaps { efforts: vec!["low".into(), "medium".into(), "xhigh".into()], budget: true };
+        let caps = ThinkingCaps { efforts: vec!["low".into(), "medium".into(), "xhigh".into()], budget: true, preserve: true };
         let c = LlmClient::new("http://127.0.0.1:1/v1", "m", None).with_caps(caps);
         let body = |t: Thinking| {
             let mut b = json!({});
@@ -808,6 +831,7 @@ mod tests {
         // Şablona giden alanlar aynı (istem öneki değişmez), yalnızca bütçe farklı.
         assert_eq!(quick["chat_template_kwargs"], deep["chat_template_kwargs"]);
         assert_eq!(quick["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(quick["chat_template_kwargs"]["preserve_thinking"], true);
         assert_eq!(quick["chat_template_kwargs"]["reasoning_effort"], "xhigh");
         assert_eq!(quick["thinking_budget_tokens"], 0);
         assert!(deep.get("thinking_budget_tokens").is_none(), "sınırsız: alan gönderilmez");

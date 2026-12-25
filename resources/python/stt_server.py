@@ -59,6 +59,9 @@ MAX_BODY = 60 << 20
 BEAM_SIZE = int(os.environ.get("FERIDE_STT_BEAM", "5"))
 # "auto" kipinde hızlı modelin sonucu bu ortalama log-olasılığın altındaysa doğru modelle yeniden çevrilir.
 AUTO_LOGPROB = float(os.environ.get("FERIDE_STT_AUTO_LOGPROB", "-0.28"))
+# Anlaşılmayan ses (gürültü, uzaktaki konuşma) kitaplığın varsayılanıyla altı ayrı ayarla yeniden çözülür: 3 saniyelik kayıt
+# 40 saniye sürebiliyor, o sırada söylenen söz de bekliyordu. Söz en çok iki kez, kısa yoklama ("fast") bir kez çözülür.
+TRIES = (0.0, 0.4)
 
 _model_lock = threading.Lock()
 _backend = None
@@ -306,7 +309,7 @@ def remove_dc(x: np.ndarray, win: int = 801) -> np.ndarray:
     return x.astype(np.float32)
 
 
-def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None):
+def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None, tries=TRIES):
     """faster-whisper ile çevirir; (metin, ortalama log-olasılık, Türkçe olma olasılığı ya da None) döndürür."""
     # Dile bakmak için kayıt yeniden çözümlenmez: çevirinin ilk 30 saniyelik çözümü saklanır.
     first = []
@@ -319,7 +322,7 @@ def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None):
 
     model.encode = encode
     try:
-        text, logprob = _faster_text(model, audio_f32, lang, vad, prompt)
+        text, logprob = _faster_text(model, audio_f32, lang, vad, prompt, tries)
     finally:
         del model.encode
     turkish = None
@@ -335,10 +338,12 @@ def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None):
     return text, logprob, turkish
 
 
-def _faster_text(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None):
+def _faster_text(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None, tries=TRIES):
     kwargs = dict(
         language=lang or "tr",
         beam_size=BEAM_SIZE,
+        temperature=tries,
+        best_of=1,
         condition_on_previous_text=False,
         initial_prompt=prompt,
         without_timestamps=True,
@@ -393,7 +398,7 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
 
     prompt = HINTS.get(hint)
     if _backend == "openai-whisper":
-        result = _model.transcribe(audio_f32, language=lang or "tr", task="transcribe",
+        result = _model.transcribe(audio_f32, language=lang or "tr", task="transcribe", temperature=TRIES,
                                  condition_on_previous_text=False, initial_prompt=prompt)
         text = " ".join(g.get("text", "") for g in result.get("segments", []) if g.get("no_speech_prob", 0.0) < 0.65)
         return _clean(text), None
@@ -407,7 +412,7 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang: str = "tr", vad: bool = Tru
         text, lp, turkish = _faster(_get(True), audio_f32, lang, vad, prompt)
         used = "doğru"
     else:
-        text, lp, turkish = _faster(_get(False), audio_f32, lang, vad, prompt)
+        text, lp, turkish = _faster(_get(False), audio_f32, lang, vad, prompt, TRIES[:1] if quality == "fast" else TRIES)
         used = "hızlı"
         # Belirsiz ya da boş sonuç: doğru modelle bir kez daha dene.
         if quality == "hybrid" and _turbo_path and (lp < AUTO_LOGPROB or not _clean(text)):

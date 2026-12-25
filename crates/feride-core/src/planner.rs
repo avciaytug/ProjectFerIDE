@@ -130,9 +130,11 @@ fn pick(ctxs: &[i64], ubs: &[i64], vision_opts: &[bool], max_ctx: bool, ok: impl
 /// llama-server'ın RAM'de tuttuğu iki önbelleğin sınırları. İkisinin de varsayılanı büyüktür ve model GPU'da olsa
 /// bile sistem RAM'inden yer:
 /// - Bağlam kontrol noktaları (`--ctx-checkpoints`, varsayılan 32): kayan pencereli (Gemma) ve yinelemeli (Qwen 3.5+)
-///   modellerde her isteğin sonunda pencere belleğinin bir kopyası. Ajan sonraki turda buradan devam eder; bunun için
-///   son isteğin ikisi (son toplu işlemden önceki ve sondaki) yeter. Gemma 4 31B'de biri ~0,42 GiB; 30K tokenlik bir
-///   sohbette 9 tanesi (~3,7 GiB) birikiyordu.
+///   modellerde her isteğin sonunda pencere belleğinin bir kopyası. Ajan sonraki adımda buradan devam eder; noktalardan
+///   öncesi değişirse sohbetin tamamı baştan okunur. En az üçü gerekir: uzun bir okuma sona iki nokta koyar, bir
+///   sonrakinde düşen ekran görüntüsünden (`context::drop_seen_images`) önceki nokta da durmalıdır (gerçek sunucuda
+///   ölçüldü: ikisiyle bütün sohbet, üçüyle yalnızca son adım yeniden okundu). Gemma 4 31B'de biri ~0,42 GiB; 30K
+///   tokenlik bir sohbette 9 tanesi (~3,7 GiB) birikiyordu.
 /// - İstem önbelleği (`--cache-ram`, varsayılan 8 GiB): başka bir sohbete geçilince eskisinin durumu (kontrol
 ///   noktalarıyla) burada saklanır, geri dönülünce baştan işlenmez. Sunucu bu sınırdan büyük bir durumu hiç saklamaz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,13 +145,13 @@ pub struct HostCaches {
     pub cache_ram_mib: i64,
 }
 
-const MIN_CHECKPOINTS: i64 = 2;
+const MIN_CHECKPOINTS: i64 = 3;
 const MAX_CHECKPOINTS: i64 = 8;
 /// İki RAM önbelleğinin toplam üst sınırı.
 const HOST_CACHE_MAX: i64 = 4 * GIB;
 
 /// İki önbelleğe birlikte, model yüklendikten sonra kalan boş RAM'in dörtte biri ayrılır (en çok toplam RAM'in sekizde
-/// biri ve 4 GiB). Payın en çok dörtte biri kontrol noktalarına (en az 2, en çok 8 tane), kalanı istem önbelleğine
+/// biri ve 4 GiB). Payın en çok dörtte biri kontrol noktalarına (en az 3, en çok 8 tane), kalanı istem önbelleğine
 /// gider. `model_ram`: modelin RAM'de kaplayacağı bellek ([`LaunchPlan::ram_bytes`]).
 pub fn host_caches(info: Option<&GgufInfo>, hw: &HardwareInfo, model_ram: i64) -> HostCaches {
     let free = hw.ram_available_bytes as i64 - RAM_SAFETY - model_ram;
@@ -1342,11 +1344,11 @@ mod tests {
         assert_eq!(r.placement, "gpu");
         assert_eq!(r.ram_bytes, 0);
         let c = host_caches(Some(&gemma4_31b_q8()), &hw, 0);
-        assert_eq!(c, HostCaches { checkpoints: Some(2), cache_ram_mib: 3136 });
-        assert!(contains_seq(&r.args, &["--cache-ram", "3136"]), "{:?}", r.args);
-        assert!(contains_seq(&r.args, &["--ctx-checkpoints", "2"]), "{:?}", r.args);
+        assert_eq!(c, HostCaches { checkpoints: Some(3), cache_ram_mib: 2688 });
+        assert!(contains_seq(&r.args, &["--cache-ram", "2688"]), "{:?}", r.args);
+        assert!(contains_seq(&r.args, &["--ctx-checkpoints", "3"]), "{:?}", r.args);
         // İkisi birlikte toplam RAM'in sekizde birini geçmez.
-        let total = 2 * gemma4_31b_q8().checkpoint_bytes() as i64 + c.cache_ram_mib * super::MIB;
+        let total = 3 * gemma4_31b_q8().checkpoint_bytes() as i64 + c.cache_ram_mib * super::MIB;
         assert!(total <= hw.ram_total_bytes as i64 / 8, "{total}");
         // Kontrol noktası küçük modelde (Gemma 4 12B, ~0,17 GiB) daha çoğu tutulur.
         assert_eq!(host_caches(Some(&gemma4_iq2()), &hw, 0).checkpoints, Some(5));
@@ -1355,14 +1357,14 @@ mod tests {
     #[test]
     fn host_caches_follow_free_ram() {
         let mut hw = strix_carveout(96, 19.6);
-        // Model boş RAM'in çoğunu kaplıyorsa istem önbelleği kapanır; ajanın her turda devam etmesi için 2 kontrol
+        // Model boş RAM'in çoğunu kaplıyorsa istem önbelleği kapanır; ajanın her turda devam etmesi için 3 kontrol
         // noktası yine tutulur.
         let c = host_caches(Some(&gemma4_31b_q8()), &hw, 14 * GIB);
-        assert_eq!(c, HostCaches { checkpoints: Some(2), cache_ram_mib: 0 });
+        assert_eq!(c, HostCaches { checkpoints: Some(3), cache_ram_mib: 0 });
         // Tam dikkatli modelde kontrol noktası bayrağı verilmez, pay tümüyle istem önbelleğine gider.
         assert_eq!(host_caches(Some(&glm_air()), &hw, 0), HostCaches { checkpoints: None, cache_ram_mib: 3968 });
         // Mimarisi okunamayan model.
-        assert_eq!(host_caches(None, &hw, 0).checkpoints, Some(2));
+        assert_eq!(host_caches(None, &hw, 0).checkpoints, Some(3));
         // Büyük RAM'li bilgisayarda da toplam 4 GiB'ı geçmez.
         hw.ram_total_bytes = 128 * G;
         hw.ram_available_bytes = 100 * G;

@@ -280,7 +280,6 @@ pub fn start_with(core: &Arc<Core>, o: StartOptions) -> anyhow::Result<(String, 
             sid.clone(),
             Outcome { turn, reason: reason.clone(), error: error.clone(), seconds, steps: usage.steps },
         );
-        core2.flights.run_ended(&sid);
         if run.voice {
             // Kullanıcı yanıtı dinleyip yeni sorusunu sorarken model bir süre daha sesli sohbete ayrılır.
             core2.flights.voice_run_ended(&sid);
@@ -508,21 +507,6 @@ async fn run_turn(core: &Arc<Core>, run: &Arc<Run>, said: Said, turn: u32) -> an
     // Modele, sonraki turlarda dosyadan kurulacak biçim gider (sesli işareti dahil; bkz. context::model_message).
     context::push_user(&mut messages, context::model_message(&saved_umsg));
 
-    // Otomatik bağlam başka bir sohbet için büyütülmüştü ve bu sohbet küçükse: belleği geri ver.
-    if llm.is_local() {
-        let meter = ratio.map(context::Meter::with_ratio).unwrap_or_default();
-        let need = meter.tokens(&messages, context::tools_tokens(&tool_specs));
-        if let Some((l, c)) = core.shrink_context(&sid, need, run.voice, &status).await {
-            note(&ctx, format!("Bağlam küçültüldü: {}K → {}K (büyük bağlamın belleği serbest bırakıldı).", n_ctx / 1024, c / 1024));
-            *ctx.llm.write().unwrap() = l;
-            ctx.n_ctx.store(c, std::sync::atomic::Ordering::Relaxed);
-        }
-        let req = Reading { llm: &ctx.llm(), tools: &tool_specs, thinking: ctx.thinking, cache: ctx.cache(), meter: &meter, voice: run.voice };
-        if let Some(kept) = shorten_long_history(core, &meta, &workspace, &shell, &mut messages, &req) {
-            ctx.fixed.store(kept.fixed, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
     agent_loop(&ctx, &mut messages, &tool_specs).await
 }
 
@@ -547,7 +531,6 @@ fn opening(core: &Core, meta: Option<&SessionMeta>, workspace: &Path, shell: &Sh
     let (kept, news) = prompt::Kept::resolve(stored, &fresh, prompt_key(&model, tools, &compacted), size);
     let mut messages = vec![json!({"role": "system", "content": kept.system})];
     messages.extend(view);
-    context::elide_browser(&mut messages);
     Opening { messages, kept, news }
 }
 
@@ -611,38 +594,50 @@ const BACKGROUND_LIMIT: f64 = 120.0;
 const READ_SPEED: f64 = 400.0;
 
 impl Reading<'_> {
-    /// Sohbetin tamamı zaten modelin yuvasında mı, değilse geçmişin okunması kaç saniye sürer? Sistem istemi ve araçlar
-    /// sayılmaz: her durumda okunurlar. Okunmuş sohbet saklanmıyorsa (uzak sağlayıcı) `None`.
+    /// Bu mesajların tamamı zaten modelin yuvasında mı, değilse okunmaları kaç saniye sürer? Sistem istemi ve araçlar
+    /// sayılmaz: her durumda okunurlar. Yuva izlenmiyorsa (uzak sağlayıcı) `None`.
     fn left(&self, messages: &[Value]) -> Option<(bool, f64, f64)> {
         let ready = self.llm.prepared(messages, self.tools, self.thinking, self.cache)?;
         let speed = ready.speed.unwrap_or(READ_SPEED);
-        let head = self.meter.tokens(&messages[..1], context::tools_tokens(self.tools));
-        let left = self.meter.tokens(&messages[1..], 0) - (ready.tokens as i64 - head).max(0);
+        let left = self.meter.tokens(&messages[ready.messages.clamp(1, messages.len())..], 0);
         Some((ready.seated, left as f64 / speed, speed))
     }
 }
 
-/// Uzun bir sohbetin okunmuş hali saklı değilse (FerIDE'nin eski sürümünden kalma sohbet, model değişti) geçmişin tamamını
-/// okumak dakikalar sürer. O zaman eski kısmın yerine dökümü geçer. Okunmuş hal bundan sonra saklandığı için aynı sohbette
-/// bir daha gerekmez. Dönüş: kısaltıldıysa sohbetin yeni istemi.
+/// Uzun bir sohbetin okunmuş hali yoksa (FerIDE'nin eski sürümünden kalma sohbet, model değişti, sunucu çöktü ya da araya
+/// giren iş yuvayı aldı ve durum saklanamadı) geçmişin tamamını okumak dakikalar sürer. O zaman eski kısmın yerine dökümü
+/// geçer; beklemeyi en az yarıya indirmeyecekse sohbete dokunulmaz. `sent`: modele daha önce gitmiş mesaj sayısı; yalnızca
+/// onların yeniden okunması sayılır (yeni mesaj ve yeni araç sonuçları her durumda okunur). Dönüş: kısaltıldıysa sohbetin
+/// yeni istemi.
 fn shorten_long_history(
     core: &Core,
     meta: &SessionMeta,
     workspace: &Path,
     shell: &Shell,
     messages: &mut Vec<Value>,
+    sent: usize,
     r: &Reading<'_>,
 ) -> Option<prompt::Kept> {
-    let (_, secs, speed) = r.left(messages)?;
+    let (_, secs, speed) = r.left(&messages[..sent.clamp(1, messages.len())])?;
     let (limit, target) = READ_LIMITS[r.voice as usize];
     if secs <= limit {
         return None;
     }
-    let keep = ((target * speed) as i64).clamp(2000, 24_000);
-    let todos = todo_lines(core, &meta.id);
-    let c = context::shorten(messages, keep, r.meter, r.tools, &todos, &core.sessions.messages_file(&meta.id))?;
+    let mut short = messages.clone();
+    let c = digest(core, &meta.id, &mut short, target * speed, r)?;
+    let head = r.meter.tokens(&short[..1], context::tools_tokens(r.tools));
+    if (c.after - head) as f64 / speed > secs / 2.0 {
+        return None;
+    }
+    *messages = short;
     tracing::info!("uzun sohbet kısaltılarak açıldı ({secs:.0} sn okunacaktı): {} → {} token", c.before, c.after);
     Some(save_compaction(core, meta, workspace, shell, messages, r.tools, &c))
+}
+
+/// Eski kısmın yerine modele danışmadan dökümünü koyar; son `keep` token olduğu gibi kalır.
+fn digest(core: &Core, session: &str, messages: &mut Vec<Value>, keep: f64, r: &Reading<'_>) -> Option<context::Compaction> {
+    let todos = todo_lines(core, session);
+    context::shorten(messages, (keep as i64).clamp(2000, 24_000), r.meter, r.tools, &todos, &core.sessions.messages_file(session))
 }
 
 /// Ajanın yapılacaklar listesi (özetlere eklenir).
@@ -691,6 +686,81 @@ pub async fn prewarm(core: &Arc<Core>, session_id: Option<String>, live: bool) {
     emit(core, sid.as_deref().unwrap_or(""), "prewarm", json!({"done": true}));
 }
 
+/// Sohbetin tur dışında modele gidecek hali (ön hazırlık, boştayken toparlama).
+struct Draft {
+    meta: Option<SessionMeta>,
+    /// Sohbet dosyasındaki kayıt sayısı.
+    rows: usize,
+    workspace: PathBuf,
+    shell: Shell,
+    tools: Vec<Value>,
+    meter: context::Meter,
+    messages: Vec<Value>,
+    kept: prompt::Kept,
+}
+
+fn draft(core: &Core, sid: Option<&str>) -> anyhow::Result<Draft> {
+    let meta = sid.map(|s| core.sessions.meta(s)).transpose()?;
+    let history = sid.map(|s| core.sessions.messages(s)).transpose()?.unwrap_or_default();
+    let workspace = meta.as_ref().and_then(|m| m.workspace.clone()).filter(|w| w.is_dir()).unwrap_or_else(|| core.workspace());
+    let shell = Shell::detect(&core.paths, &core.settings().agent.shell);
+    let tools = tool_specs_for(core, false, true);
+    let meter = history.iter().rev().find_map(|m| m["usage"]["ratio"].as_f64()).map(context::Meter::with_ratio).unwrap_or_default();
+    let rows = history.len();
+    let Opening { messages, kept, .. } = opening(core, meta.as_ref(), &workspace, &shell, &tools, history);
+    Ok(Draft { meta, rows, workspace, shell, tools, meter, messages, kept })
+}
+
+/// Bağlamı dolmaya yaklaşan sohbeti kullanıcı ara vermişken toparlar: eski kısmını özetletir, yeni halini modele okutur.
+/// Yoksa aynı iş sohbetin ortasında yapılır, kullanıcı beklerdi. Bu sırada bir mesaj gelirse iş bırakılır ve sohbet olduğu
+/// gibi, okunmuş haliyle sürer.
+pub async fn tidy(core: &Arc<Core>, sid: &str) {
+    match tidy_inner(core, sid).await {
+        Ok(true) => prewarm(core, Some(sid.to_string()), false).await,
+        Ok(false) => {}
+        Err(e) => tracing::warn!("sohbet toparlanamadı: {e}"),
+    }
+}
+
+async fn tidy_inner(core: &Arc<Core>, sid: &str) -> anyhow::Result<bool> {
+    let (llm, n_ctx, _vision) = core.llm(&|_| {}).await?;
+    let cancel = CancellationToken::new();
+    let _flight = core.flights.begin(sid, true, Some(cancel.clone()));
+    let Draft { meta, rows, workspace, shell, tools, meter, mut messages, kept } = draft(core, Some(sid))?;
+    let (Some(meta), Some(speed)) = (meta, llm.read_speed()) else { return Ok(false) };
+    let settings = core.settings();
+    let cache = crate::llm::Cache { owner: Some(sid), fixed: kept.fixed };
+    // Özeti, sohbeti zaten okumuş olan model yazar; sohbet yuvada değilse baştan okumak dakikalar sürerdi.
+    let seated = |t: &crate::llm::Thinking| {
+        let r = Reading { llm: &llm, tools: &tools, thinking: *t, cache, meter: &meter, voice: false };
+        r.left(&messages).is_some_and(|(seated, ..)| seated)
+    };
+    let Some(thinking) = [false, true].map(|voice| thinking::for_turn(&settings, "", voice)).into_iter().find(seated) else { return Ok(false) };
+    let inp = context::CompactInput {
+        n_ctx,
+        tools: &tools,
+        thinking,
+        todos: todo_lines(core, sid),
+        overflow: false,
+        cache,
+        reread: Some((speed.unwrap_or(READ_SPEED) * REREAD_LIMIT) as i64),
+        file: Some(core.sessions.messages_file(sid)),
+    };
+    let c = match context::compact(&mut messages, &inp, &meter, &llm, &cancel, &|_| {}).await {
+        Ok(Some(c)) => c,
+        Ok(None) | Err(crate::llm::LlmError::Cancelled) => return Ok(false),
+        Err(e) => anyhow::bail!(e.to_string()),
+    };
+    // Liste kilitliyken yeni tur başlayamaz: arada mesaj geldiyse (ya da geri alındıysa) sohbet olduğu gibi kalır.
+    let runs = core.runs.lock().unwrap();
+    if cancel.is_cancelled() || runs.contains_key(sid) || core.sessions.messages(sid)?.len() != rows {
+        return Ok(false);
+    }
+    tracing::info!("sohbet ara verilmişken toparlandı ({}): {} → {} token", c.kind, c.before, c.after);
+    save_compaction(core, &meta, &workspace, &shell, &mut messages, &tools, &c);
+    Ok(true)
+}
+
 async fn prewarm_inner(core: &Arc<Core>, sid: Option<&str>, live: bool) -> anyhow::Result<()> {
     let name = sid.unwrap_or("");
     if live {
@@ -708,13 +778,7 @@ async fn prewarm_inner(core: &Arc<Core>, sid: Option<&str>, live: bool) -> anyho
     let cancel = CancellationToken::new();
     let flight = core.flights.begin(name, true, Some(cancel.clone()));
     let settings = core.settings();
-    let meta = sid.map(|s| core.sessions.meta(s)).transpose()?;
-    let history = sid.map(|s| core.sessions.messages(s)).transpose()?.unwrap_or_default();
-    let workspace = meta.as_ref().and_then(|m| m.workspace.clone()).filter(|w| w.is_dir()).unwrap_or_else(|| core.workspace());
-    let shell = Shell::detect(&core.paths, &settings.agent.shell);
-    let tools = tool_specs_for(core, false, true);
-    let meter = history.iter().rev().find_map(|m| m["usage"]["ratio"].as_f64()).map(context::Meter::with_ratio).unwrap_or_default();
-    let Opening { mut messages, mut kept, .. } = opening(core, meta.as_ref(), &workspace, &shell, &tools, history);
+    let Draft { meta, workspace, shell, tools, meter, mut messages, mut kept, .. } = draft(core, sid)?;
     let thinking = thinking::for_turn(&settings, "", live);
     let mut owner = sid;
     let cache = crate::llm::Cache { owner, fixed: kept.fixed };
@@ -724,7 +788,8 @@ async fn prewarm_inner(core: &Arc<Core>, sid: Option<&str>, live: bool) -> anyho
             return Ok(());
         }
         if let Some(m) = meta.as_ref().filter(|_| live) {
-            if let Some(k) = shorten_long_history(core, m, &workspace, &shell, &mut messages, &req) {
+            let all = messages.len();
+            if let Some(k) = shorten_long_history(core, m, &workspace, &shell, &mut messages, all, &req) {
                 kept = k;
             }
         } else if secs > BACKGROUND_LIMIT {
@@ -917,9 +982,23 @@ fn cycle_period(h: &[CallRec]) -> Option<usize> {
 const CONTINUE_NUDGE: &str = "[FerIDE] Önceki yanıtın uzunluk sınırına takılıp yarıda kesildi (bağlam yer açmak için \
 düzenlendi). Görevi bitirmedin: kaldığın yerden devam et. Uzun içerikleri parçalara böl.";
 
+/// Sıkıştırmadan sonra sohbetin baştan okunması yaklaşık en çok bu kadar sürsün (sn).
+const REREAD_LIMIT: f64 = 60.0;
+
+/// [`make_room`] ne yaptı?
+enum Room {
+    /// Yer vardı ya da açılamadı; geçmiş aynı.
+    Same,
+    /// Bağlam büyütüldü; geçmiş aynı.
+    Grown,
+    /// Eski konuşma kısaltıldı.
+    Compacted,
+}
+
 /// Bir sonraki model adımı için bağlamda yer açar: Otomatik bağlamda bellek elverirse bağlamı büyütür, yoksa eski
-/// konuşmayı sıkıştırır. `overflow`: sunucu istemin sığmadığını bildirdi (tahmin ne derse desin yer aç).
-/// Dönüş: bir şey değişti mi. Yalnızca iptal hata döndürür.
+/// konuşmayı sıkıştırır. Sesli sohbette ikisi de uzun sürer (model yeniden yüklenir ya da özet yazar): eski kısmın yerine
+/// hemen dökümü konur. `overflow`: sunucu istemin sığmadığını bildirdi (tahmin ne derse desin yer aç). Yalnızca iptal hata
+/// döndürür.
 async fn make_room(
     ctx: &ToolCtx,
     messages: &mut Vec<Value>,
@@ -927,40 +1006,60 @@ async fn make_room(
     meter: &context::Meter,
     overflow: bool,
     status: &(dyn Fn(String) + Send + Sync),
-) -> Result<bool, crate::llm::LlmError> {
+) -> Result<Room, crate::llm::LlmError> {
     let tools_est = context::tools_tokens(tool_specs);
     let n_ctx = ctx.n_ctx();
     let need = meter.tokens(messages, tools_est);
     if !overflow && need <= n_ctx - context::out_reserve(n_ctx) {
-        return Ok(false);
+        return Ok(Room::Same);
     }
+    let save = |messages: &mut Vec<Value>, c: &context::Compaction| {
+        tracing::info!("bağlam sıkıştırıldı ({}): {} → {} token", c.kind, c.before, c.after);
+        if ctx.depth == 0 {
+            if let Ok(meta) = ctx.core.sessions.meta(&ctx.session_id) {
+                let kept = save_compaction(&ctx.core, &meta, &ctx.workspace, &ctx.shell, messages, tool_specs, c);
+                ctx.fixed.store(kept.fixed, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    };
+    let speed = ctx.llm().read_speed().map(|v| v.unwrap_or(READ_SPEED));
+    if let Some(v) = speed.filter(|_| ctx.run.voice && ctx.depth == 0) {
+        let llm = ctx.llm();
+        let req = Reading { llm: &llm, tools: tool_specs, thinking: ctx.thinking, cache: ctx.cache(), meter, voice: true };
+        let mut short = messages.clone();
+        if let Some(c) = digest(&ctx.core, &ctx.session_id, &mut short, READ_LIMITS[1].0 * v, &req) {
+            if c.after <= n_ctx - context::out_reserve(n_ctx) {
+                *messages = short;
+                save(messages, &c);
+                return Ok(Room::Compacted);
+            }
+        }
+    }
+    let mut room = Room::Same;
     // 1) Otomatik bağlam ve yeterli bellek: bağlamı büyüt, konuşma olduğu gibi kalsın (yalnızca ana model).
     if ctx.llm().is_local() && !ctx.expert {
-        if let Some((llm, new_ctx)) = ctx.core.grow_context(&ctx.session_id, need, status).await {
+        if let Some((llm, new_ctx)) = ctx.core.grow_context(need, status).await {
             *ctx.llm.write().unwrap() = llm;
             ctx.n_ctx.store(new_ctx, std::sync::atomic::Ordering::Relaxed);
             note(ctx, format!("Bağlam büyütüldü: {}K → {}K. Bellek yettiği için konuşma olduğu gibi korunuyor.", n_ctx / 1024, new_ctx / 1024));
+            room = Room::Grown;
             if need <= new_ctx - context::out_reserve(new_ctx) {
-                return Ok(true);
+                return Ok(room);
             }
         }
     }
     // 2) Eski konuşmayı kısalt ya da özetle.
     let todos = if ctx.depth == 0 { todo_lines(&ctx.core, &ctx.session_id) } else { String::new() };
-    let inp = context::CompactInput { n_ctx: ctx.n_ctx(), tools: tool_specs, thinking: ctx.thinking, todos, overflow, cache: ctx.cache() };
+    let reread = speed.map(|v| (v * REREAD_LIMIT) as i64);
+    let file = (ctx.depth == 0).then(|| ctx.core.sessions.messages_file(&ctx.session_id));
+    let inp = context::CompactInput { n_ctx: ctx.n_ctx(), tools: tool_specs, thinking: ctx.thinking, todos, overflow, cache: ctx.cache(), reread, file };
     // Özetleme de modele giden bir istektir: süren istek sayılır (model bu arada yeniden başlatılmaz).
     let _flight = (ctx.llm().is_local() && !ctx.expert).then(|| ctx.core.flights.begin(&ctx.session_id, false, None));
     let Some(c) = context::compact(messages, &inp, meter, &ctx.llm(), &ctx.cancel, status).await? else {
-        return Ok(false);
+        return Ok(room);
     };
-    tracing::info!("bağlam sıkıştırıldı ({}): {} → {} token", c.kind, c.before, c.after);
-    if ctx.depth == 0 {
-        if let Ok(meta) = ctx.core.sessions.meta(&ctx.session_id) {
-            let kept = save_compaction(&ctx.core, &meta, &ctx.workspace, &ctx.shell, messages, tool_specs, &c);
-            ctx.fixed.store(kept.fixed, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    Ok(true)
+    save(messages, &c);
+    Ok(Room::Compacted)
 }
 
 /// Asıl döngü. `messages[0]` sistem mesajı. Ana ajan ve alt ajan aynı döngüyü kullanır.
@@ -1075,6 +1174,21 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, tool_specs: &[Valu
     // Art arda bağlam aşımı ve yarıda kesilen yanıt sayıları (sonsuz döngüye girmesin).
     let mut overflows = 0u32;
     let mut cuts = 0u32;
+    // Modele daha önce gitmiş mesaj sayısı (ilk adımda: turu başlatan mesaj dışında hepsi). Bunların okunmuş hali yittiyse
+    // sohbet baştan okunmaz, kısaltılır.
+    let mut sent = messages.len().saturating_sub(1).max(1);
+    let shorten = |messages: &mut Vec<Value>, sent: &mut usize, meter: &context::Meter| {
+        let llm = ctx.llm();
+        let Some(meta) = (is_main && llm.is_local()).then(|| core.sessions.meta(sid).ok()).flatten() else { return false };
+        let req = Reading { llm: &llm, tools: tool_specs, thinking: ctx.thinking, cache: ctx.cache(), meter, voice: ctx.run.voice };
+        let Some(kept) = shorten_long_history(core, &meta, &ctx.workspace, &ctx.shell, messages, *sent, &req) else { return false };
+        ctx.fixed.store(kept.fixed, std::sync::atomic::Ordering::Relaxed);
+        *sent = 1;
+        true
+    };
+    if is_main {
+        ctx.llm().settle().await; // kesilen ön hazırlık yuvadan kalksın
+    }
     for step in 1..=max_steps {
         if ctx.cancel.is_cancelled() {
             return Ok("cancelled".into());
@@ -1087,9 +1201,13 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, tool_specs: &[Valu
         if is_main {
             take_steer(ctx, messages)?;
         }
-        context::elide_browser(messages);
+        context::drop_seen_images(messages);
+        compacted |= shorten(messages, &mut sent, &meter);
         match make_room(ctx, messages, tool_specs, &meter, false, &status).await {
-            Ok(changed) => compacted |= changed,
+            Ok(Room::Same) => {}
+            // Model yeniden yüklendi: sohbetin okunmuş hali diskten dönmeli; dönemiyorsa baştan okunmaz.
+            Ok(Room::Grown) => compacted |= shorten(messages, &mut sent, &meter),
+            Ok(Room::Compacted) => (compacted, sent) = (true, 1),
             Err(_) => return Ok("cancelled".into()),
         }
         let llm = ctx.llm();
@@ -1144,7 +1262,8 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, tool_specs: &[Valu
                 }
                 status("İstem modelin bağlamına sığmadı; yer açılıp adım yeniden deneniyor…".into());
                 match make_room(ctx, messages, tool_specs, &meter, true, &status).await {
-                    Ok(changed) => compacted |= changed,
+                    Ok(Room::Compacted) => (compacted, sent) = (true, 1),
+                    Ok(_) => {}
                     Err(_) => return Ok("cancelled".into()),
                 }
                 continue;
@@ -1174,6 +1293,7 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, tool_specs: &[Valu
             }
         };
         overflows = 0;
+        sent = messages.len();
         // Gerçek istem uzunluğuyla ölçeri ayarla (bu adımda gönderilen mesajlar henüz değişmedi).
         if let Some(p) = turn.prompt_tokens {
             meter.observe(p as i64, messages, tools_est);
@@ -1418,8 +1538,8 @@ async fn agent_loop(ctx: &ToolCtx, messages: &mut Vec<Value>, tool_specs: &[Valu
             if images.is_empty() {
                 messages.push(tool_msg.clone());
             } else {
-                // Görsel destekli yerel model: görsel (ör. tarayıcı ekran görüntüsü) araç sonucunun içinde gider.
-                // Oturum dosyasına yalnızca metin yazılır; eski görseller bağlamdan atılır (context::elide_browser).
+                // Görsel destekli yerel model: görsel (ör. tarayıcı ekran görüntüsü) araç sonucunun içinde bir kez gider.
+                // Oturum dosyasına yalnızca metin yazılır; sonraki istekte görsel düşer (context::drop_seen_images).
                 let mut parts = vec![json!({"type": "text", "text": output})];
                 parts.extend(images.iter().map(|u| json!({"type": "image_url", "image_url": {"url": u}})));
                 messages.push(json!({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": parts}));

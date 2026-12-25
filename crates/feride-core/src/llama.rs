@@ -681,10 +681,17 @@ impl LlamaManager {
                 }
             }
         }
-        let size = info.clone();
-        let ubatch = plan.ubatch.clamp(64, 2048) as u64;
-        let size = move |n: u64| size.as_ref().map_or(n * 100_000, |i| i.kv_bytes(n, ubatch) + 8 * i.checkpoint_bytes());
-        let keeper = kv_dir.and_then(|d| Keeper::open(kv::root(&self.paths), d, &base_url, key.clone(), ctx.max(0) as u64, Box::new(size)));
+        let keeper = (self.topic == "model").then(|| {
+            let (size, ubatch) = (info.clone(), plan.ubatch.clamp(64, 2048) as u64);
+            // Tam dikkatli model okuduğunun her noktasına dönebilir; öbürleri yalnızca kontrol noktalarına.
+            let points = plan.args.windows(2).find(|w| w[0] == "--ctx-checkpoints").and_then(|w| w[1].parse().ok()).unwrap_or(32usize);
+            let rewind = match info.as_ref().is_some_and(|i| i.checkpoint_bytes() == 0) {
+                true => kv::Rewind::Anywhere,
+                false => kv::Rewind::Points(points),
+            };
+            let size = move |n: u64| size.as_ref().map_or(n * 100_000, |i| i.kv_bytes(n, ubatch) + points as u64 * i.checkpoint_bytes());
+            Keeper::open(kv::root(&self.paths), kv_dir, &base_url, key.clone(), ctx.max(0) as u64, rewind, Box::new(size))
+        });
         *self.conn.lock().unwrap() = Some(Conn { port, key, keeper, rt: tokio::runtime::Handle::current() });
         let st = ModelStatus {
             state: "ready".into(),
@@ -705,7 +712,7 @@ impl LlamaManager {
             base_ctx: if auto_ctx { req.auto_base.or(Some(ctx)) } else { None },
             caps: info
                 .as_ref()
-                .map(|i| crate::llm::ThinkingCaps { efforts: i.reasoning_efforts.clone(), budget: i.thinking_tags })
+                .map(|i| crate::llm::ThinkingCaps { efforts: i.reasoning_efforts.clone(), budget: i.thinking_tags, preserve: i.preserve_thinking })
                 .unwrap_or_default(),
             speculative: mtp.then(|| "MTP".to_string()),
         };
@@ -771,7 +778,9 @@ impl LlamaManager {
             }
             g.kill = None;
         }
-        *self.conn.lock().unwrap() = None;
+        if let Some(k) = self.conn.lock().unwrap().take().and_then(|c| c.keeper) {
+            k.crashed();
+        }
         let s = self.status();
         let logs = self.logs();
         let msg = format!("Model sunucusu beklenmedik şekilde kapandı. {}", explain_failure(&logs.join("\n"), code));
@@ -801,7 +810,7 @@ impl LlamaManager {
                 keeper.close().await;
                 let _ = tx.send(());
             });
-            let _ = rx.recv_timeout(Duration::from_secs(14));
+            let _ = rx.recv_timeout(Duration::from_secs(23));
         }
         if let Some(k) = kill {
             k.kill_tree();
