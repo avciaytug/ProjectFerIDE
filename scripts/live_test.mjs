@@ -1174,6 +1174,10 @@ await scenario('başkası: izin ancak tanınan sesin "evet"iyle verilir', async 
   await say('hayır istemiyorum yapma bunu', { who: 'eş' });
   await advance(2000);
   check(!sim.answers.length && skips().length === 1, `başkasının hayırı: ${JSON.stringify(sim.answers)}`);
+  await say('hayır olmaz', { who: 'eş' });
+  await advance(2000);
+  check(!sim.answers.length && /^Anlayamadım/.test(answers().at(-1).text), `kısa sözde sessiz kalınmaz: ${JSON.stringify(sim.answers)} ${answers().at(-1).text}`);
+  await advance(4000);
   await say('evet');
   await advance(1500);
   check(!sim.answers.length, 'kısa "evet"ten emin olunamaz');

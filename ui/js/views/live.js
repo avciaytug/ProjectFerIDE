@@ -217,7 +217,7 @@ async function introduceAndReturn() {
 /** Tanıtılan ses değişti ya da silindi. `mic`: tanıtıldığı mikrofon. */
 export function speakerChanged(sp, mic = null) {
   speaker = sp;
-  ownerMic = store('live.ownerMic', mic);
+  store('live.ownerMic', ownerMic = mic);
   if (L) showGuard();
 }
 
@@ -1676,7 +1676,7 @@ function judge(who, u = {}) {
     return guarding() && !(u.inside && matchWake(u.text) === null) ? who : 'unsure';
   }
   if (who === 'me') {
-    if (ownerMic !== L.mic.label) ownerMic = store('live.ownerMic', L.mic.label);
+    if (ownerMic !== L.mic.label) store('live.ownerMic', ownerMic = L.mic.label);
     if (u.frames) L.mineDb = loudness(u.frames, 0.75);
     if (L.paused === 'auto') { L.paused = false; showGuard(); note('Sesini tanıdım; yine yalnızca seni dinliyorum.'); }
   }
@@ -1687,7 +1687,13 @@ function judge(who, u = {}) {
 function skipOther(text, u) {
   L.otherAt = Math.max(L.otherAt, u.endAt);
   const asked = !!u.approval && L.approval?.id === u.approval;
-  if (asked && approvalAnswer(text) === 'allow') { nothingHeard(); askAgain(UNSURE_TEXT); return; }
+  // Kısa sözde ses güç ayırt edilir: tek başına "hayır" kullanıcının olabilir. Sayılmaz ama sessiz de kalınmaz.
+  const answer = asked && approvalAnswer(text);
+  if (answer === 'allow' || (answer && text.trim().split(/\s+/).length < 3)) {
+    nothingHeard();
+    askAgain(answer === 'allow' ? UNSURE_TEXT : UNCLEAR_TEXT);
+    return;
+  }
   // Kullanıcının sesi bu mikrofonda tanınmışken yok sayılan söz büyük olasılıkla gerçekten başkasınındır. Aynı sözü yineleyen
   // ya da Feride'ye seslenen kişi ise sesi yanlış tanınan kullanıcı olabilir.
   const again = L.skips.some((x) => performance.now() - x.at < 30000 && echoOf(text, x.text));
