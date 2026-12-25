@@ -1495,8 +1495,10 @@ function heard(u, r) {
   // "Dur" uygulandı, bu da onun devamı ("… bir dakika", "… artık"): mesaj değildir.
   if (me.cmd && u.startAt - me.cmd.endAt < 1000 && isStop(`${me.cmd.text} ${words}`)) { nothingHeard(); return; }
   if (!echo && r.turkish >= DOUBT[0] && r.turkish < DOUBT[1]) me.doubtAt = performance.now();
+  // Tanınan kullanıcının cümlesi ortam sesi değildir. Bir iki sözcük ise öksürüğünden de uydurulabilir; izinde de emin olunur.
+  const mine = who === 'me' && !asked && words.split(' ').length > 2;
   // "Dur", "sus" ve "Hey Feride" gürültüden uydurulmuyor: uğultunun içinde söylenince de geçerlidir.
-  const ambient = !!r.ambient && !echo && !isStop(words) && findWake(words) === null;
+  const ambient = !!r.ambient && !echo && !mine && !isStop(words) && findWake(words) === null;
   if (ambient || r.error || echo || !meaningful(words, u.voicedMs)) {
     if (weak(u)) weakMiss();
     if (ambient) showSkip(words, 'ambient', !asked);

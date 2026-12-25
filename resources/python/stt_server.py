@@ -325,7 +325,11 @@ def _faster(model, audio_f32: np.ndarray, lang: str, vad: bool, prompt=None):
     turkish = None
     if first and text:
         try:
-            turkish = float(dict(model.model.detect_language(first[0])[0]).get("<|tr|>", 0.0))
+            langs = model.model.detect_language(first[0])[0]  # en olasıdan başlayarak
+            turkish = float(dict(langs).get("<|tr|>", 0.0))
+            # Arkasında başka konuşmalar duyulan Türkçe, İzlandaca sanılıyor (bkz. voice.rs, LIKE_TURKISH).
+            if langs[0][0] == "<|is|>":
+                turkish += float(langs[0][1])
         except Exception as e:
             log.warning("Kaydın diline bakılamadı: %s", e)
     return text, logprob, turkish

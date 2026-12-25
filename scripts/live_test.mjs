@@ -892,6 +892,23 @@ await scenario('ortam: kalabalıktan gelen "evet" izin vermez, Feride yeniden so
     await advance(3000);
   }
 });
+await scenario('ortam: tanınan kullanıcının kuşkulu cümlesi elenmez; tek sözcüğü elenir, izin yanıtı yinelenir', async () => {
+  for (const onlyMe of [false, true]) {
+    await open({ onlyMe });
+    await say('biz de ağaçların altına oturduk', { speech: 0.8, turkish: 0.001 });
+    await advance(4000);
+    check(users().length === (onlyMe ? 1 : 0) && skips().length === (onlyMe ? 0 : 1), `${onlyMe}: ${JSON.stringify([users(), skips().map((x) => x.textContent)])}`);
+  }
+  await say('teşekkürler', { speech: 0.8, turkish: 0.001, ms: 1200 });
+  await advance(4000);
+  check(users().length === 1 && skips().length === 1, JSON.stringify([users(), skips().map((x) => x.textContent)]));
+  await open({ onlyMe: true, model: () => ({ tool: 'dosyayı sil', approval: 'o1', toolMs: 300 }) });
+  await say('şu eski dosyayı sil');
+  await advance(11000);
+  await say('evet sana izin veriyorum', { speech: 0.8, turkish: 0.001 });
+  await advance(2500);
+  check(!sim.answers.length && /Sesini tam seçemedim/.test(answers().at(-1).text), JSON.stringify([sim.answers, answers().at(-1).text]));
+});
 await scenario('ortam: uğultuyla aynı kayıtta çevrilen gerçek söz elenmez', async () => {
   await open({ sttMs: 4000, gpuBusy: true });
   await say('merhaba feride nasılsın');

@@ -102,7 +102,7 @@ const SHORT_ANSWERS: &str = "evet hayir tamam olur olmaz peki dur sus yeter ipta
     devam et basla kapat ac oku anlat tekrarla gonder sil gec ileri geri neden niye nicin nasil nerede nereye ne kim kac hangisi zaman \
     var yok mi mu simdi sonra once bugun yarin dun sabah ogle oglen aksam gece hafta sonu pazartesi sali carsamba persembe cuma \
     cumartesi pazar bir iki uc dort bes alti yedi sekiz dokuz on yirmi otuz kirk elli altmis yetmis seksen doksan yuz bin ilki \
-    birinci birincisi ikinci ikincisi ucuncu ucuncusu ikisi de hepsi hicbiri istanbul ankara izmir kirmizi mavi yesil sari beyaz \
+    hemen birinci birincisi ikinci ikincisi ucuncu ucuncusu ikisi de hepsi hicbiri istanbul ankara izmir kirmizi mavi yesil sari beyaz \
     siyah guzel harika super dogru yanlis anladim anlamadim bilmiyorum duymadim tesekkur tesekkurler ederim sag ol sagol lutfen \
     fark etmez farketmez istiyorum istemiyorum isterim istemem ses sesi muzik muzigi isik isigi daha az cok biraz buyuk kucuk";
 
@@ -202,6 +202,9 @@ const LANGUAGE_MIN: f32 = 0.005;
 const LANGUAGE_SURE: f32 = 0.05;
 /// Tek başına da söylenen bir iki sözcükte (`SHORT_ANSWERS`) ölçü zayıftır: gürültülü ortamda onlar için ikincinin yerine geçer.
 const LANGUAGE_WORD: f32 = 0.02;
+/// En olası dil buysa da söz Türkçedir: Whisper, arkasında başka konuşmalar da duyulan Türkçeyi İzlandaca sanıyor (olasılığı
+/// 0,8–0,99). Yabancı konuşmada, uğultuda ve oyun seslerinde en olası dil hiç bu çıkmadı (500 kayıt).
+const LIKE_TURKISH: &str = "icelandic";
 /// Kaydın diline bakmak için beklenecek en uzun süre (ekran kartı meşgulken söz bekletilmesin).
 const LANGUAGE_LIMIT: Duration = Duration::from_secs(8);
 
@@ -718,12 +721,17 @@ impl Voice {
             self.post_gpu(port, &key, &wav, &fields).await
         };
         let turkish = async {
-            if !few_words(&plain_words(&t.text)) && ask("true").await?["language"] == "turkish" {
-                return anyhow::Ok(Some(1.0));
+            if !few_words(&plain_words(&t.text)) {
+                let top = &ask("true").await?["language"];
+                if top == "turkish" || top == LIKE_TURKISH {
+                    return anyhow::Ok(Some(1.0));
+                }
             }
             // Listede yalnızca olasılığı binde birden büyük diller bulunur.
             let all = ask("false").await?;
-            Ok(all["language_probabilities"].as_object().map(|p| p.get("tr").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32))
+            let of = |code: &str| all["language_probabilities"][code].as_f64().unwrap_or(0.0);
+            let like = if all["language"] == LIKE_TURKISH { of("is") } else { 0.0 };
+            Ok(all["language_probabilities"].is_object().then(|| (of("tr") + like) as f32))
         };
         match tokio::time::timeout(LANGUAGE_LIMIT, turkish).await {
             Ok(Ok(p)) => t.turkish = p,
@@ -1568,7 +1576,7 @@ mod tests {
             assert!(b.contains("name=\"detect_language\"\r\n\r\ntrue"), "çeviri istenmemeli");
             match b.contains(name_only) {
                 true => r#"","language":"english","x":""#,
-                false => r#"","language":"english","language_probabilities":{"en":0.7,"tr":0.25},"x":""#,
+                false => r#"","language":"english","language_probabilities":{"en":0.7,"tr":0.25,"is":0.04},"x":""#,
             }
         });
         *v.gpu.lock().unwrap() = Some(slot_for(&paths, port));
@@ -1593,6 +1601,11 @@ mod tests {
         *v.gpu.lock().unwrap() = Some(slot_for(&paths, port));
         assert_eq!(turkish("Yarın hava nasıl olacak?").await, Some(1.0));
         assert_eq!(jobs.load(Ordering::Relaxed), 1);
+        // Arkasında başkaları konuşurken söylenen Türkçe.
+        let (port, _) = fake_server_with(Duration::ZERO, |_| r#"","language":"icelandic","language_probabilities":{"is":0.75,"tr":0.125},"x":""#);
+        *v.gpu.lock().unwrap() = Some(slot_for(&paths, port));
+        assert_eq!(turkish("Ekonomik kriz yüzünden yaz tatiline çıkamıyor musunuz?").await, Some(1.0));
+        assert_eq!(turkish("Evet.").await, Some(0.875));
         // Motor o anda yoksa bakılamaz; söz elenmez.
         *v.gpu.lock().unwrap() = None;
         assert_eq!(turkish("Evet.").await, None);

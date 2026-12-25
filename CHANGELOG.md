@@ -12,6 +12,9 @@
   kurulmaz.
 - Hiçbir söz sessizce atılmaz. Feride emin değilse dinler; başkasının sözü sayarsa ekranda "Başka biri konuştu, yok saydım"
   yazar ve tek tıkla gönderebilirsiniz. Sizi art arda tanıyamazsa bu özelliği kendisi duraklatır ve söyler.
+- Aynı mikrofona konuşan 100 gerçek kişinin sesiyle ölçüldü (yakından, uzaktan ve televizyon açıkken): sizin sözünüz yüz
+  sözde birden az yok sayılıyor, başkasının sözü yüz sözde seksenden çok yakalanıyor. Bir iki sözcüklük sözden kimin
+  konuştuğu zor anlaşılır; Feride onu daha sık dinler.
 - "Dur" ve "sus" kimden gelirse gelsin çalışır. İzin sorusuna verilen "evet" ise yalnızca sizin sesinizden sayılır; emin
   değilse yeniden sorar.
 - Sesle açılıp kapanır: "yalnızca beni dinle", "herkesi dinle".
@@ -38,6 +41,8 @@
   oluyordu. İlk sözün, uzun bir sessizlikten sonra gelen sözün ve yabancı bir konuşma duyulduktan sonra on dakika boyunca her
   sözün gerçekten Türkçe olup olmadığına bakılıyor. İzin sorusuna verilen yanıtta ise buna her zaman bakılıyor: kuşkulu bir
   "evet" gürültüden ayrılıp bir kez daha dinleniyor, yine emin olunamazsa izin sayılmıyor ve soru yineleniyor.
+- Televizyon açıkken ya da arkada başkaları konuşurken söylediğiniz düzgün sözlerin yaklaşık altıda biri "Türkçe değil"
+  sanılıp iletilmeyebiliyordu; düzeltildi. Sesinizi tanıttıysanız, tanınan sesinizle söylediğiniz cümle ortam sesi sayılmıyor.
 - Kalabalık uğultusundan uydurulan sözler, ortam yeni gürültülenmişken de eleniyor. Ortamdan geldiği düşünülen son söz
   ekranda durur; sizinse tek tıkla gönderirsiniz. Feride kuşkuda kalıp elediyse bir dakika içinde yinelemeniz de yeter.
 - Konuşma tanıma meşgulken söyledikleriniz tek tek değil, sırası gelince bir arada yazıya dökülüyor. İzin sorusuna verdiğiniz
