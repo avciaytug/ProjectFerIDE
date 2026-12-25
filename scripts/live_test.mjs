@@ -129,7 +129,7 @@ function speaker(audio, probe) {
   const heard = audio.filter((f) => f.w);
   const mine = heard.filter((f) => f.w.who === 'ben').length * FRAME;
   const all = heard.length * FRAME;
-  if (all < (probe ? 600 : 700)) return 'unsure';
+  if (all < (probe ? 600 : 700) || heard.some((f) => f.w.who === 'benzer')) return 'unsure';
   if (mine >= (probe ? 0.65 * all : 1000)) return 'me';
   return mine <= 0.25 * all ? 'other' : 'unsure';
 }
@@ -227,7 +227,7 @@ globalThis.__sim = {
   loadNet: async () => { if (sim.noVad) throw new Error('yok'); return {}; },
   /** Gerçeği gibi: olasılık sesin iki çerçeve arkasından gelir. */
   Vad: class { constructor() { this.reset(); } reset() { this.q = [0, 0]; } push(f) { this.q.push(f.speech ?? 0); return this.q.shift(); } },
-  introduce: async (opt) => { sim.introduced.push(opt); await wait(30000); return sim.introduceOk && (sim.enrolled = S.settings.voice.only_me = true); },
+  introduce: async (opt) => { sim.introduced.push(opt); await wait(30000); if (!sim.introduceOk) return null; sim.enrolled = S.settings.voice.only_me = true; return { mic: sim.mic }; },
   Chat, Think: { currentLevel: () => 'medium', LEVELS: [['minimal'], ['medium']], levelPatch: () => ({}), levelLabel: (x) => x },
 };
 const src = readFileSync(path.join(root, 'ui/js/views/live.js'), 'utf8')
@@ -300,10 +300,10 @@ function television(ms, db) {
   let at = T;
   for (let i = 0; at < T + ms; i++) at = speak(TV[i % TV.length], at, { who: 'tv', db }) + 150 + (i * 137) % 350;
 }
-async function open(opt) {
+async function open(opt, app = Live) {
   reset(opt);
-  Live.close();
-  Live.open();
+  app.close();
+  app.open();
   await advance(400);
 }
 const low = (t) => t.toLocaleLowerCase('tr');
@@ -1085,6 +1085,17 @@ await scenario('başkası: kullanıcı tanındıysa televizyon süzgeci duraklat
   check(users().length === 1 && guard() === 'Yalnızca seni dinliyor', `${guard()} ${JSON.stringify(users())}`);
   check(skips().length >= 3, `televizyonun sözleri ekranda görünmeli: ${skips().length}`);
 });
+await scenario('başkası: ses bu mikrofonla tanıtıldıysa ya da önceki açılışta tanındıysa televizyon süzgeci duraklatmaz', async () => {
+  Live.speakerChanged({ enrolled: true }, 'salon');
+  const again = await import(`${pathToFileURL(path.join(dir, 'live.js')).href}?yeniden`); // uygulama yeniden açıldı
+  for (const app of [Live, again]) {
+    await open({ onlyMe: true, mic: 'salon' }, app);
+    television(30000, -30);
+    await advance(34000);
+    check(!users().length && guard() === 'Yalnızca seni dinliyor' && skips().length >= 2, `${guard()} ${skips().length}`);
+    app.close();
+  }
+});
 await scenario('başkası: biri konuştuktan sonra kullanıcının alçalan sesi susmuş sayılmaz', async () => {
   // Cümlenin son sözcükleri çoğu zaman 6–10 dB alçalır; ötekinin sesi de kullanıcınınkinden bu kadar kısık olabilir.
   for (const other of [-33, -36, -40]) {
@@ -1296,6 +1307,20 @@ await scenario('kime: belirsiz söze model karar verir; ona değilse sohbetten �
   await say('peki yarın hava nasıl olacak');
   await advance(4000);
   check(users().length === 2 && answers().length > before && !/bana değil/.test(answers().at(-1).text), `Feride'ye söylenene yanıt: ${JSON.stringify(sim.log)}`);
+});
+await scenario('kime: sesi kullanıcınınkine benzeyen birinin sözüne de model karar verir', async () => {
+  await open({ onlyMe: true, model: NOT_MINE });
+  await say('bana bir fıkra anlat lütfen');
+  await advance(5000);
+  await say('yemek hazır hadi gelin artık', { who: 'anne' });
+  await advance(40000);
+  await say('akşama misafirler gelecek evi biraz toplayalım', { who: 'benzer' });
+  await advance(5000);
+  check(users().length === 1 && /Bana söylemediğini düşündüm: Akşama/.test(skips().map((x) => x.textContent).join('|')), JSON.stringify(sim.log));
+  await advance(20000);
+  await say('akşama misafirler gelecek evi biraz toplayalım');
+  await advance(5000);
+  check(users().length === 2 && !sim.log.at(-2).aside, `kullanıcının kendi sözü: ${JSON.stringify(sim.log)}`);
 });
 await scenario('kime: "sana söyledim" deyince yok sayılan söz gönderilir', async () => {
   await open({ onlyMe: true });

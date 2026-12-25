@@ -19,11 +19,11 @@ const LEAST_MS = 12000;
 const PAUSE_MS = 2000;
 const LIMIT_MS = 90000;
 
-/** Ses tanıtma penceresi. `first`: canlı sohbetin ilk açılışında önerildi. Dönüş: ses tanıtıldı mı. */
+/** Ses tanıtma penceresi. `first`: canlı sohbetin ilk açılışında önerildi. Dönüş: ses tanıtıldıysa { mic: mikrofonun adı }. */
 export function open({ first = false } = {}) {
   return new Promise((resolve) => {
     let rec = null;
-    let done = false;
+    let done = null;
     let closed = false;
     const body = h('div', { class: 'enroll' });
     const stop = () => { clearInterval(rec?.timer); rec?.mic.stop(); rec = null; };
@@ -87,13 +87,14 @@ export function open({ first = false } = {}) {
     const finish = async () => {
       const r = rec;
       if (!r) return;
+      const mic = r.mic.label;
       stop();
       show(h('div', { class: 'row', style: { gap: '8px', padding: '18px 0' } }, icon('loader', 'spin'), 'Sesin inceleniyor…'));
       try {
         await S.rpc.call('voice.enroll', { audio: bytesToB64(encodeWav(r.frames, r.mic.rate)) });
         await saveSettings({ voice: { only_me: true } });
       } catch (e) { failed(e.message); return; }
-      done = true;
+      done = { mic };
       show(h('p', {}, 'Sesini öğrendim. Canlı sohbette artık yalnızca seni dinleyeceğim.'),
         h('p', { class: 'muted small' }, 'Başkasının sözü mesaj olmaz ama ekranda görünür; yanılırsam tek tıkla gönderebilirsin. "Herkesi dinle" dersen o sohbette herkesi dinlerim.'),
         buttons(button('Tamam', 'primary', () => m.close())));

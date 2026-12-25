@@ -307,9 +307,9 @@ const PERSON_WORD = setOf(`alper aras asya baris bora can defne deniz derya doga
 /**
  * Canlı sohbette söylenen söz kime? 'her': Feride'ye. 'aside': odadaki başka birine ("Anne, …"; ötekilerde odada biri de
  * konuştuysa). 'maybe': söze bakıp model karar versin. `asked`: Feride az önce soru sordu; `herAgo`, `otherAgo`, `asideAgo`: Feride'nin,
- * başka birinin, en son da Feride'ye söylenmeyen sözün üzerinden geçen süre (ms).
+ * başka birinin, en son da Feride'ye söylenmeyen sözün üzerinden geçen süre (ms). `unsure`: söyleyenin kullanıcı olduğu kesin değil.
  */
-export function addressee(text, { asked = false, herAgo = Infinity, otherAgo = Infinity, asideAgo = Infinity } = {}) {
+export function addressee(text, { asked = false, unsure = false, herAgo = Infinity, otherAgo = Infinity, asideAgo = Infinity } = {}) {
   const raw = String(text || '').trim();
   const w = norm(raw).split(' ');
   if (w.includes('feride') || voiceCommand(raw)) return 'her';
@@ -327,7 +327,8 @@ export function addressee(text, { asked = false, herAgo = Infinity, otherAgo = I
   if (kin || calls((x) => CALL.test(x) || PERSON.has(x)) || (comma && PERSON_WORD.has(first)) || first === 'alo'
     || (/^\p{L}+\s/u.test(raw) && (KIN.test(first) || PERSON.has(first)))) return 'maybe';
   if (asked && herAgo < Math.min(otherAgo, 12000)) return 'her';
-  return otherAgo < 12000 || asideAgo < 20000 ? 'maybe' : 'her';
+  // Sesi kullanıcınınkine benzeyen biri her sözünde ayırt edilemez.
+  return otherAgo < (unsure ? 120000 : 12000) || asideAgo < 20000 ? 'maybe' : 'her';
 }
 
 /** Model "[bana değil]" mi yazıyor (bkz. prompt.rs, SESLİ SOHBET)? Yanıtın başına bakılır; henüz belli değilse null. */

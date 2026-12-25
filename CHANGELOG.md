@@ -23,7 +23,7 @@
 
 - Sesinizi tanıttıysanız Feride odadaki birine söylediklerinizi ("Anne, yemek hazır mı?") üstüne alınmaz ve susar. Sözün
   içeriğine, adının geçip geçmediğine ve konuşmanın akışına bakar. Emin değilse yanıt verir; "sana söylüyorum" derseniz son
-  sözünüzü yanıtlar.
+  sözünüzü yanıtlar. Sesi sizinkine benzediği için ayırt edilemeyen birinin sözüne de böyle bakar.
 
 **Sözünüzü yarıda kesmeme**
 

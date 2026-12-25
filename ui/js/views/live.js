@@ -159,8 +159,8 @@ const UNSURE_TEXT = 'Sesini tam seçemedim. İznini biraz daha uzun bir cümleyl
 const NO_SPEAKER_TEXT = 'Bu bilgisayarda sesleri ayıramıyorum.';
 let clips = { key: '' };
 let clipsBusy = null;
-/** Kullanıcının sesinin tanındığı son mikrofon. */
-let ownerMic = null;
+/** Kullanıcının sesinin tanıtıldığı ya da tanındığı son mikrofon. */
+let ownerMic = store('live.ownerMic');
 /** Bu cihazda tanıtılan ses ({ enrolled }); ses ayırma bu bilgisayarda çalışmıyorsa null. */
 let speaker = null;
 /** Ses tanıtma penceresi açık: mikrofon ona bırakılır. */
@@ -200,8 +200,8 @@ export async function introduce(first = false) {
   if (L) teardown();
   try {
     const done = await (await import('./enroll.js')).open({ first });
-    if (done) speakerChanged({ enrolled: true });
-    return done;
+    if (done) speakerChanged({ enrolled: true }, done.mic);
+    return !!done;
   } finally {
     micLent = false;
     syncStandby();
@@ -214,10 +214,10 @@ async function introduceAndReturn() {
   open();
 }
 
-/** Tanıtılan ses değişti ya da silindi. */
-export function speakerChanged(sp) {
+/** Tanıtılan ses değişti ya da silindi. `mic`: tanıtıldığı mikrofon. */
+export function speakerChanged(sp, mic = null) {
   speaker = sp;
-  ownerMic = null;
+  ownerMic = store('live.ownerMic', mic);
   if (L) showGuard();
 }
 
@@ -1676,7 +1676,7 @@ function judge(who, u = {}) {
     return guarding() && !(u.inside && matchWake(u.text) === null) ? who : 'unsure';
   }
   if (who === 'me') {
-    ownerMic = L.mic.label;
+    if (ownerMic !== L.mic.label) ownerMic = store('live.ownerMic', L.mic.label);
     if (u.frames) L.mineDb = loudness(u.frames, 0.75);
     if (L.paused === 'auto') { L.paused = false; showGuard(); note('Sesini tanıdım; yine yalnızca seni dinliyorum.'); }
   }
@@ -1757,11 +1757,11 @@ function togglePaused() {
 // belirsizse söz işaretlenerek modele gider ve model kendisine söylenmediyse "[bana değil]" yazar (bkz. prompt.rs). İzin
 // sorularında kullanılmaz.
 
-function aimedAt(text) {
+function aimedAt(text, who) {
   if (!guarding() || S.settings.voice.addressee === false) return 'her';
   const now = performance.now();
   return addressee(text, {
-    asked: justAsked(), herAgo: now - L.herAt, asideAgo: now - L.asideAt, otherAgo: L.inSpeech && L.foreign ? 0 : now - L.otherAt,
+    asked: justAsked(), unsure: who !== 'me', herAgo: now - L.herAt, asideAgo: now - L.asideAt, otherAgo: L.inSpeech && L.foreign ? 0 : now - L.otherAt,
   });
 }
 
@@ -1834,7 +1834,7 @@ function handleText(raw, u = {}) {
   let text = w === null ? raw : w;
   let cmd = text ? voiceCommand(text) : null;
   if (cmd?.kind === 'meant' && !lastSkip()) cmd = null;
-  const to = u.sure || w !== null || cmd ? 'her' : aimedAt(text);
+  const to = u.sure || w !== null || cmd ? 'her' : aimedAt(text, u.who);
   if (to === 'aside') { turnedAside(text); return; }
   L.lastActivity = performance.now();
   const rest = to === 'maybe' ? { resume: L.resume, text: L.text } : null;

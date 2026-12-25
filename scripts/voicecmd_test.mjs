@@ -207,6 +207,9 @@ eq('yazdırılan metin', addressee('Anne, akşam geç kalacağım.', { asked: tr
 for (const t of ['Canım, çay koyar mısın?', 'Zeynep telefonun çalıyor', 'Deniz, buraya gel', 'Anne sütü nasıl artırılır?', 'Anne yemek hazır mı?', 'Alo, nasılsın?']) eq(`belki ${t}`, addressee(t), 'maybe');
 eq('karşılık', addressee('Olur, akşam gideriz.', { otherAgo: 3000 }), 'maybe');
 eq('konuşma sürüyor', addressee('Tamam geliyorum.', { asideAgo: 6000 }), 'maybe');
+eq('kullanıcının sesi', addressee('Evi biraz toplayalım.', { otherAgo: 60000 }), 'her');
+eq('benzeyen ses', addressee('Evi biraz toplayalım.', { otherAgo: 60000, unsure: true }), 'maybe');
+eq('uzaktan söyleyen kullanıcı', addressee('Evi biraz toplayalım.', { unsure: true }), 'her');
 eq('soruya yanıt', addressee('Mavi olsun.', { asked: true, herAgo: 2000, otherAgo: 9000 }), 'her');
 eq('araya giren', addressee('Mavi olsun.', { asked: true, herAgo: 9000, otherAgo: 2000 }), 'maybe');
 eq('adıyla', addressee('Feride, anneme ne alsam?', { otherAgo: 1000, asideAgo: 1000 }), 'her');
