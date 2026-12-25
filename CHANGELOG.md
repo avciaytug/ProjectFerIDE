@@ -68,7 +68,8 @@
   - Sesi geç veren hoparlörlerde (Bluetooth, televizyon) Feride kendi son sözcüğünü duyup yanıtlıyor, "Tamam." "Tamam." diye
     kendi kendine konuşmayı sürdürebiliyordu. Artık kendi sesinin sonunu tanıyor.
 - İzin sorusuna verilen yanıtı anlayamazsa ya da "evet" dediğinizden emin olamazsa Feride soruyu yineliyor, sessizce
-  beklemiyor. Ortamda konuşma sürse de en çok üç kez sesli soruyor; ekrandaki soru yanıtlanana kadar duruyor.
+  beklemiyor. Yakından söylenen İngilizce bir "yep" gibi Türkçe olmadığı anlaşılan sözler de tek başına izin sayılmıyor.
+  Ortamda konuşma sürse de soruyu durmadan yinelemiyor; ekrandaki soru yanıtlanana kadar duruyor.
 - "Dur", "sus", "iptal" gibi kısa komutlar yine tanınıyor: yazılan söz bunlardan birine çok yakınsa ya da Feride'nin sözünü
   kesen kısa ses boş çıktıysa kayıt bir kez daha, yalnızca komut aranarak dinleniyor. Feride konuşurken söylediğiniz "dur",
   konuşma tanıma o sırada başka bir sesle meşgulse artık atılmıyor, sırasını bekliyor. "Feride dur", "dur artık", "sus
@@ -85,9 +86,10 @@
   işlemci için ikinci bir konuşma modeli yüklenmiyor.
 - Bilinen eksik: dil denetimi yapay Türkçe seslerle denendi. Çok gürültülü bir ortamda ya da uzaktan söylenen sözler, özellikle
   tek sözcükler ("tamam", "peki"), ortam sesi sanılabilir. Feride bunu ekranda yazar; biraz daha yakından yineleyin.
-- Bilinen eksik: televizyondan ya da odadaki başka birinden gelen **Türkçe** konuşma hâlâ sizin sözünüz sanılabilir. Bunun
-  için Feride'ye sesinizi tanıtabileceğiniz bir özellik hazırlanıyor. O zamana kadar canlı sohbeti kapalı tutup "Hey Feride"
-  ile açabilirsiniz: beklerken duyduğu sesler mesaj olmaz.
+- Bilinen eksik: televizyondan ya da odadaki başka birinden gelen **Türkçe** konuşma hâlâ sizin sözünüz sanılabilir.
+  Sessizlikten sonra başlayan net bir İngilizce cümle de ara sıra mesaj olabilir. Bunun için Feride'ye sesinizi
+  tanıtabileceğiniz bir özellik hazırlanıyor. O zamana kadar canlı sohbeti kapalı tutup "Hey Feride" ile açabilirsiniz:
+  beklerken duyduğu sesler mesaj olmaz.
 - Bilinen eksik: hoparlörün sesi mikrofona çok karışıyorsa Feride konuşurken söylediğiniz "dur" kaçabilir. Küreye tıklamak ve
   Boşluk tuşu onu her zaman susturur.
 
