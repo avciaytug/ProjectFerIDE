@@ -21,11 +21,13 @@ static WEIGHTS: &[u8] = &[];
 const ENROLL_SECS: f32 = 10.0;
 /// Bundan kısa konuşmada (sn) karar verilmez.
 const LEAST_SECS: f32 = 0.5;
-/// Uzun kayıt bu uzunlukta (sn) parçalara bölünür; sözün en çok bu kadar parçasına bakılır.
-const PART_SECS: f32 = 3.0;
-const PARTS: usize = 4;
-/// Tanıtma kaydında iki parça bu benzerlikten başlayarak aynı kişinin sayılır.
-const SAME: f32 = 0.4;
+/// Tanıtma kaydının parçaları bu uzunluktadır (sn).
+const ENROLL_PART: f32 = 3.0;
+/// Tanıtma kaydında iki parça bu benzerlikten başlayarak aynı kişinin sayılır (ölçüldü: aynı kişinin parçalarının %99'u
+/// 0,3'ün üstünde, başkalarınınkilerin %99'u 0,26'nın altında).
+const SAME: f32 = 0.3;
+/// Sözün tek parçasının benzerliğinden düşülen: birden çok parçanın en yükseği başkasında da rastgele yüksek çıkabilir.
+const ALONE: f32 = 0.05;
 
 /// Sözü söyleyen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -41,7 +43,7 @@ pub enum Who {
 #[derive(Clone, Copy, Debug)]
 pub struct Match {
     pub who: Who,
-    /// En benzeyen parçanın benzerliği (-1…1).
+    /// Tanıtılan sese benzerliği (-1…1; başkalarında 0 dolayında).
     pub score: f32,
     /// Konuşmanın duraksız uzunluğu (sn).
     pub secs: f32,
@@ -51,7 +53,7 @@ pub struct Model(Net);
 
 impl Model {
     /// Model değişirse eski izler geçersiz olur; iz bu adla saklanır.
-    pub const NAME: &str = "redimnet2-b3";
+    pub const NAME: &str = "redimnet2-b3-tr";
     /// Ağırlıklar bu derlemede var mı (bkz. build.rs)?
     pub const BUILT_IN: bool = cfg!(not(no_model));
 
@@ -61,47 +63,67 @@ impl Model {
 
     /// Okunan metnin kaydından (WAV) sesin izi. Hata metni kullanıcıya gösterilir.
     pub fn enroll(&self, wav: &[u8]) -> anyhow::Result<Vec<Vec<f32>>> {
-        let (secs, parts) = self.vectors(wav, ENROLL_SECS, usize::MAX)?;
-        if secs < ENROLL_SECS {
+        let x = speech(&samples(wav)?);
+        if seconds(&x) < ENROLL_SECS {
             bail!("Yeterince konuşma duyamadım. Metni baştan sona, her zamanki sesinle okur musun?");
         }
+        let parts = self.embed(&split(&x, ENROLL_PART, usize::MAX));
         typical(&parts).context("Kayıtta başka sesler de var gibi. Sessiz bir yerde, tek başına yeniden dener misin?")
     }
 
     /// Kayıttaki (WAV) sözü, izi `print` olan kişi mi söyledi?
     pub fn compare(&self, print: &[Vec<f32>], wav: &[u8]) -> anyhow::Result<Match> {
-        let (secs, parts) = self.vectors(wav, LEAST_SECS, PARTS)?;
-        // Televizyon açıkken konuşan kullanıcının sözünde ikisinin de sesi vardır: en benzeyen parça sayılır.
-        let score = parts.iter().flat_map(|v| print.iter().map(move |p| dot(p, v))).fold(f32::NAN, f32::max);
-        Ok(Match { who: decide(score, secs.min(PART_SECS)), score, secs })
+        let (secs, parts) = self.vectors(wav)?;
+        let score = score(print, &parts);
+        Ok(Match { who: decide(score, secs), score, secs })
     }
 
-    /// Konuşmanın duraksız uzunluğu (sn) ve en çok `most` parçasının izleri; konuşma `least` saniyeden kısaysa iz çıkarılmaz.
-    pub fn vectors(&self, wav: &[u8], least: f32, most: usize) -> anyhow::Result<(f32, Vec<Vec<f32>>)> {
+    /// Sözün duraksız uzunluğu (sn) ve parçalarının izleri; çok kısa sözde iz çıkarılmaz.
+    pub fn vectors(&self, wav: &[u8]) -> anyhow::Result<(f32, Vec<Vec<f32>>)> {
         let x = speech(&samples(wav)?);
-        let secs = x.len() as f32 / RATE as f32;
-        if secs < least {
-            return Ok((secs, vec![]));
-        }
-        let parts = split(&x, PART_SECS, most);
+        let secs = seconds(&x);
+        Ok((secs, if secs < LEAST_SECS { vec![] } else { self.embed(&pieces(&x)) }))
+    }
+
+    /// İki iş parçacığı: her biri ~50 MB geçici bellek kullanır.
+    fn embed(&self, parts: &[&[f32]]) -> Vec<Vec<f32>> {
         let run = |p: &[&[f32]]| p.iter().filter_map(|x| self.0.embed(x)).collect::<Vec<_>>();
-        // İki iş parçacığı: her biri ~50 MB geçici bellek kullanır.
         let (a, b) = parts.split_at(parts.len().div_ceil(2));
-        let vectors = std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let rest = (!b.is_empty()).then(|| s.spawn(|| run(b)));
             let mut all = run(a);
             all.extend(rest.and_then(|r| r.join().ok()).unwrap_or_default());
             all
-        });
-        Ok((secs, vectors))
+        })
     }
+}
+
+fn seconds(x: &[f32]) -> f32 {
+    x.len() as f32 / RATE as f32
+}
+
+/// Sözün izi çıkarılan parçaları (en çok dört). Kısa söz bütünüyle alınır; bir saniyelik yerlerine de ayrıca bakılır, çünkü
+/// televizyon ya da başka biri de konuşuyorsa bütününde iki ses karışıktır.
+fn pieces(x: &[f32]) -> Vec<&[f32]> {
+    let (mut parts, short) = (split(x, 1.5, 4), split(x, 1.0, 3));
+    if parts.len() == 1 && short.len() > 1 {
+        parts.extend(short);
+    }
+    parts
+}
+
+/// Sözün benzerliği: parçaların ortalamasının ya da en benzeyen parçanın (bkz. pieces).
+fn score(print: &[Vec<f32>], parts: &[Vec<f32>]) -> f32 {
+    let like = |v: &Vec<f32>| print.iter().map(|p| dot(p, v)).fold(f32::NAN, f32::max);
+    let best = parts.iter().map(like).fold(f32::NAN, f32::max);
+    if parts.is_empty() { f32::NAN } else { like(&mean(parts)).max(best - ALONE) }
 }
 
 /// Eşikler: bunun altındaki benzerlik başkasıdır, üstündeki sesini tanıtan kişidir; arası belirsizdir. Kısa konuşmanın izi
 /// daha oynak olduğundan sınırlar süreye (sn) bağlıdır.
 fn limits(secs: f32) -> (f32, f32) {
-    let t = ((secs - 0.5) / 2.5).clamp(0.0, 1.0);
-    (0.15 + 0.13 * t, 0.42 + 0.03 * t)
+    let t = ((secs - 0.5) / 1.5).clamp(0.0, 1.0);
+    (0.14 * t, 0.32 + 0.04 * t)
 }
 
 fn decide(score: f32, secs: f32) -> Who {
@@ -233,6 +255,23 @@ mod tests {
         assert_eq!((p[0][0], p[3][RATE * 3 - 1]), (0.0, (RATE * 20 - 1) as f32));
         assert_eq!(split(&x[..RATE * 4], 3.0, 4).len(), 1);
         assert_eq!(split(&x[..RATE * 9], 3.0, usize::MAX).len(), 5);
+        // Kısa sözün bütünü ve birer saniyelik yerleri; daha da kısasının yalnızca bütünü.
+        let lengths = |secs: f32| pieces(&x[..(secs * RATE as f32) as usize]).iter().map(|p| p.len() / 160).collect::<Vec<_>>();
+        assert_eq!(lengths(20.0), [150; 4]);
+        assert_eq!(lengths(1.8), [180, 100, 100, 100]);
+        assert_eq!(lengths(1.2), [120]);
+    }
+
+    #[test]
+    fn a_voice_is_found_beside_another_one() {
+        let unit = |i: usize| (0..8).map(|k| if k == i { 1.0 } else { 0.0 }).collect::<Vec<f32>>();
+        let print = [unit(0)];
+        // Televizyonun üç parçasının arasında kullanıcının tek parçası; ortalama 0,32 verirdi.
+        assert!((score(&print, &[unit(0), unit(1), unit(1), unit(1)]) - 0.95).abs() < 1e-6);
+        // Parçalar birbirini tutuyorsa ortalama daha iyi ölçer.
+        let part = |i: usize| mean([&unit(0), &unit(i)]);
+        assert!(score(&print, &[part(1), part(2), part(3)]) > 0.85);
+        assert!(score(&print, &[]).is_nan());
     }
 
     #[test]

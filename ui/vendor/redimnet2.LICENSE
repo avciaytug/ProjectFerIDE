@@ -1,5 +1,7 @@
 ReDimNet2 (ses izi ağı ve ağırlıkları): https://github.com/PalabraAI/redimnet2, v1.0.0
-FerIDE bu ağı Rust ile yeniden yazılmış olarak (crates/feride-voiceprint), ağırlıklarını 16 bite çevirerek kullanır.
+FerIDE bu ağı Rust ile yeniden yazılmış olarak (crates/feride-voiceprint), ağırlıklarını 16 bite çevirip sonuna bir uyarlama
+ekleyerek kullanır. Uyarlama, Common Voice 17 (Türkçe, CC0) kayıtlarından hesaplanan bir ortalama ve bir matristir
+(scripts/ses_izi_uyarlama.py).
 
 MIT License
 

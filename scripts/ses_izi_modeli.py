@@ -1,10 +1,11 @@
 """Ses izi ağının ağırlık dosyasını üretir (geliştirici aracı; FerIDE çalışırken kullanılmaz).
 
-  python -I scripts/ses_izi_modeli.py b3-vb2+vox2+cnc2_v0-lm.pt <redimnet2 kaynak klasörü> crates/feride-voiceprint/model
+  python -I scripts/ses_izi_modeli.py b3-vb2+vox2+cnc2_v0-lm.pt <redimnet2 kaynak klasörü> uyarlama.npz crates/feride-voiceprint/model
 
 Palabra.ai'nin ReDimNet2 ağırlıklarını (MIT; github.com/PalabraAI/redimnet2, v1.0.0) FerIDE'nin biçimine çevirir (`ses-izi.bin`):
-toplu normalleştirmeler komşu katmanlara katılır, sayılar 16 bite indirilir. `ses-izi.json`: özgün programın aynı ağırlıklarla
-yapay bir ses için verdiği iz; net.rs denemesi onunla karşılaştırır.
+toplu normalleştirmeler komşu katmanlara katılır, sayılar 16 bite indirilir. `uyarlama.npz`: Türkçeye, uzaklığa ve gürültüye
+uyarlayan dönüşüm (`ses_izi_uyarlama.py` üretir; onun için kullanılacak uyarlamasız model `-` ile yazılır). `ses-izi.json`: özgün
+programın aynı ağırlıklarla yapay bir ses için verdiği iz; net.rs denemesi onunla karşılaştırır.
 
 Biçim: "FSP1", başlık uzunluğu (u32), JSON başlık, 16 bit kayan noktalı sayılar. Diziler satır satır; adları net.rs okur.
 """
@@ -25,8 +26,8 @@ STAGES = [((1, 1), 2, 4, [(3, 3)], 24), ((2, 1), 3, 3, [(3, 3)], 24), ((1, 2), 4
 KERNELS = [7, 19, 31, 59]
 
 
-def convert(cfg, sd):
-    """PyTorch ağırlıklarından (başlık, {ad: dizi})."""
+def convert(cfg, sd, mean, matrix):
+    """PyTorch ağırlıklarından ve uyarlamadan (başlık, {ad: dizi})."""
     for k, v in EXPECTED.items():
         assert cfg.get(k, v) == v, f"desteklenmeyen ayar: {k}={cfg[k]!r}"
     assert cfg.get("causal", "none") in ("none", False) and not cfg.get("emb_bn") and not cfg.get("dual_agg") and not cfg.get("use_freq_pos_enc")
@@ -101,6 +102,7 @@ def convert(cfg, sd):
     s, m = norm("bn")
     w = get("linear.weight")
     out["out.w"], out["out.b"] = w * s, w @ m + get("linear.bias")
+    out["adapt.w"], out["adapt.b"] = matrix, -matrix @ mean
     left = set(sd) - used
     assert not left, f"kullanılmayan ağırlıklar: {sorted(left)[:5]}"
     return {"c": c, "f": f, "kernels": KERNELS, "heads": 4, "stages": stages}, out
@@ -130,8 +132,8 @@ def test_audio(n=20000):
     return 0.3 * np.sin(2 * math.pi * 180 * t) * (1 + np.sin(9 * t)) + 0.1 * np.sin(2 * math.pi * 1330 * t) + 0.02 * noise
 
 
-def reference(source, ckpt):
-    """Özgün programın yapay ses için verdiği iz."""
+def reference(source, ckpt, mean, matrix):
+    """Özgün programın yapay ses için verdiği iz (uyarlanmış)."""
     sys.path.insert(0, source)
     from redimnet2.redimnet2 import ReDimNet2Wrap
 
@@ -139,12 +141,15 @@ def reference(source, ckpt):
     net.load_state_dict(ckpt["state_dict"])
     with torch.no_grad():
         x = net(torch.tensor(test_audio(), dtype=torch.float32)[None])[0].double()
-    return [round(v, 6) for v in (x / x.norm()).tolist()]
+    x = matrix @ ((x / x.norm()).numpy() - mean)
+    return [round(v, 6) for v in (x / np.linalg.norm(x)).tolist()]
 
 
 if __name__ == "__main__":
-    weights, source, folder = sys.argv[1:]
+    weights, source, adapt, folder = sys.argv[1:]
+    adapt = {"mean": np.zeros(192), "matrix": np.eye(192)} if adapt == "-" else np.load(adapt)
+    adapt = adapt["mean"], adapt["matrix"]
     ckpt = torch.load(weights, map_location="cpu", weights_only=True)
-    write(f"{folder}/ses-izi.bin", *convert(ckpt["model_config"], ckpt["state_dict"]))
+    write(f"{folder}/ses-izi.bin", *convert(ckpt["model_config"], ckpt["state_dict"], *adapt))
     with open(f"{folder}/ses-izi.json", "w", newline="\n") as f:
-        json.dump(reference(source, ckpt), f)
+        json.dump(reference(source, ckpt, *adapt), f)

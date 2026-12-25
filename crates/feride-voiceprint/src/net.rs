@@ -98,13 +98,15 @@ impl<'a> View<'a> {
     }
 }
 
-fn gemm(m: usize, k: usize, n: usize, a: View, b: View, scale: f32, c: &mut [f32]) {
-    assert!(m > 0 && k > 0 && n > 0 && a.holds(m, k) && b.holds(k, n) && c.len() >= m * n);
+/// `c = scale·a·b + keep·c`; `c`'nin satırları `stride` aralıklıdır.
+#[allow(clippy::too_many_arguments)]
+fn gemm(m: usize, k: usize, n: usize, a: View, b: View, scale: f32, keep: f32, c: &mut [f32], stride: usize) {
+    assert!(m > 0 && k > 0 && n > 0 && a.holds(m, k) && b.holds(k, n) && stride >= n && c.len() >= (m - 1) * stride + n);
     // Güvenli: dizilerin sınırları yukarıda denetlendi.
     unsafe {
         matrixmultiply::sgemm(
-            m, k, n, scale, a.x.as_ptr(), a.row as isize, a.col as isize, b.x.as_ptr(), b.row as isize, b.col as isize, 0.0,
-            c.as_mut_ptr(), n as isize, 1,
+            m, k, n, scale, a.x.as_ptr(), a.row as isize, a.col as isize, b.x.as_ptr(), b.row as isize, b.col as isize, keep,
+            c.as_mut_ptr(), stride as isize, 1,
         )
     }
 }
@@ -120,11 +122,16 @@ impl Linear {
     fn apply(&self, x: &[f32]) -> Vec<f32> {
         let n = x.len() / self.inp;
         let mut y = vec![0.0; self.b.len() * n];
-        gemm(self.b.len(), self.inp, n, View::rows(&self.w, self.inp), View::rows(x, n), 1.0, &mut y);
+        self.mul(x, n, 0.0, &mut y, n);
         for (row, b) in y.chunks_exact_mut(n).zip(&self.b) {
             row.iter_mut().for_each(|v| *v += b);
         }
         y
+    }
+
+    /// `y = w·x + keep·y` (`b` eklenmez); `x` `n`, `y` `stride` aralıklı satırlardır.
+    fn mul(&self, x: &[f32], n: usize, keep: f32, y: &mut [f32], stride: usize) {
+        gemm(self.b.len(), self.inp, n, View::rows(&self.w, self.inp), View::rows(x, n), 1.0, keep, y, stride);
     }
 }
 
@@ -174,10 +181,6 @@ impl Scale {
     }
 }
 
-fn relu(x: &mut [f32]) {
-    x.iter_mut().for_each(|v| *v = v.max(0.0));
-}
-
 /// e^x (en çok ~2 yüz binde bir hata); derleyici döngüyü vektörleştirebilsin diye dallanmasız.
 #[inline(always)]
 fn exp(x: f32) -> f32 {
@@ -220,37 +223,34 @@ fn softmax(x: &mut [f32]) {
     x.iter_mut().for_each(|v| *v *= sum);
 }
 
-/// `out += süzgeç ∗ x`: 3 örnek genişliğinde, kenarlarda sıfır.
-fn add_conv3(out: &mut [f32], x: &[f32], w: &[f32]) {
+/// Bir kanalın (`[frekans × zaman]`) 3×3 evrişiminin `r`. frekans satırı; kenarların dışı sıfırdır.
+fn conv3x3(out: &mut [f32], x: &[f32], w: &[f32], r: usize) {
     let t = out.len();
-    let (a, b, c) = (w[0], w[1], w[2]);
-    for (((o, l), m), r) in out[1..t - 1].iter_mut().zip(&x[..t - 2]).zip(&x[1..t - 1]).zip(&x[2..]) {
-        *o += a * l + b * m + c * r;
+    let n = t - 2;
+    // Kaydın dışında kalan satır yerine orta satır sıfırla çarpılır.
+    let row = |k: usize| {
+        let inside = (r + k).checked_sub(1).and_then(|s| x.get(s * t..(s + 1) * t)).map(|x| (x, [w[k * 3], w[k * 3 + 1], w[k * 3 + 2]]));
+        inside.unwrap_or((&x[r * t..(r + 1) * t], [0.0; 3]))
+    };
+    let [(a, u), (b, v), (c, w)] = [0, 1, 2].map(row);
+    let mid = &mut out[1..][..n];
+    let (a0, a1, a2) = (&a[..n], &a[1..][..n], &a[2..][..n]);
+    let (b0, b1, b2) = (&b[..n], &b[1..][..n], &b[2..][..n]);
+    let (c0, c1, c2) = (&c[..n], &c[1..][..n], &c[2..][..n]);
+    for i in 0..n {
+        mid[i] = (u[0] * a0[i] + u[1] * a1[i] + u[2] * a2[i]) + (v[0] * b0[i] + v[1] * b1[i] + v[2] * b2[i]) + (w[0] * c0[i] + w[1] * c1[i] + w[2] * c2[i]);
     }
-    out[0] += b * x[0] + c * x[1];
-    out[t - 1] += a * x[t - 2] + b * x[t - 1];
+    let edge = |i: usize, j: usize, p: usize, q: usize| u[p] * a[i] + u[q] * a[j] + v[p] * b[i] + v[q] * b[j] + w[p] * c[i] + w[q] * c[j];
+    out[0] = edge(0, 1, 1, 2);
+    out[t - 1] = edge(t - 2, t - 1, 0, 1);
 }
 
-/// Bir kanalın 3×3 evrişimi (`[frekans × zaman]`).
-fn conv3x3(out: &mut [f32], x: &[f32], w: &[f32], t: usize) {
-    let f = x.len() / t;
-    for (r, out) in out.chunks_exact_mut(t).enumerate() {
-        for (k, w) in w.chunks_exact(3).enumerate() {
-            if let Some(s) = (r + k).checked_sub(1).filter(|s| *s < f) {
-                add_conv3(out, &x[s * t..(s + 1) * t], w);
-            }
-        }
-    }
-}
-
-/// Kanal başına ayrı 3×3 evrişim.
-fn depthwise3x3(x: &[f32], w: &[f32], t: usize) -> Vec<f32> {
+/// Kanal başına ayrı 3×3 evrişimlerin `r`'den başlayan `n / t` frekans satırı: `[kanal × n]`.
+fn depthwise3x3(out: &mut [f32], x: &[f32], w: &[f32], r: usize, n: usize, t: usize) {
     let len = x.len() / (w.len() / 9);
-    let mut y = vec![0.0; x.len()];
-    for ((y, x), w) in y.chunks_exact_mut(len).zip(x.chunks_exact(len)).zip(w.chunks_exact(9)) {
-        conv3x3(y, x, w, t);
+    for ((out, x), w) in out.chunks_exact_mut(n).zip(x.chunks_exact(len)).zip(w.chunks_exact(9)) {
+        out.chunks_exact_mut(t).enumerate().for_each(|(i, out)| conv3x3(out, x, w, r + i));
     }
-    y
 }
 
 /// Kanal başına ayrı, zamanda `k` örnek genişliğinde evrişim (kenarlarda sıfır).
@@ -284,21 +284,29 @@ fn to_1d(x: &[f32], c: usize, f: usize, t: usize) -> Vec<f32> {
 }
 
 /// `to_1d`'nin tersi; önceki katmanların çıktılarını ağırlıklı toplayarak.
-fn mix_to_2d(maps: &[Vec<f32>], w: &[f32], c: usize, f: usize, t: usize) -> Vec<f32> {
-    let mut y = vec![0.0; c * f * t];
-    for (map, w) in maps.iter().zip(w.chunks_exact(c * f)) {
-        for r in 0..f {
-            for ch in 0..c {
-                let (src, dst) = (r * c + ch, (ch * f + r) * t);
-                let w = w[src];
-                y[dst..dst + t].iter_mut().zip(&map[src * t..(src + 1) * t]).for_each(|(y, x)| *y += w * x);
-            }
+fn mix_to_2d(maps: &[Vec<f32>], w: &[f32], c: usize, f: usize, t: usize, mut y: Vec<f32>) -> Vec<f32> {
+    y.resize(c * f * t, 0.0);
+    for (at, y) in y.chunks_exact_mut(t).enumerate() {
+        let src = at % f * c + at / f;
+        y.fill(0.0);
+        for (map, w) in maps.iter().zip(w.chunks_exact(c * f)) {
+            let w = w[src];
+            y.iter_mut().zip(&map[src * t..(src + 1) * t]).for_each(|(y, x)| *y += w * x);
         }
     }
     y
 }
 
-/// Artık blok: iki kez kanal başına 3×3 evrişim ve kanalları karıştıran 1×1.
+/// `y[i] += w·x[i·S…]`: zamanı `S` kat küçülten evrişimin bir satırı.
+fn add_steps<const S: usize>(y: &mut [f32], x: &[f32], w: &[f32]) {
+    let w: &[f32; S] = w.try_into().expect("süzgeç adımı kadar geniştir");
+    for (y, x) in y.iter_mut().zip(x.chunks_exact(S)) {
+        *y += (0..S).map(|i| x[i] * w[i]).sum::<f32>();
+    }
+}
+
+/// Artık blok: iki kez kanal başına 3×3 evrişim ve kanalları karıştıran 1×1. Frekans satırları azar azar işlenir ki ara
+/// sonuçlar işlemcinin önbelleğinde kalsın.
 struct Residual {
     dw1: Vec<f32>,
     pw1: Linear,
@@ -308,13 +316,30 @@ struct Residual {
 }
 
 impl Residual {
-    fn apply(&self, x: Vec<f32>, t: usize) -> Vec<f32> {
-        let mut y = self.pw1.apply(&depthwise3x3(&x, &self.dw1, t));
-        relu(&mut y);
-        self.norm.apply(&mut y);
-        let mut y = self.pw2.apply(&depthwise3x3(&y, &self.dw2, t));
-        y.iter_mut().zip(&x).for_each(|(y, x)| *y = (*y + x).max(0.0));
-        y
+    /// `x` yerinde değişir; `y`: aynı boyda geçici dizi.
+    fn apply(&self, x: &mut [f32], y: &mut [f32], t: usize) {
+        let c = self.norm.w.len();
+        let len = x.len() / c;
+        let step = (512 / t).max(1) * t;
+        let parts = (0..len).step_by(step).map(|at| (at, step.min(len - at)));
+        let mut rows = vec![0.0; c * step];
+        for (at, n) in parts.clone() {
+            let rows = &mut rows[..c * n];
+            depthwise3x3(rows, x, &self.dw1, at / t, n, t);
+            self.pw1.mul(rows, n, 0.0, &mut y[at..], len);
+            for (ch, y) in y.chunks_exact_mut(len).enumerate() {
+                let (b, w, add) = (self.pw1.b[ch], self.norm.w[ch], self.norm.b[ch]);
+                y[at..][..n].iter_mut().for_each(|v| *v = (*v + b).max(0.0) * w + add);
+            }
+        }
+        for (at, n) in parts {
+            let rows = &mut rows[..c * n];
+            depthwise3x3(rows, y, &self.dw2, at / t, n, t);
+            self.pw2.mul(rows, n, 1.0, &mut x[at..], len);
+            for (x, b) in x.chunks_exact_mut(len).zip(&self.pw2.b) {
+                x[at..][..n].iter_mut().for_each(|v| *v = (*v + b).max(0.0));
+            }
+        }
     }
 }
 
@@ -359,12 +384,19 @@ impl Context1d {
         let mut score = vec![0.0; t * t];
         let mut y = vec![0.0; h.len()];
         for (((y, q), k), v) in y.chunks_exact_mut(d * t).zip(q.chunks_exact(d * t)).zip(k.chunks_exact(d * t)).zip(v.chunks_exact(d * t)) {
-            gemm(t, d, t, View::turned(q, t), View::rows(k, t), (d as f32).sqrt().recip(), &mut score);
+            gemm(t, d, t, View::turned(q, t), View::rows(k, t), (d as f32).sqrt().recip(), 0.0, &mut score, t);
             score.chunks_exact_mut(t).for_each(softmax);
-            gemm(d, t, t, View::rows(v, t), View::turned(&score, t), 1.0, y);
+            gemm(d, t, t, View::rows(v, t), View::turned(&score, t), 1.0, 0.0, y, t);
         }
         self.out.apply(&y)
     }
+}
+
+/// Vektörün uzunluğunu 1 yapar.
+fn unit(mut v: Vec<f32>) -> Vec<f32> {
+    let norm = v.iter().map(|v| v * v).sum::<f32>().sqrt().recip();
+    v.iter_mut().for_each(|v| *v *= norm);
+    v
 }
 
 fn add(x: &mut [f32], y: &[f32]) {
@@ -387,17 +419,21 @@ struct Stage {
 }
 
 impl Stage {
-    fn apply(&self, maps: &[Vec<f32>], t: usize, groups: usize) -> Vec<f32> {
-        let x = mix_to_2d(maps, &self.mix, self.c, self.f, t);
+    /// `spare`: bölümden bölüme taşınan iki büyük geçici dizi. Her seferinde yeniden ayrılsalardı bellek sayfalarının açılması
+    /// hesap kadar sürerdi.
+    fn apply(&self, maps: &[Vec<f32>], t: usize, groups: usize, spare: &mut [Vec<f32>; 2]) -> Vec<f32> {
         let (f, short) = (self.f / self.sf, t / self.stt);
-        let mut x = self.shrink(&x, t);
+        let [x, y] = spare;
+        *y = mix_to_2d(maps, &self.mix, self.c, self.f, t, std::mem::take(y));
+        self.shrink(y, t, x);
+        y.resize(x.len(), 0.0);
         for b in &self.blocks {
-            x = b.apply(x, short);
+            b.apply(x, y, short);
         }
-        if let Some(p) = &self.project {
-            x = p.apply(&x);
-        }
-        let mut x = to_1d(&x, self.c * self.sf, f, short);
+        let mut x = match &self.project {
+            Some(p) => to_1d(&p.apply(x), self.c * self.sf, f, short),
+            None => to_1d(x, self.c * self.sf, f, short),
+        };
         self.context.apply(&mut x, short);
         let mut y = Vec::with_capacity(self.c * self.f * t);
         for row in x.chunks_exact(short) {
@@ -408,23 +444,25 @@ impl Stage {
     }
 
     /// Adımı genişliğine eşit, kanal başına evrişim: frekansı `sf`, zamanı `stt` kat küçültür.
-    fn shrink(&self, x: &[f32], t: usize) -> Vec<f32> {
+    fn shrink(&self, x: &[f32], t: usize, y: &mut Vec<f32>) {
         let (f, short) = (self.f / self.sf, t / self.stt);
         let per = self.down.b.len() / self.c;
-        let mut y = vec![0.0; self.down.b.len() * f * short];
+        let add = match self.stt {
+            1 => add_steps::<1>,
+            2 => add_steps::<2>,
+            _ => add_steps::<4>,
+        };
+        y.resize(self.down.b.len() * f * short, 0.0);
         for (o, y) in y.chunks_exact_mut(f * short).enumerate() {
             y.fill(self.down.b[o]);
             let x = &x[o / per * self.f * t..];
             let w = &self.down.w[o * self.sf * self.stt..];
             for (r, y) in y.chunks_exact_mut(short).enumerate() {
                 for i in 0..self.sf {
-                    let x = &x[(r * self.sf + i) * t..][..t];
-                    let w = &w[i * self.stt..][..self.stt];
-                    y.iter_mut().zip(x.chunks_exact(self.stt)).for_each(|(y, x)| *y += x.iter().zip(w).map(|(x, w)| x * w).sum::<f32>());
+                    add(y, &x[(r * self.sf + i) * t..][..t], &w[i * self.stt..][..self.stt]);
                 }
             }
         }
-        y
     }
 }
 
@@ -442,6 +480,8 @@ pub struct Net {
     att_all: Linear,
     att2: Linear,
     out: Linear,
+    /// Türkçeye, uzaklığa ve gürültüye uyarlama (`scripts/ses_izi_uyarlama.py`).
+    adapt: Linear,
     /// Zaman uzunluğu bunun katı olmalı.
     stride: usize,
 }
@@ -518,6 +558,7 @@ impl Net {
             att_all: Linear { w: w.sized("att_all.w", 2 * last * neck)?, b: vec![0.0; neck], inp: 2 * last },
             att2: w.linear("att2", neck, last)?,
             out: w.linear("out", 2 * last, dim)?,
+            adapt: w.linear("adapt", dim, dim)?,
             stride: stt,
         })
     }
@@ -533,23 +574,24 @@ impl Net {
         let mel: Vec<f32> = mel.chunks_exact(frames).flat_map(|r| &r[..t]).copied().collect();
         let mut x = vec![0.0; c * f * t];
         for ((y, w), b) in x.chunks_exact_mut(f * t).zip(self.stem.w.chunks_exact(9)).zip(&self.stem.b) {
-            y.fill(*b);
-            conv3x3(y, &mel, w, t);
+            for (r, y) in y.chunks_exact_mut(t).enumerate() {
+                conv3x3(y, &mel, w, r);
+                y.iter_mut().for_each(|v| *v += b);
+            }
         }
         self.stem_norm.layer_norm(&mut x);
         let mut x = to_1d(&x, c, f, t);
         self.stem_group.group_norm(&mut x, c);
-        let mut maps = vec![x];
+        let (mut maps, mut spare) = (vec![x], [vec![], vec![]]);
         for s in &self.stages {
-            let y = s.apply(&maps, t, c);
+            let y = s.apply(&maps, t, c, &mut spare);
             maps.push(y);
         }
         let ch = self.head.inp;
-        let x = self.head.apply(&mix_to_2d(&maps, &self.mix, ch, c * f / ch, t));
+        let [x, _] = spare;
+        let x = self.head.apply(&mix_to_2d(&maps, &self.mix, ch, c * f / ch, t, x));
         drop(maps);
-        let mut v = self.out.apply(&self.summary(&x, t));
-        let norm = v.iter().map(|v| v * v).sum::<f32>().sqrt().recip();
-        v.iter_mut().for_each(|v| *v *= norm);
+        let v = unit(self.adapt.apply(&unit(self.out.apply(&self.summary(&x, t)))));
         v.iter().all(|v| v.is_finite()).then_some(v)
     }
 
@@ -622,13 +664,20 @@ mod tests {
                 }
             }
         }
-        // 3×3: tek noktalık girdi süzgecin kendisini (ters çevrilmiş) verir.
-        let mut x = vec![0.0; 25];
-        x[12] = 1.0;
-        let w: Vec<f32> = (1..=9).map(|i| i as f32).collect();
-        let y = depthwise3x3(&x, &w, 5);
-        assert_eq!([y[6], y[7], y[8], y[11], y[12], y[13], y[16], y[17], y[18]], [9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]);
-        assert_eq!(y.iter().sum::<f32>(), 45.0);
+        // 3×3: iki kanal, 3 frekans, 4 örnek; tanımıyla aynı.
+        let x: Vec<f32> = (0..24).map(|i| (i * i % 11) as f32 - 4.0).collect();
+        let w: Vec<f32> = (0..18).map(|i| (i % 7) as f32 - 2.5).collect();
+        for (from, rows) in [(0, 3), (0, 1), (1, 2)] {
+            let mut y = vec![9.0; 8 * rows];
+            depthwise3x3(&mut y, &x, &w, from, 4 * rows, 4);
+            for (i, y) in y.iter().enumerate() {
+                let (c, i) = (i / (4 * rows), i % (4 * rows));
+                let (r, t) = ((from + i / 4) as i32, i as i32 % 4);
+                let at = |a: i32, b: i32| if (0..3).contains(&a) && (0..4).contains(&b) { x[c * 12 + (a * 4 + b) as usize] } else { 0.0 };
+                let want: f32 = (0..9).map(|k| w[c * 9 + k as usize] * at(r + k / 3 - 1, t + k % 3 - 1)).sum();
+                assert!((y - want).abs() < 1e-4, "kanal {c}, satır {r}, {t}");
+            }
+        }
     }
 
     /// Özgün programın aynı ağırlıklarla aynı yapay ses için verdiği iz (`scripts/ses_izi_modeli.py` yazar).
