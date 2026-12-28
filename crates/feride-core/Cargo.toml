@@ -43,6 +43,7 @@ tokio-tungstenite = "0.29"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
@@ -71,6 +72,10 @@ windows = { version = "0.61", features = [
   "Win32_UI_Shell",
   # Masaüstü uygulamalarının öğeleri (UI Automation): agent::computer.
   "Win32_UI_Accessibility",
+  # Bilgisayar açılınca başlatma: Görev Zamanlayıcısı (winint::logon_task_*).
+  "Win32_System_Ole",
+  "Win32_System_TaskScheduler",
+  "Win32_System_Variant",
 ] }
 
 [target.'cfg(unix)'.dependencies]

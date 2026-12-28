@@ -27,6 +27,11 @@ fn checkpoints(core: &feride_core::Core, id: &str) -> Vec<Value> {
     core.sessions.checkpoints(id).into_iter().map(|(t, f)| json!({"turn": t, "files": f})).collect()
 }
 
+fn autostart_status(paths: &feride_core::paths::Paths) -> Value {
+    use feride_core::autostart as a;
+    json!({ "enabled": a::is_enabled(), "last_start": a::last_start(paths), "admin_mark": a::admin_mark(), "last_error": a::last_error() })
+}
+
 const SECRET_KEYS: &[&str] = &["provider_api_key", "hf_token", feride_core::telegram::TOKEN_KEY];
 
 /// `conn`: isteğin geldiği bağlantı kapanınca iptal edilir (uzun bekleyen istekler o zaman biter).
@@ -62,13 +67,20 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
         }
         // İkinci kez açılan FerIDE sorar: pencere tepside gizliyse o gösterilir (`true`), değilse yeni pencere açılır.
         "app.show" => json!(crate::show_hidden_window()),
-        "app.autostart" => json!({
-            "enabled": feride_core::autostart::is_enabled(),
-            "last_start": feride_core::autostart::last_start(&core.paths),
-        }),
+        "app.autostart" => tokio::task::spawn_blocking({
+            let paths = core.paths.clone();
+            move || autostart_status(&paths)
+        })
+        .await?,
         "app.autostart_set" => {
-            feride_core::autostart::set(p["enabled"].as_bool().ok_or_else(|| anyhow!("'enabled' parametresi eksik"))?)?;
-            json!({ "enabled": feride_core::autostart::is_enabled() })
+            let on = p["enabled"].as_bool().ok_or_else(|| anyhow!("'enabled' parametresi eksik"))?;
+            let paths = core.paths.clone();
+            tokio::task::spawn_blocking(move || feride_core::autostart::set(on).map(|_| autostart_status(&paths))).await??
+        }
+        // feride.exe'nin "yönetici olarak çalıştır" işaretini kaldırır (kullanıcı Ayarlar'da düğmeye bastı).
+        "app.autostart_clear_admin" => {
+            let paths = core.paths.clone();
+            tokio::task::spawn_blocking(move || feride_core::autostart::clear_admin_mark().map(|_| autostart_status(&paths))).await??
         }
         "app.quit" => {
             st.quit.notify_waiters();

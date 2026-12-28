@@ -129,25 +129,30 @@ const select = (value, opts, onChange) => {
   return s;
 };
 
-/** Açılışta başlatma kaydı ayar dosyasında değil işletim sisteminde durur (Görev Yöneticisi'nden de kapatılabilir). */
+/** Açılışta başlatma kaydı ayar dosyasında değil işletim sisteminde durur (oradan da kapatılabilir). */
 function autostartField() {
-  const box = check(false, async (on) => {
-    input.disabled = true;
-    try {
-      input.checked = (await S.rpc.call('app.autostart_set', { enabled: on })).enabled;
-    } catch (e) { input.checked = !on; toast(e.message, 'err'); }
-    input.disabled = false;
-  }, 'Etkin');
-  const input = box.querySelector('input');
-  input.disabled = true;
   const last = h('span');
-  S.rpc.call('app.autostart').then((r) => {
-    input.checked = r.enabled;
+  const warn = h('div', { class: 'small', style: { color: 'var(--warn)' } });
+  const call = async (method, params) => {
+    input.disabled = true;
+    try { show(await S.rpc.call(method, params)); } catch (e) { input.checked = !!S.autostart?.enabled; toast(e.message, 'err', 8000); }
     input.disabled = false;
-    if (r.enabled) last.textContent = ` Son otomatik başlangıç: ${r.last_start ? new Date(r.last_start).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' }) : 'henüz olmadı'}.`;
-  }).catch((e) => toast(e.message, 'err'));
+  };
+  const show = (r) => {
+    S.autostart = r;
+    input.checked = r.enabled;
+    last.textContent = r.enabled ? ` Son otomatik başlangıç: ${r.last_start ? new Date(r.last_start).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' }) : 'henüz olmadı'}.` : '';
+    warn.replaceChildren(...(!r.enabled ? [] : r.admin_mark
+      ? ['feride.exe "Yönetici olarak çalıştır" işaretli. Windows böyle programları açılışta başlatmaz; FerIDE\'nin yönetici iznine ihtiyacı yok. ',
+        h('button', { class: 'btn sm', onclick: () => call('app.autostart_clear_admin') }, 'İşareti kaldır')]
+      : r.last_error ? [`Windows son açılışta FerIDE'yi başlatamadı: ${r.last_error}`] : []));
+  };
+  const box = check(false, (on) => call('app.autostart_set', { enabled: on }), 'Etkin');
+  const input = box.querySelector('input');
+  call('app.autostart');
   const tray = { windows: 'saatin yanındaki FerIDE simgesine', macos: 'menü çubuğundaki FerIDE simgesine' }[S.info.os] || 'sistem tepsisindeki FerIDE simgesine';
-  return field('Bilgisayar açılınca başlat', [`Oturum açtığınızda FerIDE arka planda, pencere açmadan başlar${S.info.os === 'windows' ? ' ve bunu bir bildirimle söyler. Windows başlangıç programlarını masaüstü göründükten bir süre sonra çalıştırır; yarım dakika ya da daha uzun sürebilir' : ''}. Pencereyi açmak için ${tray} tıklayın.`, last], box);
+  return field('Bilgisayar açılınca başlat', [`Oturum açtığınızda FerIDE arka planda, pencere açmadan başlar${S.info.os === 'windows' ? ' ve bunu bir bildirimle söyler' : ''}. Pencereyi açmak için ${tray} tıklayın.`, last],
+    h('div', { class: 'col' }, box, warn));
 }
 
 function general(body) {

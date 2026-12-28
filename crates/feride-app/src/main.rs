@@ -388,6 +388,7 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths, background: bool) {
     }
     // Uygulama içi güncellemeden sonraki ilk açılış: eski program dosyası silinir, kurulum kaydındaki sürüm yenilenir.
     std::thread::spawn(feride_core::install::after_update);
+    std::thread::spawn(feride_core::autostart::upgrade);
     let core = rt.block_on(async {
         let core = Core::new(paths.clone());
         core.start_background();
