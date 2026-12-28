@@ -1,15 +1,17 @@
 //! Masaüstü penceresi (tao + wry). Arayüz yerel sunucudan yüklenir; WebView kendi
 //! süreçlerinde çizer, bu yüzden arayüzdeki bir çökme çekirdeği (ajan, model) düşürmez.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tao::dpi::LogicalSize;
-use tao::event::{Event, WindowEvent};
+use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon, Window, WindowBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::{WebContext, WebView, WebViewBuilder};
 
-use crate::SummonEnabled;
+use crate::{HiddenWindow, SummonEnabled, Tray};
 
 pub enum UserEvent {
     Quit,
@@ -28,14 +30,15 @@ pub struct WindowSpec {
     pub title: String,
     pub size: (f64, f64),
     pub min_size: (f64, f64),
+    pub tray: Tray,
 }
 
 impl WindowSpec {
-    pub fn main() -> Self {
-        Self { title: format!("FerIDE {}", feride_core::DISPLAY_VERSION), size: (1440.0, 900.0), min_size: (900.0, 600.0) }
+    pub fn main(tray: Tray) -> Self {
+        Self { title: format!("FerIDE {}", feride_core::DISPLAY_VERSION), size: (1440.0, 900.0), min_size: (900.0, 600.0), tray }
     }
     pub fn installer() -> Self {
-        Self { title: "FerIDE kurulumu".into(), size: (900.0, 780.0), min_size: (640.0, 560.0) }
+        Self { title: "FerIDE kurulumu".into(), size: (900.0, 780.0), min_size: (640.0, 560.0), tray: Tray::None }
     }
 }
 
@@ -69,7 +72,12 @@ pub fn run(
         .with_title(spec.title)
         .with_inner_size(LogicalSize::new(spec.size.0, spec.size.1))
         .with_min_inner_size(LogicalSize::new(spec.min_size.0, spec.min_size.1))
-        .with_window_icon(Some(app_icon()));
+        .with_window_icon(window_icon(false));
+    // Windows: görev çubuğu ve Alt+Tab büyük simgeyi kullanır.
+    #[cfg(windows)]
+    {
+        wb = tao::platform::windows::WindowBuilderExtWindows::with_taskbar_icon(wb, window_icon(true));
+    }
     // Test kancası: pencere ekranın dışında, odaksız ve görev çubuğunda simgesiz açılır (otomatik denemeler kullanıcının
     // çalışmasını bölmesin). tao ekran dışındaki bir başlangıç konumunu yok sayıp pencereyi ekrana koyar; bu yüzden
     // pencere gizli oluşturulur, taşındıktan sonra gösterilir.
@@ -81,6 +89,13 @@ pub fn run(
             wb = tao::platform::windows::WindowBuilderExtWindows::with_skip_taskbar(wb, true);
         }
     }
+    let want_tray = spec.tray != Tray::None && !offscreen;
+    let start_hidden = spec.tray == Tray::StartHidden && !offscreen;
+    if start_hidden {
+        wb = wb.with_visible(false).with_focused(false);
+    }
+    // Gizli pencerede WebView'e odak verilemez: WebView2 hata döner ve arayüz açılmaz. Odak, pencere gösterilince verilir.
+    let focus = !offscreen && !start_hidden;
     let window = wb.build(&event_loop)?;
     if offscreen {
         window.set_outer_position(tao::dpi::PhysicalPosition::new(-10000, -10000));
@@ -94,12 +109,12 @@ pub fn run(
     // farklı tarayıcı ayarlarıyla kullanan başka bir FerIDE penceresi açıksa (ör. güncelleme sırasında eski sürüm)
     // WebView2 ortamı kurulamaz: o zaman bu ayar olmadan yeniden denenir.
     // WebView2 açılırken odağı kendisi alır; denemede almaz (önde açık olan oyunun tuşları deneme penceresine gidiyordu).
-    let builder = webview_builder(&mut ctx, &url, &origin, true, event_loop.create_proxy()).with_focused(!offscreen);
+    let builder = webview_builder(&mut ctx, &url, &origin, true, event_loop.create_proxy()).with_focused(focus);
     let webview = match build_webview(&window, builder) {
         Ok(w) => w,
         Err(e) => {
             tracing::warn!("WebView açılamadı ({e}); kendiliğinden ses çalma izni olmadan yeniden deneniyor");
-            let builder = webview_builder(&mut ctx, &url, &origin, false, event_loop.create_proxy()).with_focused(!offscreen);
+            let builder = webview_builder(&mut ctx, &url, &origin, false, event_loop.create_proxy()).with_focused(focus);
             build_webview(&window, builder)?
         }
     };
@@ -123,11 +138,33 @@ pub fn run(
     #[cfg(not(windows))]
     drop(browser);
 
+    // Pencere tepside gizliyken FerIDE yeniden açılırsa ikinci bir pencere yerine bu pencere gösterilir (`app.show`).
+    if start_hidden {
+        let proxy = event_loop.create_proxy();
+        let show = Box::new(move || drop(proxy.send_event(UserEvent::Show)));
+        if let HiddenWindow::Starting(true) = crate::set_hidden_window(HiddenWindow::Ready(show)) {
+            let _ = event_loop.create_proxy().send_event(UserEvent::Show); // pencere hazırlanırken istenmişti
+        }
+    }
+    let tray_proxy = event_loop.create_proxy();
+    let mut tray: Option<TrayIcon> = None;
+
     let mut on_exit = Some(on_exit);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _keep = (&webview, &ctx, &window);
         match event {
+            // macOS'ta tepsi simgesi ancak olay döngüsü başladıktan sonra oluşturulabilir.
+            Event::NewEvents(StartCause::Init) if want_tray => match build_tray(&tray_proxy) {
+                Ok(t) => tray = Some(t),
+                Err(e) => {
+                    tracing::warn!("sistem tepsisi simgesi eklenemedi: {e}");
+                    // Simge yoksa gizli pencereye ulaşılamaz.
+                    if start_hidden {
+                        let _ = tray_proxy.send_event(UserEvent::Show);
+                    }
+                }
+            },
             #[cfg(windows)]
             Event::UserEvent(UserEvent::Browser(cmd)) => {
                 if let Some(t) = tabs.as_mut() {
@@ -138,7 +175,9 @@ pub fn run(
                 // Pencere öne getirilmez: kullanıcı başka bir uygulamadayken Feride arka planda dinler ve konuşur.
                 let _ = webview.evaluate_script("window.FerideSummon && window.FerideSummon()");
             }
-            Event::UserEvent(UserEvent::Show) if !offscreen => {
+            // `Reopen`: macOS'ta Dock simgesine tıklandı.
+            Event::UserEvent(UserEvent::Show) | Event::Reopen { .. } if !offscreen => {
+                crate::set_hidden_window(HiddenWindow::None);
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
@@ -146,6 +185,8 @@ pub fn run(
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(UserEvent::Quit) => {
                 // Temizlik (modelin okuduğu sohbetin diske yazılması dahil) birkaç saniye sürebilir: pencere donmuş görünmesin.
                 window.set_visible(false);
+                // Süreç doğrudan sonlandırıldığı için simge burada kaldırılmazsa Windows'ta tepside ölü simge kalır.
+                tray.take();
                 if let Some(f) = on_exit.take() {
                     f();
                 }
@@ -331,34 +372,94 @@ fn summon_hotkey(proxy: EventLoopProxy<UserEvent>, enabled: SummonEnabled) {
     });
 }
 
-/// Uygulama simgesi (çalışma zamanında çizilir: mor-turkuaz degrade üzerinde "F").
-fn app_icon() -> Icon {
-    const N: u32 = 64;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let (fx, fy) = (x as f32 / N as f32, y as f32 / N as f32);
-            let r = 8.0 / 64.0;
-            let inside = {
-                let cx = fx.clamp(r, 1.0 - r);
-                let cy = fy.clamp(r, 1.0 - r);
-                ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() <= r
-            };
-            if !inside {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            let t = (fx + fy) / 2.0;
-            let mut c = [(124.0 * (1.0 - t) + 34.0 * t) as u8, (92.0 * (1.0 - t) + 211.0 * t) as u8, (255.0 * (1.0 - t) + 238.0 * t) as u8, 255];
-            // "F" harfi
-            let in_stem = (0.30..0.42).contains(&fx) && (0.22..0.80).contains(&fy);
-            let in_top = (0.30..0.72).contains(&fx) && (0.22..0.33).contains(&fy);
-            let in_mid = (0.30..0.64).contains(&fx) && (0.46..0.56).contains(&fy);
-            if in_stem || in_top || in_mid {
-                c = [255, 255, 255, 255];
-            }
-            rgba.extend_from_slice(&c);
-        }
+/// Sistem tepsisi simgesi: FerIDE çalıştığı sürece durur. Tıklayınca pencere öne gelir, sağ tıkta menü açılır.
+fn build_tray(proxy: &EventLoopProxy<UserEvent>) -> anyhow::Result<TrayIcon> {
+    // Bu kitaplık yoksa tray-icon hata dönmek yerine paniğe düşer.
+    #[cfg(target_os = "linux")]
+    if ![c"libayatana-appindicator3.so.1", c"libappindicator3.so.1"].iter().any(|n| {
+        // SAFETY: ad sıfırla biten sabit metin; kitaplık açık bırakılır, tray-icon da onu kullanır.
+        !unsafe { libc::dlopen(n.as_ptr(), libc::RTLD_LAZY) }.is_null()
+    }) {
+        anyhow::bail!("libayatana-appindicator3 kurulu değil");
     }
-    Icon::from_rgba(rgba, N, N).expect("simge")
+    let running = format!("FerIDE {} çalışıyor", feride_core::DISPLAY_VERSION);
+    let quit = MenuItem::new("Çıkış", true, None);
+    let menu = Menu::with_items(&[
+        &MenuItem::new(&running, false, None),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("open", "FerIDE'yi aç", true, None),
+        &quit,
+    ])?;
+    let (menu_proxy, quit_id) = (Mutex::new(proxy.clone()), quit.id().clone());
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        let ev = if e.id == quit_id { UserEvent::Quit } else { UserEvent::Show };
+        if let Ok(p) = menu_proxy.lock() {
+            let _ = p.send_event(ev);
+        }
+    }));
+    let click_proxy = Mutex::new(proxy.clone());
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            if let Ok(p) = click_proxy.lock() {
+                let _ = p.send_event(UserEvent::Show);
+            }
+        }
+    }));
+    Ok(TrayIconBuilder::new()
+        .with_tooltip(running)
+        .with_icon(tray_image()?)
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .build()?)
+}
+
+/// `feride.exe`'nin içindeki simge (bkz. `build.rs`), Windows'un bu ekranda istediği boyda: küçük (başlık, tepsi) ya da
+/// büyük (görev çubuğu).
+#[cfg(windows)]
+fn system_icon_size(big: bool) -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXICON, SM_CXSMICON};
+    // SAFETY: yalnızca bir sistem ölçüsü okunur.
+    unsafe { GetSystemMetrics(if big { SM_CXICON } else { SM_CXSMICON }) }.max(16) as u32
+}
+
+#[cfg(windows)]
+fn window_icon(big: bool) -> Option<Icon> {
+    let n = system_icon_size(big);
+    tao::platform::windows::IconExtWindows::from_resource(1, Some(tao::dpi::PhysicalSize::new(n, n))).ok()
+}
+
+#[cfg(windows)]
+fn tray_image() -> anyhow::Result<tray_icon::Icon> {
+    let n = system_icon_size(false);
+    Ok(tray_icon::Icon::from_resource(1, Some((n, n)))?)
+}
+
+#[cfg(not(windows))]
+fn window_icon(_big: bool) -> Option<Icon> {
+    let (rgba, w, h) = logo_rgba().ok()?;
+    Icon::from_rgba(rgba, w, h).ok()
+}
+
+#[cfg(not(windows))]
+fn tray_image() -> anyhow::Result<tray_icon::Icon> {
+    let (rgba, w, h) = logo_rgba()?;
+    Ok(tray_icon::Icon::from_rgba(rgba, w, h)?)
+}
+
+/// Gömülü logonun pikselleri.
+#[cfg(not(windows))]
+fn logo_rgba() -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(feride_core::LOGO_PNG)).read_info()?;
+    let mut rgba = vec![0; reader.output_buffer_size().unwrap_or(0)];
+    let info = reader.next_frame(&mut rgba)?;
+    Ok((rgba, info.width, info.height))
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    #[test]
+    fn logo_is_rgba() {
+        let (rgba, w, h) = super::logo_rgba().unwrap();
+        assert_eq!((w, h, rgba.len()), (256, 256, 256 * 256 * 4));
+    }
 }

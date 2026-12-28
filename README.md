@@ -1,3 +1,5 @@
+<img src="ui/img/logo.svg" width="96" alt="FerIDE logosu">
+
 # FerIDE beta v5.4
 
 **FerIDE**, kendi bilgisayarınızda çalışan, Türkçe konuşan, ajan tabanlı bir yapay zeka geliştirme ortamıdır.
@@ -54,6 +56,9 @@ Windows, Linux ve macOS'ta aynı davranış.
   Bu iş çoğu kez siz ara vermişken yapılır. Sohbet geçmişi silinmez.
 - **Beklemeden devam:** modelin okuduğu sohbetler diskte saklanır. Başka bir sohbetten dönünce ya da FerIDE'yi yeniden
   açınca uzun geçmiş baştan okunmaz; yanıt birkaç saniyede başlar.
+- **Hep elinizin altında:** FerIDE çalışırken saatin yanında (sistem tepsisinde) simgesi durur; tıklayınca pencere öne
+  gelir, sağ tıkla **Çıkış** seçilebilir. Ayarlar → Genel → **Bilgisayar açılınca başlat** işaretliyse oturum açtığınızda
+  arka planda, pencere açmadan başlar.
 - **IDE:** gezgin, git durumu, CodeMirror düzenleyici, gerçek terminal, model günlüğü.
 - **Sohbet:** mesaj kutusunun altında düşünce seviyesi (En az → En yüksek; ayrıca düşünme bütçesi) ve model seçici;
   "hızlı cevap ver", "derin düşün", "maksimum doğruluk" o yanıtın düşünme süresini değiştirir. Her yanıtta girdi/çıktı
@@ -111,7 +116,7 @@ Masaüstü oturumunda kurulum sihirbazı açılır (klasör seçimi Windows'taki
 olmayan oturumlarda sihirbaz açılmaz, varsayılan konumlara kurulur. Ya da
 [Sürümler](https://github.com/avciaytug/ProjectFerIDE/releases) sayfasından `feride-linux-x64.tar.gz` /
 `feride-macos-arm64.tar.gz` dosyasını indirip açın ve `feride`'yi çalıştırın. Linux'ta pencere için WebKitGTK gerekir
-(betik eksikse tek bir `sudo` onayıyla kurar). macOS'ta elle indirdiyseniz: `xattr -dr com.apple.quarantine feride`.
+(betik eksikse tek bir `sudo` onayıyla kurar); tepsi simgesi için `libayatana-appindicator3` gerekir. macOS'ta elle indirdiyseniz: `xattr -dr com.apple.quarantine feride`.
 
 ### Sihirbazsız (otomatik) kurulum
 
@@ -161,7 +166,7 @@ kendisiyle de yapılabilir: `feride install --yes --dir D:\FerIDE --data D:\FerI
   - **FerIDE içinden:** Ayarlar → Genel → Kurulum → **FerIDE'yi kaldır…**
   - **Komut satırı:** `feride uninstall` (Linux'ta uygulama menüsünde FerIDE'ye sağ tıklayıp **FerIDE'yi kaldır**).
 
-  Program, kısayollar, PATH girdisi ve "Uygulamalar" kaydı silinir. Modeller ve sohbetler varsayılan olarak
+  Program, kısayollar, otomatik başlatma, PATH girdisi ve "Uygulamalar" kaydı silinir. Modeller ve sohbetler varsayılan olarak
   **yerinde kalır** (yeniden kurunca kaldığınız yerden devam edilir); kaldırırken "verileri de sil" seçilirse
   (`feride uninstall --purge`) yalnızca FerIDE'nin oluşturduğu dosyalar silinir, veri klasörüne sizin koyduğunuz
   başka dosyalara dokunulmaz.
@@ -271,6 +276,7 @@ söyleyin: "Bu dosyaları feride_sor ile özetlet", "Testleri düzeltme işini F
 | Komut | Görev |
 |---|---|
 | `feride` | Masaüstü uygulaması |
+| `feride --background` | Masaüstü uygulaması, pencere açmadan: yalnızca sistem tepsisindeki simge görünür (bilgisayar açılınca böyle başlar) |
 | `feride serve [--port N] [--open]` | Başsız sunucu; arayüze tarayıcıdan bağlanılır |
 | `feride doctor` | Bağımlılık, donanım, model, MCP ve skill durumu |
 | `feride setup [llama git uv node pydocs voice]` | Eksikleri kurar |

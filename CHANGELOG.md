@@ -1,5 +1,19 @@
 # Sürüm notları
 
+## v5.4.40 beta — Yeni logo, bilgisayar açılınca başlatma, saatin yanında FerIDE simgesi
+
+- **Logo:** FerIDE'nin artık kendi "F" logosu var. Masaüstü ve Başlat menüsü kısayolunda, görev çubuğunda, pencere
+  başlığında, Windows'un "Yüklü uygulamalar" listesinde ve arayüzde görünür. Önceden `feride.exe`'nin simgesi yoktu,
+  kısayollar Windows'un boş program simgesiyle görünüyordu.
+- **Bilgisayar açılınca başlat:** Ayarlar → Genel'deki kutucuğu işaretlerseniz FerIDE, oturum açtığınızda arka planda,
+  pencere açmadan başlar. Varsayılan olarak kapalıdır, yönetici izni istemez. Windows'ta Görev Yöneticisi'nin
+  "Başlangıç uygulamaları" ekranında da görünür; oradan kapatırsanız Ayarlar'da da kapalı görünür.
+- **Sistem tepsisi:** FerIDE çalıştığı sürece saatin yanında simgesi durur. Tıklayınca pencere öne gelir; sağ tıklayınca
+  çalışan sürüm, **FerIDE'yi aç** ve **Çıkış** görünür. Windows 11 yeni simgeleri saatin yanındaki **^** okunun içine
+  koyar; simgeyi oradan görev çubuğuna sürükleyebilirsiniz.
+- Pencere tepside gizliyken FerIDE'yi kısayoldan açarsanız ikinci bir pencere yerine o pencere gösterilir.
+- Pencereyi **X** ile kapatmak eskisi gibi FerIDE'yi tamamen kapatır.
+
 ## v5.4.39 beta — FerIDE eksik ya da bozuk llama.cpp'yi kendisi onarıyor
 
 **Kendi kendine onarım**

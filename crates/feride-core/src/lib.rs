@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod ask;
+pub mod autostart;
 pub mod browser;
 pub mod config;
 pub mod core;
@@ -41,6 +42,8 @@ pub mod winsec;
 pub use crate::core::Core;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Logo (256 × 256 PNG). Kaynağı `ui/img/logo.svg`; `feride.exe`'nin simgesi `crates/feride-app/assets/feride.ico`.
+pub const LOGO_PNG: &[u8] = include_bytes!("../assets/feride.png");
 /// Arayüzde gösterilen sürüm: `5.4.25-beta` → `v5.4.25 beta`.
 pub const DISPLAY_VERSION: &str = concat!(
     "v",

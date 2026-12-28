@@ -358,7 +358,7 @@ function renderEmpty() {
   showEarlier(0);
   const ex = (t) => h('div', { class: 'card', style: { padding: '9px 12px' }, onclick: () => { input.value = t; autosize(); input.focus(); } }, h('p', { style: { color: 'var(--fg-2)' } }, t));
   msgsEl.append(h('div', { class: 'chat-inner' }, h('div', { style: { padding: '30px 6px 10px', textAlign: 'center' } },
-    h('div', { class: 'hero-setup', style: { padding: '10px 0' } }, h('div', { class: 'logo', style: { width: '48px', height: '48px', fontSize: '22px', borderRadius: '14px' } }, 'F')),
+    h('div', { class: 'hero-setup', style: { padding: '10px 0' } }, h('img', { class: 'logo', src: 'img/logo.svg', alt: '', style: { width: '48px', height: '48px', borderRadius: '11px' } })),
     h('h3', { style: { margin: '4px 0' } }, 'Merhaba, ben Feride.'),
     h('div', { class: 'muted small' }, 'Bu bilgisayarda, verilerin dışarı çıkmadan çalışırım. Ne yapalım?')),
     h('div', { class: 'col', style: { gap: '6px', marginTop: '12px' } },
@@ -587,7 +587,7 @@ async function revert(turn) {
 
 function assistantBlock() {
   const body = h('div');
-  const el = h('div', { class: 'msg assistant' }, h('div', { class: 'who' }, h('div', { class: 'logo' }, 'F'), 'Feride'), body);
+  const el = h('div', { class: 'msg assistant' }, h('div', { class: 'who' }, h('img', { class: 'logo', src: 'img/logo-small.svg', alt: '' }), 'Feride'), body);
   return { el, body };
 }
 
@@ -855,7 +855,7 @@ const ORIGINS = {
 /** Açık olmayan bir sohbetteki olaylar: onay istekleri ve dışarıdan (ör. Claude Code) verilen görevler kullanıcıya
  *  bildirilir; bildirime tıklanınca o sohbet açılır. */
 function otherSessionEvent(ev) {
-  const open = () => { window.focus(); load(ev.session); };
+  const open = () => { window.ipc?.postMessage('show'); window.focus(); load(ev.session); };
   const short = (t) => (t && t.length > 160 ? `${t.slice(0, 159)}…` : t || '');
   if (ev.kind === 'approval') {
     const title = ev.wait ? 'Başka bir sohbette ajan seni bekliyor' : 'Başka bir sohbette onay gerekiyor';

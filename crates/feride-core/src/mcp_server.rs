@@ -532,6 +532,13 @@ impl Link {
     }
 }
 
+/// Veri klasörünü kullanan açık FerIDE'ye tek bir istek gönderir (ikinci kez açılan FerIDE'nin `app.show` isteği).
+pub async fn call_running(data_dir: &Path, method: &str) -> Result<Value, String> {
+    let cfg = Config { data_dirs: vec![data_dir.to_path_buf()], cwd: PathBuf::new() };
+    let mut link = Link::connect(&cfg).await?;
+    tokio::time::timeout(Duration::from_secs(5), link.call(method, json!({}), &mut |_| {})).await.map_err(|_| LOST.to_string())?
+}
+
 // ------------------------------------------------------------------ ilerleme bildirimleri
 
 /// İstemci ilerleme bildirimi istediyse (`_meta.progressToken`) FerIDE'deki adımları kısa iletilerle bildirir.

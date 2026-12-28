@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 default = ["desktop"]
 # Masaüstü penceresi (WebView). Başsız sunucu derlemesi için: --no-default-features
-desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:webview2-com", "dep:windows"]
+desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:tray-icon", "dep:png", "dep:libc", "dep:webview2-com", "dep:windows"]
 
 [dependencies]
 feride-core = { path = "../feride-core" }
@@ -38,9 +38,22 @@ base64 = "0.22"
 tao = { version = "0.34", optional = true }
 wry = { version = "0.53", optional = true }
 rfd = { version = "0.15", optional = true }
+# Sistem tepsisi (saatin yanı) simgesi ve menüsü.
+tray-icon = { version = "0.24", optional = true, default-features = false, features = ["gtk"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 # FerIDE penceresinin içindeki tarayıcı: WebView2'nin DevTools kanalı (wry'nin kullandığı sürümler).
 webview2-com = { version = "0.38", optional = true }
 windows = { version = "0.61", optional = true }
+
+# Linux ve macOS: gömülü logo çözülür (pencere ve tepsi simgesi). Windows'ta simge feride.exe'nin içinden yüklenir.
+[target.'cfg(not(windows))'.dependencies]
+png = { version = "0.18", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[build-dependencies]
+# feride.exe'nin simgesi ve sürüm bilgisi (yalnızca Windows için derlenirken kullanılır; bkz. build.rs).
+winresource = "0.1"

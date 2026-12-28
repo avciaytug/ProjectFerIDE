@@ -70,7 +70,7 @@ function render() {
   const adminNeeded = deps.filter((d) => selected.has(d.id) && !d.installed && d.needs_admin);
   const inner = h('div', { class: 'page-inner', style: { maxWidth: '900px' } });
   if (firstRun) {
-    inner.append(h('div', { class: 'hero-setup' }, h('div', { class: 'logo' }, 'F'),
+    inner.append(h('div', { class: 'hero-setup' }, h('img', { class: 'logo', src: 'img/logo.svg', alt: '' }),
       h('h2', {}, 'FerIDE\'ye hoş geldiniz'),
       h('div', { class: 'muted' }, 'FerIDE çalışmak için gerekenleri kendisi kurar. Her şey kullanıcı klasörünüze kurulur; yönetici izni yalnızca gerekirse ve bir kez istenir.')));
   } else {

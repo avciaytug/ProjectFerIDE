@@ -47,7 +47,7 @@ if [ "$PLAT" = linux ]; then
   # WebKitGTK (arayüz penceresi) var mı?
   if ! ldconfig -p 2>/dev/null | grep -q "libwebkit2gtk-4.1.so"; then
     say "Arayüz için WebKitGTK gerekiyor; tek seferlik yönetici onayı istenecek."
-    if command -v apt-get >/dev/null; then sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libxdo3 git
+    if command -v apt-get >/dev/null; then sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libxdo3 libayatana-appindicator3-1 git
     elif command -v dnf >/dev/null; then sudo dnf install -y webkit2gtk4.1 gtk3 libxdo git
     elif command -v pacman >/dev/null; then sudo pacman -S --needed --noconfirm webkit2gtk-4.1 gtk3 xdotool git
     elif command -v zypper >/dev/null; then sudo zypper --non-interactive install libwebkit2gtk-4_1-0 gtk3 git

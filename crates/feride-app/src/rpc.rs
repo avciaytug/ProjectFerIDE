@@ -59,6 +59,13 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
             let (key, taken) = crate::SUMMON_KEY.lock().map(|k| k.clone()).unwrap_or_default();
             json!({ "key": if key.is_empty() { None } else { Some(key) }, "taken": taken })
         }
+        // İkinci kez açılan FerIDE sorar: pencere tepside gizliyse o gösterilir (`true`), değilse yeni pencere açılır.
+        "app.show" => json!(crate::show_hidden_window()),
+        "app.autostart" => json!({ "enabled": feride_core::autostart::is_enabled() }),
+        "app.autostart_set" => {
+            feride_core::autostart::set(p["enabled"].as_bool().ok_or_else(|| anyhow!("'enabled' parametresi eksik"))?)?;
+            json!({ "enabled": feride_core::autostart::is_enabled() })
+        }
         "app.quit" => {
             st.quit.notify_waiters();
             st.quit.notify_one();

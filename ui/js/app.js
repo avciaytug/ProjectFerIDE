@@ -328,7 +328,7 @@ async function boot() {
   S.rpc.on('telegram.status', (st) => Settings.onTelegram?.(st));
   S.rpc.on('schedule.changed', () => Settings.onSchedules?.());
   S.rpc.on('schedule.done', (ev) => {
-    const open = () => { window.focus(); Chat.load(ev.session); };
+    const open = () => { window.ipc?.postMessage('show'); window.focus(); Chat.load(ev.session); };
     const ok = ev.reason === 'completed';
     toast(`⏰ Zamanlanmış görev ${ok ? 'bitti' : 'durdu'}: ${ev.title}. Sonucu görmek için tıklayın.`, ok ? 'ok' : 'warn', 15000, open);
     if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {

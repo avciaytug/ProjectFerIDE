@@ -129,11 +129,28 @@ const select = (value, opts, onChange) => {
   return s;
 };
 
+/** Açılışta başlatma kaydı ayar dosyasında değil işletim sisteminde durur (Görev Yöneticisi'nden de kapatılabilir). */
+function autostartField() {
+  const box = check(false, async (on) => {
+    input.disabled = true;
+    try {
+      input.checked = (await S.rpc.call('app.autostart_set', { enabled: on })).enabled;
+    } catch (e) { input.checked = !on; toast(e.message, 'err'); }
+    input.disabled = false;
+  }, 'Etkin');
+  const input = box.querySelector('input');
+  input.disabled = true;
+  S.rpc.call('app.autostart').then((r) => { input.checked = r.enabled; input.disabled = false; }).catch((e) => toast(e.message, 'err'));
+  const tray = { windows: 'saatin yanındaki FerIDE simgesine', macos: 'menü çubuğundaki FerIDE simgesine' }[S.info.os] || 'sistem tepsisindeki FerIDE simgesine';
+  return field('Bilgisayar açılınca başlat', `Oturum açtığınızda FerIDE arka planda, pencere açmadan başlar. Pencereyi açmak için ${tray} tıklayın.`, box);
+}
+
 function general(body) {
   const fs = S.settings.editor?.font_size || 14;
   const sizes = [...new Set([12, 13, 14, 15, 16, 18, fs])].sort((a, b) => a - b);
   const hf = h('input', { type: 'password', placeholder: S.secretsSet.includes('hf_token') ? '•••••• (kayıtlı)' : 'hf_…', style: { width: '260px' } });
   body.append(h('div', { class: 'section' },
+    S.info?.desktop ? autostartField() : null,
     field('Yazı boyutu (düzenleyici)', null, select(fs, sizes.map((n) => [n, `${n} px`]), (v) => saveSettings({ editor: { font_size: Number(v) } }))),
     field('Hugging Face jetonu', 'Kapalı (gated) modelleri indirmek için. Şifreli saklanır.', h('div', { class: 'row' }, hf,
       h('button', { class: 'btn sm', onclick: async () => { await S.rpc.call('secrets.set', { key: 'hf_token', value: hf.value }); hf.value = ''; await loadSettings(); render(); toast('Kaydedildi', 'ok'); } }, 'Kaydet'),

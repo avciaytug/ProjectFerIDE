@@ -11,8 +11,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::System::Registry::{
-    RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD,
-    REG_EXPAND_SZ, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    REG_DWORD, REG_EXPAND_SZ, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_BINARY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 
 use crate::install::InstallInfo;
@@ -124,6 +124,62 @@ pub fn remove_uninstall_entry(key: &str, install_dir: &Path) -> std::io::Result<
 
 fn same_dir_text(a: &str, b: &str) -> bool {
     a.trim_end_matches('\\').to_lowercase() == b.trim_end_matches('\\').to_lowercase()
+}
+
+// ------------------------------------------------------------------ oturum açılınca başlatma
+
+/// Kullanıcı oturum açınca başlatılan programlar (HKCU; yönetici izni gerekmez).
+pub const STARTUP_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Görev Yöneticisi → Başlangıç uygulamaları ekranındaki aç/kapat seçimi.
+pub const STARTUP_APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const STARTUP_VALUE: &str = "FerIDE";
+
+fn reg_delete_value(root: HKEY, key: &str, name: &str) -> std::io::Result<()> {
+    let (k, n) = (wide_str(key), wide_str(name));
+    // SAFETY: yalnızca adı verilen değer silinir; anahtar ve öbür değerler kalır.
+    let rc = unsafe { RegDeleteKeyValueW(root, k.as_ptr(), n.as_ptr()) };
+    if rc == 0 || rc == 2 {
+        Ok(())
+    } else {
+        Err(win_err(rc))
+    }
+}
+
+/// FerIDE'nin başlangıç kaydındaki program (kayıt yoksa `None`). Kayıt `"C:\…\feride.exe" --background` biçimindedir.
+pub fn autostart_exe(run_key: &str) -> Option<PathBuf> {
+    let (cmd, _) = reg_get_text(HKEY_CURRENT_USER, run_key, STARTUP_VALUE).ok()??;
+    let exe = cmd.strip_prefix('"')?.split('"').next()?;
+    Some(PathBuf::from(exe))
+}
+
+/// Kullanıcı FerIDE'yi Görev Yöneticisi'nden kapatmamış mı? Kapatılan kayıtta ilk bayt tektir (3), açıkta çift (2).
+pub fn autostart_approved(approved_key: &str) -> bool {
+    let (k, n) = (wide_str(approved_key), wide_str(STARTUP_VALUE));
+    let mut buf = [0u8; 64];
+    let mut size = buf.len() as u32;
+    // SAFETY: arabellek ve boyutu birlikte verilir.
+    let rc = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), RRF_RT_REG_BINARY, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+    };
+    rc != 0 || size == 0 || buf[0] % 2 == 0
+}
+
+/// Başlangıç kaydını yazar; Görev Yöneticisi'nde kapatılmışsa o seçim de kaldırılır (kullanıcı Ayarlar'dan yeniden açtı).
+pub fn autostart_write(run_key: &str, approved_key: &str, exe: &Path, args: &str) -> std::io::Result<()> {
+    reg_set_text(HKEY_CURRENT_USER, run_key, STARTUP_VALUE, REG_SZ, &format!("\"{}\" {args}", exe.display()))?;
+    reg_delete_value(HKEY_CURRENT_USER, approved_key, STARTUP_VALUE)
+}
+
+pub fn autostart_delete(run_key: &str, approved_key: &str) -> std::io::Result<()> {
+    reg_delete_value(HKEY_CURRENT_USER, run_key, STARTUP_VALUE)?;
+    reg_delete_value(HKEY_CURRENT_USER, approved_key, STARTUP_VALUE)
+}
+
+/// Program simgesi değişti: Gezgin kısayolların ve görev çubuğunun simgelerini yeniden okur.
+pub fn refresh_icons() {
+    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    // SAFETY: bu olay ek veri almaz.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) }
 }
 
 // ------------------------------------------------------------------ kullanıcı PATH'i
@@ -392,6 +448,38 @@ mod tests {
     fn known_folders_exist() {
         assert!(start_menu_programs().is_some_and(|p| p.is_absolute()));
         assert!(desktop().is_some_and(|p| p.is_absolute()));
+    }
+
+    /// Gerçek başlangıç kaydına değil, test için açılan ayrı anahtarlara yazar ve siler.
+    #[test]
+    fn autostart_entry_roundtrip() {
+        let base = format!(r"Software\FerIDE-test-baslangic-{}", std::process::id());
+        let (run, approved) = (format!(r"{base}\Run"), format!(r"{base}\Approved"));
+        let exe = Path::new(r"D:\Program Dosyaları\FerIDE\feride.exe");
+        assert_eq!(autostart_exe(&run), None);
+        assert!(autostart_approved(&approved), "seçim yoksa açık sayılır");
+        autostart_write(&run, &approved, exe, "--background").unwrap();
+        let (cmd, _) = reg_get_text(HKEY_CURRENT_USER, &run, STARTUP_VALUE).unwrap().unwrap();
+        assert_eq!(cmd, r#""D:\Program Dosyaları\FerIDE\feride.exe" --background"#);
+        assert_eq!(autostart_exe(&run).as_deref(), Some(exe));
+        // Görev Yöneticisi'nden kapatılmış kayıt; Ayarlar'dan yeniden açılınca bu seçim kalkar.
+        let set = |first: u8| reg_set(HKEY_CURRENT_USER, &approved, STARTUP_VALUE, 3, &[first, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        set(3);
+        assert!(!autostart_approved(&approved));
+        set(2);
+        assert!(autostart_approved(&approved));
+        set(3);
+        autostart_write(&run, &approved, exe, "--background").unwrap();
+        assert!(autostart_approved(&approved));
+        // Başka programların kaydı kalır; ikinci silme hata vermez.
+        reg_set_text(HKEY_CURRENT_USER, &run, "Baska", REG_SZ, "x.exe").unwrap();
+        autostart_delete(&run, &approved).unwrap();
+        autostart_delete(&run, &approved).unwrap();
+        assert_eq!(autostart_exe(&run), None);
+        assert!(reg_get_text(HKEY_CURRENT_USER, &run, "Baska").unwrap().is_some());
+        let k = wide_str(&base);
+        // SAFETY: yalnızca testin açtığı anahtar silinir.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr()) };
     }
 
     /// Gerçek kayda değil, test için açılan ayrı anahtarlara yazar ve siler.

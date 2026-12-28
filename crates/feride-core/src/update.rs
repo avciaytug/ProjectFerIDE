@@ -604,7 +604,8 @@ impl Updater {
         while let Some(a) = it.next() {
             if a == "--restart-after" {
                 it.next();
-            } else if !a.starts_with("--restart-after=") {
+            } else if a != crate::autostart::BACKGROUND_FLAG && !a.starts_with("--restart-after=") {
+                // "Yeniden başlat"a pencereden basıldı: açılışta arka planda başlamış olsa da yeni sürüm pencereyle açılır.
                 args.push(a);
             }
         }

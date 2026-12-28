@@ -72,6 +72,18 @@ Amaç: her işletim sisteminde aynı davranan, kurulumu kendi yapan, çökmeye d
 | `fsops` | Gezgin, düzenleyici, arama ve git durumu için dosya işlemleri. |
 | `browser` | FerIDE'nin tarayıcısı, iki motor tek CDP diliyle: **gömülü** (Windows masaüstü; `embedded`: sekmeler pencerenin içinde WebView2 görünümleri, `feride-app/src/webhost.rs` arayüz iş parçacığında oluşturur ve Tarayıcı panelinin alanına yerleştirir, komutlar WebView2'nin DevTools kanalına gider, `Target.*` burada taklit edilir; veri `<veri>/browser/webview`) ve **Chrome** (ayrı pencere, `<veri>/browser/profile`: WebSocket CDP, canlı görüntü akışı ve panel girdisi, kontrolsüz hesap giriş penceresi). Ortak: sekmeler, sayfa betiği (`page.js`, yalıtılmış dünyada: numaralı öğeli metin görüntüsü, tıklama noktası, yazma hazırlığı), güvenlik kuralları (`safety`). Ajan aracı: `agent/browse.rs`. |
 | `agent/computer` | Bilgisayarı kullanma (`computer` aracı, Windows): `win.rs` pencereler, GDI ekran görüntüsü, UI Automation öğeleri (önbellekli `FindAllBuildCache`), `SendInput` fare/klavye (ekran başına DPI farkında); `overlay.rs` kendi iş parçacığında ekran üstü panel, işaretler ve düşük düzey kancalar; `imp.rs` akış (izin, bakış → numaralı öğeler + görüntü → ekran koordinatı dönüşümü, imleci yumuşak götürme, devralınca bekleme, hassas işlem onayı). Görüntü PNG olarak kodlanır (`flate2`), en çok 1280×800. |
+| `autostart` | Bilgisayar açılınca başlatma: Windows'ta `HKCU\…\Run` (Görev Yöneticisi'nin `StartupApproved` seçimiyle birlikte okunur), Linux'ta `~/.config/autostart`, macOS'ta LaunchAgent. Durum ayar dosyasında tutulmaz, sistemden okunur. Kayıt FerIDE'yi `--background` ile başlatır. |
+
+## Pencere, tepsi ve logo (`crates/feride-app`)
+
+- **Tepsi simgesi** (`desktop.rs`, `build_tray`): yalnızca asıl süreçte (kurulum sihirbazında ve açık FerIDE'ye bağlanan
+  ikinci pencerede yok). Süreç `exit` ile bittiğinden simge çıkmadan önce elle kaldırılır, yoksa Windows'ta ölü simge kalır.
+- **Gizli başlangıç** (`--background`): WebView gizli pencerede oluşturulur, odak verilmez (WebView2 hata döner). Tepsi
+  simgesi eklenemezse pencere gösterilir. Bu sırada açılan ikinci FerIDE `app.show` isteği gönderir: pencere gizliyse
+  gösterilir ve ikinci süreç kapanır, değilse ikinci süreç eskisi gibi yeni bir pencere açar.
+- **Logo:** kaynağı `ui/img/logo.svg`, 24 pikselden küçük boylar için `logo-small.svg`. `assets/feride.ico`
+  (16–256 piksel) `build.rs` ile `feride.exe`'ye gömülür; Windows'ta pencere ve tepsi simgesi oradan yüklenir. Linux ve
+  macOS `feride-core/assets/feride.png`'yi kullanır.
 
 ## MCP sunucusu (`feride mcp`)
 

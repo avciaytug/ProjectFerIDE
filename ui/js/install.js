@@ -158,7 +158,7 @@ function draw() {
     : h('div', { class: 'tiny muted' }, 'Yeni bir klasör oluşturulur. Modeller genellikle 5–80 GB, ses paketi ~4,4 GB yer kaplar.');
   const isWin = st.info.os === 'windows';
   root.append(h('div', { class: 'inst-wrap' },
-    h('div', { class: 'inst-hero' }, h('div', { class: 'logo' }, 'F'),
+    h('div', { class: 'inst-hero' }, h('img', { class: 'logo', src: 'img/logo.svg', alt: '' }),
       h('h1', {}, upd ? 'FerIDE güncelleniyor' : 'FerIDE kurulumu'),
       h('div', { class: 'muted' }, `Sürüm ${st.info.display_version || st.info.version}. Yönetici izni gerekmez; her şey seçtiğiniz klasörlere kurulur.`)),
     pathField('program', 'Program klasörü', `FerIDE programı buraya kurulur (~25 MB). ${isWin ? 'Ör. C:\\Users\\…\\Programs\\FerIDE ya da D:\\FerIDE' : 'Ör. ~/.local/share/feride ya da /mnt/disk2/FerIDE'}.`,

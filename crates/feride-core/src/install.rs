@@ -14,6 +14,8 @@ use std::time::Duration;
 use crate::paths::{home_dir, normalize};
 
 pub const INSTALL_FILE: &str = "install.json";
+/// Linux menü kısayolunun simgesi (Windows'ta simge `feride.exe`'nin içindedir).
+const LOGO_FILE: &str = "feride.png";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstallInfo {
@@ -125,6 +127,8 @@ pub fn after_update() {
     if let Err(e) = crate::winint::write_uninstall_entry(crate::winint::UNINSTALL_KEY, &info, &dir.join(exe_name()), false) {
         tracing::warn!("Windows kaldırma kaydı güncellenemedi: {e}");
     }
+    #[cfg(windows)]
+    crate::winint::refresh_icons();
 }
 
 /// Çalışan programın bulunduğu klasör (Windows'ta `\\?\` öneki olmadan).
@@ -523,6 +527,7 @@ fn integrate(info: &InstallInfo, exe: &Path, register: bool) -> Vec<String> {
                 warnings.push(format!("\"Yüklü uygulamalar\" kaydı oluşturulamadı: {e}"));
             }
         }
+        winint::refresh_icons();
     }
     #[cfg(not(windows))]
     {
@@ -531,7 +536,8 @@ fn integrate(info: &InstallInfo, exe: &Path, register: bool) -> Vec<String> {
             if cfg!(target_os = "macos") {
                 // macOS'ta uygulama paketi yok; komut satırı ve Spotlight için PATH bağlantısı yeterli.
             } else {
-                let entry = desktop_entry(exe);
+                let _ = std::fs::write(info.install_dir.join(LOGO_FILE), crate::LOGO_PNG);
+                let entry = desktop_entry(exe, &info.install_dir.join(LOGO_FILE));
                 if info.menu_shortcut {
                     let p = applications_dir().join("feride.desktop");
                     if let Err(e) = std::fs::create_dir_all(applications_dir()).and_then(|_| std::fs::write(&p, &entry)) {
@@ -578,17 +584,21 @@ fn desktop_dir() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn desktop_entry(exe: &Path) -> String {
+fn desktop_entry(exe: &Path, logo: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=FerIDE\nComment=Yerel yapay zeka geliştirme ortamı\nExec=\"{exe}\"\n\
+        "[Desktop Entry]\nType=Application\nName=FerIDE\nComment=Yerel yapay zeka geliştirme ortamı\nExec=\"{exe}\"\nIcon={logo}\n\
          Terminal=false\nCategories=Development;IDE;\nActions=Uninstall;\n\n[Desktop Action Uninstall]\n\
          Name=FerIDE'yi kaldır\nExec=\"{exe}\" uninstall\n",
-        exe = exe.display()
+        exe = exe.display(),
+        logo = logo.display()
     )
 }
 
 fn remove_integration(info: &InstallInfo, exe: &Path) -> Vec<String> {
     let mut warnings = vec![];
+    if let Err(e) = crate::autostart::remove_for(exe) {
+        warnings.push(format!("Otomatik başlatma kaydı silinemedi: {e}"));
+    }
     #[cfg(windows)]
     {
         use crate::winint;
@@ -640,7 +650,7 @@ const DATA_ENTRIES: &[&str] = &[
 ];
 /// Veri klasöründe program çalıştıran alt klasörler (llama-server, ses motorları, Git Bash, Node...).
 const DATA_EXEC_DIRS: &[&str] = &["bin", "tools", "pyenv", "voice", "venv"];
-const PROGRAM_ENTRIES: &[&str] = &[INSTALL_FILE, "README.md", "CHANGELOG.md"];
+const PROGRAM_ENTRIES: &[&str] = &[INSTALL_FILE, LOGO_FILE, "README.md", "CHANGELOG.md"];
 
 #[derive(Debug, Default, Serialize)]
 pub struct UninstallReport {
