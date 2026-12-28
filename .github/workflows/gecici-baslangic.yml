@@ -1,0 +1,14 @@
+# GEÇİCİ: otomatik başlatma gerçek Windows'ta deneniyor (main'e alınmayacak).
+name: Gecici baslangic denemesi
+on:
+  push:
+    branches: [claude/great-shannon-jogy00]
+    paths: ['.github/deneme/**', '.github/workflows/gecici-baslangic.yml']
+jobs:
+  dene:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: ./.github/deneme/baslangic.ps1
