@@ -19,10 +19,12 @@ $xml = @"
 <Actions Context="A"><Exec><Command>powershell.exe</Command><Arguments>-NoProfile -WindowStyle Hidden -Command "Get-Date -Format HH:mm:ss.f | Add-Content C:\dene\gorev.txt"</Arguments></Exec></Actions></Task>
 "@
 "yonetici mi: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators'))" | Out-File C:\dene\hazir.txt
-try { Register-ScheduledTask -TaskName FerIDE-olcum -Xml $xml -ErrorAction Stop | Out-Null; 'gorev kaydi: tamam' } catch { "gorev kaydi: $($_.Exception.Message)" } | Add-Content C:\dene\hazir.txt
+try { Register-ScheduledTask -TaskName FerIDE-olcum -Xml $xml -ErrorAction Stop | Out-Null; $k = 'tamam' } catch { $k = $_.Exception.Message }
+"gorev kaydi: $k" | Out-File C:\dene\hazir.txt -Append
 '@ | Set-Content C:\dene\hazirla.ps1
 $cred = [pscredential]::new("$env:COMPUTERNAME\dene", $sp)
 Start-Process powershell.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\dene -ArgumentList '-ExecutionPolicy','Bypass','-File','C:\dene\hazirla.ps1' -Wait
+if (-not (Test-Path C:\dene\hazir.txt)) { 'HAZIRLIK OLMADI'; exit 1 }
 Get-Content C:\dene\hazir.txt
 $tc = 'HKCU:\Software\Microsoft\Terminal Server Client'; New-Item $tc -Force | Out-Null; Set-ItemProperty $tc AuthenticationLevelOverride 0
 cmdkey /generic:TERMSRV/127.0.0.2 /user:"$env:COMPUTERNAME\dene" /pass:$pw | Out-Null
