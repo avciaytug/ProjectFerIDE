@@ -1,0 +1,30 @@
+# GEÇİCİ: v5.4.41 deneme paketi ve açılış yöntemi ölçümü (main'e alınmayacak).
+name: Gecici Windows denemesi
+on:
+  push:
+    branches: [claude/great-shannon-jogy00]
+    paths: ['.github/deneme/**', '.github/workflows/gecici-baslangic.yml']
+jobs:
+  paket:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p feride-app
+      - shell: pwsh
+        run: |
+          (Get-Item target/release/feride.exe).VersionInfo | Format-List FileVersion,ProductName
+          (Get-FileHash target/release/feride.exe).Hash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FerIDE-v5.4.41-deneme-windows
+          path: target/release/feride.exe
+  acilis:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: ./.github/deneme/acilis.ps1
