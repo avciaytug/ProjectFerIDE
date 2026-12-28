@@ -159,7 +159,7 @@ pub fn run(
                 Ok(t) => {
                     tray = Some(t);
                     if start_hidden {
-                        notice_later(&tray_proxy, 5);
+                        notice_later(&tray_proxy, 10);
                     }
                 }
                 Err(e) => {

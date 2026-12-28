@@ -1,6 +1,8 @@
 //! Bilgisayar açılınca (kullanıcı oturum açınca) FerIDE'yi başlatma. Yönetici izni gerekmez.
 //!
-//! * Windows: `HKCU\…\CurrentVersion\Run` değeri (bkz. `winint::autostart_*`).
+//! * Windows: Görev Zamanlayıcısı'nda "oturum açılınca" görevi (`winint::logon_task_*`); eklenemezse
+//!   `HKCU\…\CurrentVersion\Run` değeri. Gezgin, Run kayıtlarını geciktiriyor ve internetten indirilmiş işareti taşıyan
+//!   programı hiç uyarı vermeden atlıyor.
 //! * Linux: `~/.config/autostart/feride.desktop`.
 //! * macOS: `~/Library/LaunchAgents/io.github.avciaytug.feride.plist`.
 //!
@@ -38,6 +40,27 @@ pub fn set(on: bool) -> anyhow::Result<()> {
     }
 }
 
+/// Eski sürümün başlangıç kaydını yenisine taşır (FerIDE her açıldığında; açılışta başlatma kapalıysa bir şey yapmaz).
+pub fn upgrade() {
+    if let Ok(exe) = program() {
+        imp::upgrade(&exe);
+    }
+}
+
+/// Windows: `feride.exe` "yönetici olarak çalıştır" işaretli mi? Windows öyleyse açılışta başlatmaz.
+pub fn admin_mark() -> bool {
+    program().is_ok_and(|exe| imp::admin_mark(&exe))
+}
+
+pub fn clear_admin_mark() -> anyhow::Result<()> {
+    imp::clear_admin_mark(&program()?)
+}
+
+/// Windows son oturum açılışında FerIDE'yi başlatmayı deneyip başaramadıysa nedeni.
+pub fn last_error() -> Option<String> {
+    imp::last_error(&program().ok()?)
+}
+
 /// Kaldırma: kayıt yalnızca `exe`'yi gösteriyorsa silinir (başka klasördeki FerIDE'nin kaydına dokunulmaz).
 pub fn remove_for(exe: &Path) -> anyhow::Result<()> {
     if registered_exe().is_some_and(|p| crate::install::same_path(&p, exe)) {
@@ -63,22 +86,64 @@ pub fn last_start(paths: &Paths) -> Option<String> {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::install::same_path;
     use crate::winint::{self, STARTUP_APPROVED_KEY, STARTUP_RUN_KEY};
 
+    /// Görevler bilgisayarın ortak listesinde durur; her kullanıcının kendi görevi olur.
+    fn task_name() -> String {
+        format!("FerIDE ({})", std::env::var("USERNAME").unwrap_or_default())
+    }
+
     pub fn registered_exe() -> Option<PathBuf> {
-        winint::autostart_exe(STARTUP_RUN_KEY)
+        winint::logon_task_read(&task_name()).map(|t| t.exe).or_else(|| winint::autostart_exe(STARTUP_RUN_KEY))
+    }
+
+    /// v5.4.41 ve öncesinin kaydı (Gezgin'in başlangıç programları); görev eklenemezse de bu kullanılır.
+    fn run_entry_enabled(exe: &Path) -> bool {
+        winint::autostart_exe(STARTUP_RUN_KEY).is_some_and(|p| same_path(&p, exe)) && winint::autostart_approved(STARTUP_APPROVED_KEY)
     }
 
     pub fn enabled_for(exe: &Path) -> bool {
-        registered_exe().is_some_and(|p| crate::install::same_path(&p, exe)) && winint::autostart_approved(STARTUP_APPROVED_KEY)
+        winint::logon_task_read(&task_name()).is_some_and(|t| t.enabled && same_path(&t.exe, exe)) || run_entry_enabled(exe)
     }
 
     pub fn enable(exe: &Path) -> anyhow::Result<()> {
-        Ok(winint::autostart_write(STARTUP_RUN_KEY, STARTUP_APPROVED_KEY, exe, BACKGROUND_FLAG)?)
+        match winint::logon_task_write(&task_name(), exe, BACKGROUND_FLAG) {
+            Ok(()) => Ok(winint::autostart_delete(STARTUP_RUN_KEY, STARTUP_APPROVED_KEY)?),
+            Err(e) => {
+                tracing::warn!("oturum görevi eklenemedi, başlangıç kaydı kullanılıyor: {e}");
+                Ok(winint::autostart_write(STARTUP_RUN_KEY, STARTUP_APPROVED_KEY, exe, BACKGROUND_FLAG)?)
+            }
+        }
     }
 
     pub fn disable() -> anyhow::Result<()> {
-        Ok(winint::autostart_delete(STARTUP_RUN_KEY, STARTUP_APPROVED_KEY)?)
+        winint::autostart_delete(STARTUP_RUN_KEY, STARTUP_APPROVED_KEY)?;
+        winint::logon_task_delete(&task_name())
+    }
+
+    pub fn upgrade(exe: &Path) {
+        if run_entry_enabled(exe) {
+            match enable(exe) {
+                Ok(()) => tracing::info!("otomatik başlatma Görev Zamanlayıcısı'na taşındı"),
+                Err(e) => tracing::warn!("otomatik başlatma taşınamadı: {e}"),
+            }
+        }
+    }
+
+    pub fn admin_mark(exe: &Path) -> bool {
+        winint::runs_as_admin(exe)
+    }
+
+    pub fn clear_admin_mark(exe: &Path) -> anyhow::Result<()> {
+        Ok(winint::clear_run_as_admin(exe)?)
+    }
+
+    pub fn last_error(exe: &Path) -> Option<String> {
+        let t = winint::logon_task_read(&task_name()).filter(|t| same_path(&t.exe, exe))?;
+        // 0x8007xxxx: Windows programı başlatamadı. Öbür değerler görevin durumu ya da programın çıkış kodudur.
+        let code = t.last_result as u32;
+        (code >> 16 == 0x8007).then(|| format!("{} (0x{code:08X})", std::io::Error::from_raw_os_error((code & 0xFFFF) as i32)))
     }
 }
 
@@ -119,6 +184,20 @@ mod imp {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
+    }
+
+    pub fn upgrade(_exe: &Path) {}
+
+    pub fn admin_mark(_exe: &Path) -> bool {
+        false
+    }
+
+    pub fn clear_admin_mark(_exe: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub fn last_error(_exe: &Path) -> Option<String> {
+        None
     }
 
     pub(super) fn desktop_entry(exe: &Path) -> String {

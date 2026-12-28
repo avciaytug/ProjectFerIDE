@@ -379,9 +379,9 @@ mod tests {
     #[test]
     fn node_syntax_error_is_reported_when_node_exists() {
         let p = paths();
-        if find(&p, &["node"]).is_none() {
-            return;
-        }
+        let Some(node) = find(&p, &["node"]) else { return };
+        // İlk çalıştırma soğuk diskte ve virüs taramasında denetimin süre sınırını aşabiliyor (yayın derlemesinde oldu).
+        let _ = std::process::Command::new(node).arg("--version").output();
         let (d, f) = tmp("a.js", "function f( {\n  return 1;\n}\n");
         let out = rt().block_on(after_write(&p, &f, false)).unwrap();
         assert!(out.contains("node --check") && out.contains("SyntaxError"), "{out}");

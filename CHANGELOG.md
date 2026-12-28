@@ -1,5 +1,17 @@
 # Sürüm notları
 
+## v5.4.42 beta — Bilgisayar açılınca başlatma güvenilir hale geldi
+
+- **Ayarlarda etkin olduğu halde FerIDE açılışta başlamıyordu:** Windows, internetten indirilmiş işareti taşıyan ya da
+  "Yönetici olarak çalıştır" işaretli programları oturum açılışında hiç uyarı vermeden atlıyor, öbürlerini de yarım
+  dakikaya kadar bekletiyor. FerIDE artık Windows'un Görev Zamanlayıcısı'yla, oturum açıldıktan birkaç saniye sonra
+  başlıyor. Yönetici izni gerekmez.
+- Seçeneği daha önce işaretlediyseniz yeniden işaretlemenize gerek yok; bu sürümü bir kez açmanız yeterli.
+- `feride.exe` "Yönetici olarak çalıştır" işaretliyse Ayarlar bunu söyler ve **İşareti kaldır** düğmesi gösterir. Windows
+  FerIDE'yi başka bir nedenle başlatamazsa nedeni aynı yerde yazar.
+- Kayıt artık Görev Yöneticisi'nin "Başlangıç uygulamaları" listesinde değil, Görev Zamanlayıcısı'nda "FerIDE" adıyla
+  durur. Kapatmak için Ayarlar → Genel yeterlidir; FerIDE'yi kaldırınca görev de silinir.
+
 ## v5.4.41 beta — X'e basınca FerIDE tepside çalışmayı sürdürüyor, açılışta başladığını bildiriyor
 
 - **X artık FerIDE'yi kapatmıyor:** pencere gizlenir, FerIDE saatin yanındaki simgesiyle çalışmayı sürdürür. Yüklü model

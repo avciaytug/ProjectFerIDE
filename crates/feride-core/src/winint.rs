@@ -175,6 +175,183 @@ pub fn autostart_delete(run_key: &str, approved_key: &str) -> std::io::Result<()
     reg_delete_value(HKEY_CURRENT_USER, approved_key, STARTUP_VALUE)
 }
 
+/// "Bu programı yönetici olarak çalıştır" işaretinin (dosya özellikleri → Uyumluluk) durduğu anahtar.
+pub const COMPAT_LAYERS_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+const RUN_AS_ADMIN: &str = "RUNASADMIN";
+
+/// Program "yönetici olarak çalıştır" işaretli mi? Windows böyle programları oturum açılışında sessizce başlatmaz.
+pub fn runs_as_admin(exe: &Path) -> bool {
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().any(|root| {
+        let v = reg_get_text(root, COMPAT_LAYERS_KEY, &exe.to_string_lossy()).ok().flatten();
+        v.is_some_and(|(v, _)| v.split_whitespace().any(|f| f == RUN_AS_ADMIN))
+    })
+}
+
+/// Uyumluluk değerinden yönetici işareti çıkarılmış hâli; geriye ayar kalmıyorsa boş (öbür uyumluluk ayarları korunur).
+fn without_admin(v: &str) -> String {
+    let keep: Vec<&str> = v.split_whitespace().filter(|f| *f != RUN_AS_ADMIN).collect();
+    if keep.iter().all(|f| *f == "~") {
+        String::new()
+    } else {
+        keep.join(" ")
+    }
+}
+
+/// Yönetici işaretini kaldırır. Bütün kullanıcılar için (HKLM) konmuşsa yalnızca yönetici kaldırabilir.
+pub fn clear_run_as_admin(exe: &Path) -> std::io::Result<()> {
+    let name = exe.to_string_lossy();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let Some((v, kind)) = reg_get_text(root, COMPAT_LAYERS_KEY, &name).ok().flatten() else { continue };
+        if !v.split_whitespace().any(|f| f == RUN_AS_ADMIN) {
+            continue;
+        }
+        match without_admin(&v).as_str() {
+            "" => reg_delete_value(root, COMPAT_LAYERS_KEY, &name)?,
+            rest => reg_set_text(root, COMPAT_LAYERS_KEY, &name, kind, rest)?,
+        }
+    }
+    Ok(())
+}
+
+/// Oturum açılınca çalışan görev (Görev Zamanlayıcısı).
+#[derive(Clone, Debug)]
+pub struct LogonTask {
+    pub exe: PathBuf,
+    pub enabled: bool,
+    /// Son çalıştırmanın sonucu (HRESULT ya da programın çıkış kodu).
+    pub last_result: i32,
+}
+
+/// Bu kullanıcının güvenlik kimliği (`S-1-5-21-…`).
+fn user_sid() -> std::io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let last = || std::io::Error::last_os_error();
+    // SAFETY: belirteç kapatılır; TOKEN_USER 8 bayta hizalı arabelleğe okunur; Windows'un ayırdığı metin serbest bırakılır.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(last());
+        }
+        let mut buf = [0u64; 32];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, &mut len);
+        let err = last();
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(err);
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut text = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+            return Err(last());
+        }
+        let n = (0..).take_while(|i| *text.add(*i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        LocalFree(text.cast());
+        Ok(sid)
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn logon_task_xml(sid: &str, exe: &Path, args: &str) -> String {
+    let (exe, args) = (xml_escape(&exe.to_string_lossy()), xml_escape(args));
+    // Birkaç saniye beklenir: görev çubuğu ve ses hizmeti hazır olsun. Süre sınırı ve pil koşulu yok; ikinci örneği
+    // FerIDE kendisi engeller.
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<RegistrationInfo><Author>FerIDE</Author><Description>Oturum açılınca FerIDE'yi arka planda başlatır (FerIDE: Ayarlar, Genel, Bilgisayar açılınca başlat).</Description></RegistrationInfo>
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId><Delay>PT3S</Delay></LogonTrigger></Triggers>
+<Principals><Principal id="A"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd></IdleSettings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
+<Actions Context="A"><Exec><Command>{exe}</Command><Arguments>{args}</Arguments></Exec></Actions>
+</Task>"#
+    )
+}
+
+/// Görev tanımının başlattığı program.
+fn logon_task_command(xml: &str) -> Option<PathBuf> {
+    let cmd = xml.split("<Command>").nth(1)?.split("</Command>").next()?;
+    Some(PathBuf::from(cmd.trim().replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")))
+}
+
+fn with_task_folder<T: Send + 'static>(
+    f: impl FnOnce(&windows::Win32::System::TaskScheduler::ITaskFolder) -> windows::core::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    with_com(move || {
+        use windows::core::BSTR;
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+        use windows::Win32::System::Variant::VARIANT;
+        // SAFETY: COM arayüzleri windows kütüphanesinin güvenli sarmalayıcılarıyla kullanılır.
+        unsafe {
+            let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            let none = VARIANT::default();
+            service.Connect(&none, &none, &none, &none)?;
+            f(&service.GetFolder(&BSTR::from("\\"))?)
+        }
+    })
+}
+
+/// Oturum açılınca `exe`'yi başlatan görevi yazar (varsa değiştirir). Yönetici izni gerekmez; Gezgin'in "Run" kaydını
+/// geciktirmesinden ve internetten indirilmiş dosyaları sessizce atlamasından etkilenmez.
+pub fn logon_task_write(name: &str, exe: &Path, args: &str) -> anyhow::Result<()> {
+    let sid = user_sid()?;
+    let xml = logon_task_xml(&sid, exe, args);
+    // FerIDE o sırada yönetici olarak çalışıyor olsa da görevi sonra olağan izinlerle kapatabilsin.
+    let sddl = format!("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
+    let name = name.to_string();
+    with_task_folder(move |folder| {
+        use windows::core::BSTR;
+        use windows::Win32::System::TaskScheduler::{TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN};
+        use windows::Win32::System::Variant::VARIANT;
+        let none = VARIANT::default();
+        // SAFETY: metinler çağrı boyunca yaşayan BSTR'lerdir.
+        unsafe {
+            folder.RegisterTask(
+                &BSTR::from(name.as_str()),
+                &BSTR::from(xml.as_str()),
+                TASK_CREATE_OR_UPDATE.0,
+                &none,
+                &none,
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &VARIANT::from(BSTR::from(sddl.as_str())),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Görev yoksa `None`.
+pub fn logon_task_read(name: &str) -> Option<LogonTask> {
+    let name = name.to_string();
+    let r = with_task_folder(move |folder| {
+        // SAFETY: yalnızca görevin özellikleri okunur.
+        unsafe {
+            let task = folder.GetTask(&windows::core::BSTR::from(name.as_str()))?;
+            Ok((task.Xml()?.to_string(), task.Enabled()?.as_bool(), task.LastTaskResult().unwrap_or(0)))
+        }
+    });
+    let (xml, enabled, last_result) = r.ok()?;
+    Some(LogonTask { exe: logon_task_command(&xml)?, enabled, last_result })
+}
+
+/// Görevi siler; yoksa bir şey yapmaz.
+pub fn logon_task_delete(name: &str) -> anyhow::Result<()> {
+    if logon_task_read(name).is_none() {
+        return Ok(());
+    }
+    let name = name.to_string();
+    // SAFETY: yalnızca adı verilen görev silinir.
+    with_task_folder(move |folder| unsafe { folder.DeleteTask(&windows::core::BSTR::from(name.as_str()), 0) })
+}
+
 /// Program simgesi değişti: Gezgin kısayolların ve görev çubuğunun simgelerini yeniden okur.
 pub fn refresh_icons() {
     use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
@@ -480,6 +657,37 @@ mod tests {
         let k = wide_str(&base);
         // SAFETY: yalnızca testin açtığı anahtar silinir.
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr()) };
+    }
+
+    /// Ayrı adla gerçek bir görev yazar, okur ve siler (o arada oturum açılmadığından hiçbir şey çalışmaz).
+    #[test]
+    fn logon_task_roundtrip() {
+        let name = format!("FerIDE-test-{}", std::process::id());
+        let exe = Path::new(r"D:\R&D Dosyaları\FerIDE\feride.exe");
+        assert!(logon_task_read(&name).is_none());
+        logon_task_delete(&name).unwrap();
+        logon_task_write(&name, exe, "--background").unwrap();
+        let t = logon_task_read(&name).unwrap();
+        assert!(t.enabled && t.exe == exe, "{t:?}");
+        logon_task_write(&name, Path::new(r"C:\feride.exe"), "--background").unwrap();
+        assert_eq!(logon_task_read(&name).unwrap().exe, Path::new(r"C:\feride.exe"));
+        logon_task_delete(&name).unwrap();
+        assert!(logon_task_read(&name).is_none());
+    }
+
+    #[test]
+    fn admin_mark_is_found_and_only_it_is_removed() {
+        assert_eq!(without_admin("~ RUNASADMIN"), "");
+        assert_eq!(without_admin("~ RUNASADMIN HIGHDPIAWARE"), "~ HIGHDPIAWARE");
+        let exe = std::env::temp_dir().join(format!("feride-test-{}", std::process::id())).join("feride.exe");
+        let name = exe.to_string_lossy().to_string();
+        assert!(!runs_as_admin(&exe));
+        reg_set_text(HKEY_CURRENT_USER, COMPAT_LAYERS_KEY, &name, REG_SZ, "~ RUNASADMIN HIGHDPIAWARE").unwrap();
+        assert!(runs_as_admin(&exe));
+        clear_run_as_admin(&exe).unwrap();
+        assert!(!runs_as_admin(&exe));
+        assert_eq!(reg_get_text(HKEY_CURRENT_USER, COMPAT_LAYERS_KEY, &name).unwrap().unwrap().0, "~ HIGHDPIAWARE");
+        reg_delete_value(HKEY_CURRENT_USER, COMPAT_LAYERS_KEY, &name).unwrap();
     }
 
     /// Gerçek kayda değil, test için açılan ayrı anahtarlara yazar ve siler.
