@@ -131,6 +131,7 @@ pub struct Settings {
     pub computer: ComputerSettings,
     pub telegram: TelegramSettings,
     pub expert: ExpertSettings,
+    pub window: WindowSettings,
 }
 
 /// Orkestratör + uzman: ana model (orkestratör) günlük sohbeti, planı ve yönlendirmeyi yapar; zor işleri (derin kod
@@ -239,7 +240,21 @@ impl Default for Settings {
             computer: ComputerSettings::default(),
             telegram: TelegramSettings::default(),
             expert: ExpertSettings::default(),
+            window: WindowSettings::default(),
         }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowSettings {
+    /// Pencere X ile kapatılınca FerIDE sistem tepsisinde çalışmayı sürdürür; kapalıysa tamamen kapanır.
+    pub close_to_tray: bool,
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self { close_to_tray: true }
     }
 }
 

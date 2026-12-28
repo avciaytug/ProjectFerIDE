@@ -7,8 +7,11 @@ on:
 jobs:
   dene:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p feride-app
       - shell: pwsh
         run: ./.github/deneme/baslangic.ps1

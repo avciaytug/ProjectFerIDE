@@ -358,6 +358,8 @@ async function boot() {
   // "Hey Feride" açıksa mikrofon bekleme kipinde dinlemeye başlar; masaüstü uygulamasındaki her yerden çağırma
   // kısayolu (Ctrl+Alt+Boşluk ya da yedeği) bu işlevi çağırır.
   window.FerideSummon = () => Live.summon();
+  // Pencere X ile tepsiye alındı: açık canlı sohbet kapanır ("Hey Feride" açıksa bekleme kipinde dinlemeyi sürdürür).
+  window.FerideHidden = () => Live.close();
   Live.syncStandby();
 
   if (S.info.needs_setup) Setup.open(true);

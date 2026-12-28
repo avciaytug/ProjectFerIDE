@@ -61,7 +61,10 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
         }
         // İkinci kez açılan FerIDE sorar: pencere tepside gizliyse o gösterilir (`true`), değilse yeni pencere açılır.
         "app.show" => json!(crate::show_hidden_window()),
-        "app.autostart" => json!({ "enabled": feride_core::autostart::is_enabled() }),
+        "app.autostart" => json!({
+            "enabled": feride_core::autostart::is_enabled(),
+            "last_start": feride_core::autostart::last_start(&core.paths),
+        }),
         "app.autostart_set" => {
             feride_core::autostart::set(p["enabled"].as_bool().ok_or_else(|| anyhow!("'enabled' parametresi eksik"))?)?;
             json!({ "enabled": feride_core::autostart::is_enabled() })

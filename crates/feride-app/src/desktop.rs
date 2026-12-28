@@ -20,6 +20,8 @@ pub enum UserEvent {
     Summon,
     /// Arayüz pencerenin öne gelmesini istedi (`window.ipc.postMessage('show')`).
     Show,
+    /// Bilgisayar açılınca pencere açmadan başladı: çalıştığını bildirir (kalan deneme sayısı).
+    NoticeStarted(u8),
     /// Gömülü tarayıcı komutu (bkz. `webhost`).
     #[cfg(windows)]
     Browser(feride_core::browser::embedded::HostCmd),
@@ -30,15 +32,15 @@ pub struct WindowSpec {
     pub title: String,
     pub size: (f64, f64),
     pub min_size: (f64, f64),
-    pub tray: Tray,
+    pub tray: Option<Tray>,
 }
 
 impl WindowSpec {
-    pub fn main(tray: Tray) -> Self {
+    pub fn main(tray: Option<Tray>) -> Self {
         Self { title: format!("FerIDE {}", feride_core::DISPLAY_VERSION), size: (1440.0, 900.0), min_size: (900.0, 600.0), tray }
     }
     pub fn installer() -> Self {
-        Self { title: "FerIDE kurulumu".into(), size: (900.0, 780.0), min_size: (640.0, 560.0), tray: Tray::None }
+        Self { title: "FerIDE kurulumu".into(), size: (900.0, 780.0), min_size: (640.0, 560.0), tray: None }
     }
 }
 
@@ -89,8 +91,8 @@ pub fn run(
             wb = tao::platform::windows::WindowBuilderExtWindows::with_skip_taskbar(wb, true);
         }
     }
-    let want_tray = spec.tray != Tray::None && !offscreen;
-    let start_hidden = spec.tray == Tray::StartHidden && !offscreen;
+    let tray_spec = spec.tray.filter(|_| !offscreen);
+    let start_hidden = tray_spec.as_ref().is_some_and(|t| t.start_hidden);
     if start_hidden {
         wb = wb.with_visible(false).with_focused(false);
     }
@@ -138,16 +140,14 @@ pub fn run(
     #[cfg(not(windows))]
     drop(browser);
 
-    // Pencere tepside gizliyken FerIDE yeniden açılırsa ikinci bir pencere yerine bu pencere gösterilir (`app.show`).
+    let tray_proxy = event_loop.create_proxy();
     if start_hidden {
-        let proxy = event_loop.create_proxy();
-        let show = Box::new(move || drop(proxy.send_event(UserEvent::Show)));
-        if let HiddenWindow::Starting(true) = crate::set_hidden_window(HiddenWindow::Ready(show)) {
-            let _ = event_loop.create_proxy().send_event(UserEvent::Show); // pencere hazırlanırken istenmişti
+        if let HiddenWindow::Starting(true) = crate::set_hidden_window(hidden_window(&tray_proxy)) {
+            let _ = tray_proxy.send_event(UserEvent::Show); // pencere hazırlanırken istenmişti
         }
     }
-    let tray_proxy = event_loop.create_proxy();
     let mut tray: Option<TrayIcon> = None;
+    let mut told_hidden = false;
 
     let mut on_exit = Some(on_exit);
     event_loop.run(move |event, _, control_flow| {
@@ -155,8 +155,13 @@ pub fn run(
         let _keep = (&webview, &ctx, &window);
         match event {
             // macOS'ta tepsi simgesi ancak olay döngüsü başladıktan sonra oluşturulabilir.
-            Event::NewEvents(StartCause::Init) if want_tray => match build_tray(&tray_proxy) {
-                Ok(t) => tray = Some(t),
+            Event::NewEvents(StartCause::Init) if tray_spec.is_some() => match build_tray(&tray_proxy) {
+                Ok(t) => {
+                    tray = Some(t);
+                    if start_hidden {
+                        notice_later(&tray_proxy, 5);
+                    }
+                }
                 Err(e) => {
                     tracing::warn!("sistem tepsisi simgesi eklenemedi: {e}");
                     // Simge yoksa gizli pencereye ulaşılamaz.
@@ -165,6 +170,18 @@ pub fn run(
                     }
                 }
             },
+            Event::UserEvent(UserEvent::NoticeStarted(tries)) => {
+                let shown = window.is_visible()
+                    || tray.as_ref().is_some_and(|t| {
+                        tray_notice(t, "FerIDE başladı", "Arka planda çalışıyor. Pencereyi açmak için saatin yanındaki FerIDE simgesine tıklayın.")
+                    });
+                // Oturum yeni açıldı: görev çubuğu henüz hazır olmayabilir.
+                match tries {
+                    _ if shown => tracing::info!("arka planda çalıştığı bildirildi"),
+                    0 => tracing::warn!("Windows bildirimi gösterilemedi"),
+                    n => notice_later(&tray_proxy, n - 1),
+                }
+            }
             #[cfg(windows)]
             Event::UserEvent(UserEvent::Browser(cmd)) => {
                 if let Some(t) = tabs.as_mut() {
@@ -181,6 +198,18 @@ pub fn run(
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
+            }
+            // X: pencere gizlenir, FerIDE (model, zamanlanmış görevler, Telegram) tepside çalışmayı sürdürür. Simge
+            // eklenemediyse pencereye bir daha ulaşılamayacağından FerIDE kapanır.
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. }
+                if tray.is_some() && tray_spec.as_ref().is_some_and(|t| (t.keep_on_close)()) =>
+            {
+                crate::set_hidden_window(hidden_window(&tray_proxy));
+                window.set_visible(false);
+                let _ = webview.evaluate_script("window.FerideHidden && window.FerideHidden()");
+                if let Some(t) = tray.as_ref().filter(|_| !told_hidden) {
+                    told_hidden = tray_notice(t, "FerIDE çalışmayı sürdürüyor", "Tamamen kapatmak için saatin yanındaki simgeye sağ tıklayıp Çıkış'ı seçin.");
+                }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(UserEvent::Quit) => {
                 // Temizlik (modelin okuduğu sohbetin diske yazılması dahil) birkaç saniye sürebilir: pencere donmuş görünmesin.
@@ -372,6 +401,12 @@ fn summon_hotkey(proxy: EventLoopProxy<UserEvent>, enabled: SummonEnabled) {
     });
 }
 
+/// Gizli pencere. Bu sırada FerIDE yeniden açılırsa ikinci bir pencere yerine bu pencere gösterilir (`app.show`).
+fn hidden_window(proxy: &EventLoopProxy<UserEvent>) -> HiddenWindow {
+    let proxy = proxy.clone();
+    HiddenWindow::Ready(Box::new(move || drop(proxy.send_event(UserEvent::Show))))
+}
+
 /// Sistem tepsisi simgesi: FerIDE çalıştığı sürece durur. Tıklayınca pencere öne gelir, sağ tıkta menü açılır.
 fn build_tray(proxy: &EventLoopProxy<UserEvent>) -> anyhow::Result<TrayIcon> {
     // Bu kitaplık yoksa tray-icon hata dönmek yerine paniğe düşer.
@@ -411,6 +446,47 @@ fn build_tray(proxy: &EventLoopProxy<UserEvent>) -> anyhow::Result<TrayIcon> {
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()?)
+}
+
+fn notice_later(proxy: &EventLoopProxy<UserEvent>, tries: u8) {
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _ = proxy.send_event(UserEvent::NoticeStarted(tries));
+    });
+}
+
+/// Tepsi simgesinden Windows bildirimi gösterir (Windows 11 yeni simgeleri "^" okunun içinde gizlediğinden FerIDE'nin
+/// çalıştığı yoksa anlaşılmıyor). Gösterilemezse `false`.
+#[cfg(windows)]
+fn tray_notice(tray: &TrayIcon, title: &str, text: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_MODIFY, NOTIFYICONDATAW};
+    fn put(dst: &mut [u16], s: &str) {
+        let n = dst.len() - 1; // sonda sıfır kalır
+        for (d, c) in dst[..n].iter_mut().zip(s.encode_utf16()) {
+            *d = c;
+        }
+    }
+    // SAFETY: yapı sıfırla doldurulur, boyutu verilir; simge ve gizli penceresi `tray` yaşadığı sürece vardır.
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = tray.window_handle() as _;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
+        put(&mut nid.szInfoTitle, title);
+        put(&mut nid.szInfo, text);
+        // tray-icon simgenin numarasını vermiyor: sayaçtan gelen küçük bir sayıdır; bu pencerede yalnızca bir simge var.
+        (1..=16).any(|id| {
+            nid.uID = id;
+            Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn tray_notice(_tray: &TrayIcon, _title: &str, _text: &str) -> bool {
+    true
 }
 
 /// `feride.exe`'nin içindeki simge (bkz. `build.rs`), Windows'un bu ekranda istediği boyda: küçük (başlık, tepsi) ya da

@@ -9,6 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::paths::Paths;
+
 /// Açılışta başlatılan FerIDE'nin seçeneği: pencere açılmaz, yalnızca sistem tepsisindeki simge görünür.
 pub const BACKGROUND_FLAG: &str = "--background";
 
@@ -42,6 +44,20 @@ pub fn remove_for(exe: &Path) -> anyhow::Result<()> {
         disable()?;
     }
     Ok(())
+}
+
+fn last_start_file(paths: &Paths) -> PathBuf {
+    paths.run().join("son-otomatik-baslangic")
+}
+
+/// FerIDE'yi işletim sistemi açılışta başlattı: zamanı saklanır (Ayarlar gösterir).
+pub fn note_start(paths: &Paths) {
+    let _ = crate::util::write_atomic(&last_start_file(paths), crate::util::now_iso().as_bytes());
+}
+
+/// Son otomatik başlangıcın zamanı.
+pub fn last_start(paths: &Paths) -> Option<String> {
+    std::fs::read_to_string(last_start_file(paths)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 #[cfg(windows)]
