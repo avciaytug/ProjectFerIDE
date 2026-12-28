@@ -12,9 +12,3 @@ jobs:
       - uses: actions/checkout@v4
       - shell: pwsh
         run: ./.github/deneme/baslangic.ps1
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ekran
-          path: ekran.png
-          if-no-files-found: ignore
