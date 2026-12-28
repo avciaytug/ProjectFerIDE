@@ -147,7 +147,7 @@ function autostartField() {
     if (r.enabled) last.textContent = ` Son otomatik başlangıç: ${r.last_start ? new Date(r.last_start).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' }) : 'henüz olmadı'}.`;
   }).catch((e) => toast(e.message, 'err'));
   const tray = { windows: 'saatin yanındaki FerIDE simgesine', macos: 'menü çubuğundaki FerIDE simgesine' }[S.info.os] || 'sistem tepsisindeki FerIDE simgesine';
-  return field('Bilgisayar açılınca başlat', [`Oturum açtığınızda FerIDE arka planda, pencere açmadan başlar. Pencereyi açmak için ${tray} tıklayın.`, last], box);
+  return field('Bilgisayar açılınca başlat', [`Oturum açtığınızda FerIDE arka planda, pencere açmadan başlar${S.info.os === 'windows' ? ' ve bunu bir bildirimle söyler. Windows başlangıç programlarını masaüstü göründükten bir süre sonra çalıştırır; yarım dakika ya da daha uzun sürebilir' : ''}. Pencereyi açmak için ${tray} tıklayın.`, last], box);
 }
 
 function general(body) {

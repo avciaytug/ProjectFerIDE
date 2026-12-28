@@ -1,5 +1,15 @@
 # Sürüm notları
 
+## v5.4.41 beta — X'e basınca FerIDE tepside çalışmayı sürdürüyor, açılışta başladığını bildiriyor
+
+- **X artık FerIDE'yi kapatmıyor:** pencere gizlenir, FerIDE saatin yanındaki simgesiyle çalışmayı sürdürür. Yüklü model
+  bellekte kalır, zamanlanmış görevler ve Telegram çalışır; açık canlı sohbet kapanır. Tamamen kapatmak için simgeye sağ
+  tıklayıp **Çıkış**'ı seçin. Eski davranış için Ayarlar → Genel → **Pencere kapatılınca**'daki işareti kaldırın.
+- **Bilgisayar açılınca başlama artık belli oluyor:** FerIDE arka planda başlayınca Windows bildirimi gösterir. Önceden
+  hiçbir şey görünmüyordu, çünkü Windows 11 yeni simgeleri saatin yanındaki **^** okunun içinde saklıyor.
+- Ayarlar → Genel → **Bilgisayar açılınca başlat**, FerIDE'nin son otomatik başlangıcının tarihini ve saatini gösterir.
+  Windows başlangıç programlarını masaüstü göründükten bir süre sonra çalıştırır.
+
 ## v5.4.40 beta — Yeni logo, bilgisayar açılınca başlatma, saatin yanında FerIDE simgesi
 
 - **Logo:** FerIDE'nin artık kendi "F" logosu var. Masaüstü ve Başlat menüsü kısayolunda, görev çubuğunda, pencere

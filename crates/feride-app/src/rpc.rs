@@ -50,6 +50,7 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
                 "shell": shell.display_name(),
                 "needs_setup": needs_setup,
                 "desktop": st.desktop,
+                "hidden": crate::window_hidden(),
                 "memory_count": core.memory.as_ref().map(|m| m.count()).unwrap_or(0),
                 "smart_app_control": feride_core::winsec::smart_app_control(),
                 "sac_blocked": feride_core::winsec::engine_blocked(),

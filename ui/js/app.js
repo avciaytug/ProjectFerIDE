@@ -331,7 +331,7 @@ async function boot() {
     const open = () => { window.ipc?.postMessage('show'); window.focus(); Chat.load(ev.session); };
     const ok = ev.reason === 'completed';
     toast(`⏰ Zamanlanmış görev ${ok ? 'bitti' : 'durdu'}: ${ev.title}. Sonucu görmek için tıklayın.`, ok ? 'ok' : 'warn', 15000, open);
-    if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+    if ((S.hidden || document.hidden) && 'Notification' in window && Notification.permission === 'granted') {
       const n = new Notification(`FerIDE: ${ev.title}`, { body: ok ? 'Zamanlanmış görev bitti.' : 'Zamanlanmış görev tamamlanamadı.' });
       n.onclick = open;
     }
@@ -359,7 +359,9 @@ async function boot() {
   // kısayolu (Ctrl+Alt+Boşluk ya da yedeği) bu işlevi çağırır.
   window.FerideSummon = () => Live.summon();
   // Pencere X ile tepsiye alındı: açık canlı sohbet kapanır ("Hey Feride" açıksa bekleme kipinde dinlemeyi sürdürür).
-  window.FerideHidden = () => Live.close();
+  window.FerideHidden = () => { S.hidden = true; Live.close(); };
+  window.FerideShown = () => { S.hidden = false; };
+  S.hidden = !!S.info.hidden;
   Live.syncStandby();
 
   if (S.info.needs_setup) Setup.open(true);

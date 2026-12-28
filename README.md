@@ -57,8 +57,9 @@ Windows, Linux ve macOS'ta aynı davranış.
 - **Beklemeden devam:** modelin okuduğu sohbetler diskte saklanır. Başka bir sohbetten dönünce ya da FerIDE'yi yeniden
   açınca uzun geçmiş baştan okunmaz; yanıt birkaç saniyede başlar.
 - **Hep elinizin altında:** FerIDE çalışırken saatin yanında (sistem tepsisinde) simgesi durur; tıklayınca pencere öne
-  gelir, sağ tıkla **Çıkış** seçilebilir. Ayarlar → Genel → **Bilgisayar açılınca başlat** işaretliyse oturum açtığınızda
-  arka planda, pencere açmadan başlar.
+  gelir. Pencereyi **X** ile kapatınca FerIDE tepside çalışmayı sürdürür (Ayarlar → Genel → **Pencere kapatılınca**);
+  tamamen kapatmak için simgeye sağ tıklayıp **Çıkış**'ı seçin. Ayarlar → Genel → **Bilgisayar açılınca başlat**
+  işaretliyse oturum açtığınızda arka planda, pencere açmadan başlar.
 - **IDE:** gezgin, git durumu, CodeMirror düzenleyici, gerçek terminal, model günlüğü.
 - **Sohbet:** mesaj kutusunun altında düşünce seviyesi (En az → En yüksek; ayrıca düşünme bütçesi) ve model seçici;
   "hızlı cevap ver", "derin düşün", "maksimum doğruluk" o yanıtın düşünme süresini değiştirir. Her yanıtta girdi/çıktı
@@ -153,8 +154,8 @@ kendisiyle de yapılabilir: `feride install --yes --dir D:\FerIDE --data D:\FerI
 - **Otomatik güncelleme:** kurulu FerIDE açıkken GitHub'daki yeni sürümleri denetler (açılıştan 1 dakika sonra,
   sonra 6 saatte bir). Yeni sürümü arka planda indirir, SHA-256 ile doğrular, bu bilgisayarda çalıştığını sınar ve
   kurar; çalışmanız kesilmez. Durum çubuğunda **Güncelleme hazır** belirince tıklayıp yeniden başlatın (yüklü model
-  yeni sürümde yeniden yüklenir) ya da FerIDE'yi bir sonraki açışınızda yeni sürüm gelir. Ayarlar → Genel →
-  **Güncellemeler**'den kapatılabilir. Kapalıyken FerIDE yalnızca yeni sürüm olup olmadığına bakar (durum çubuğunda
+  yeni sürümde yeniden yüklenir) ya da FerIDE'yi tamamen kapatıp açınca (tepsi simgesi → **Çıkış**) yeni sürüm gelir.
+  Ayarlar → Genel → **Güncellemeler**'den kapatılabilir. Kapalıyken FerIDE yalnızca yeni sürüm olup olmadığına bakar (durum çubuğunda
   "Yeni sürüm …"); siz **İndir ve kur**'a basmadan hiçbir şey indirilmez. Komut satırından `feride update`.
 - **Windows Akıllı Uygulama Denetimi yeni sürümü engellerse:** FerIDE henüz dijital olarak imzalı olmadığından Windows
   yeni bir sürümü tanımayıp engelleyebilir. Çalışan sürüm korunur, Ayarlar'da nedeni ve **Yeniden dene** düğmesi

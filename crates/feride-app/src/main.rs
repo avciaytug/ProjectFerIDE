@@ -49,6 +49,11 @@ pub(crate) fn set_hidden_window(w: HiddenWindow) -> HiddenWindow {
     std::mem::replace(&mut *HIDDEN_WINDOW.lock().unwrap_or_else(|e| e.into_inner()), w)
 }
 
+/// Pencere tepside gizli mi? (Arayüz bildirimleri Windows'a gönderir.)
+pub(crate) fn window_hidden() -> bool {
+    !matches!(*HIDDEN_WINDOW.lock().unwrap_or_else(|e| e.into_inner()), HiddenWindow::None)
+}
+
 /// Gizli pencereyi gösterir (hazırlanıyorsa hazır olunca); gizli pencere yoksa `false`.
 pub(crate) fn show_hidden_window() -> bool {
     match &mut *HIDDEN_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -465,9 +470,9 @@ mod tests {
 
     #[test]
     fn show_request_is_not_lost_while_the_hidden_window_is_starting() {
-        assert!(!show_hidden_window(), "gizli pencere yokken yeni pencere açılmalı");
+        assert!(!window_hidden() && !show_hidden_window(), "gizli pencere yokken yeni pencere açılmalı");
         set_hidden_window(HiddenWindow::Starting(false));
-        assert!(show_hidden_window());
+        assert!(window_hidden() && show_hidden_window());
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(matches!(set_hidden_window(HiddenWindow::Ready(Box::new(move || tx.send(()).unwrap()))), HiddenWindow::Starting(true)));
         assert!(show_hidden_window() && rx.try_recv().is_ok());

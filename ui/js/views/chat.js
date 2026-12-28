@@ -860,7 +860,7 @@ function otherSessionEvent(ev) {
   if (ev.kind === 'approval') {
     const title = ev.wait ? 'Başka bir sohbette ajan seni bekliyor' : 'Başka bir sohbette onay gerekiyor';
     toast(`${title}: ${short(ev.summary)}\nGörmek için tıklayın.`, 'warn', 20000, open);
-    if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+    if ((S.hidden || document.hidden) && 'Notification' in window && Notification.permission === 'granted') {
       const n = new Notification(ev.wait ? 'FerIDE: ajan seni bekliyor' : 'FerIDE: onay gerekiyor', { body: short(ev.summary) });
       n.onclick = open;
     }
@@ -896,7 +896,7 @@ function showApproval(ev) {
   live.block.body.insertBefore(el, live.status);
   live.status.innerHTML = '';
   live.status.append(icon(wait ? 'hand' : 'shield'), wait ? 'Seni bekliyor' : 'Onayınız bekleniyor');
-  if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+  if ((S.hidden || document.hidden) && 'Notification' in window && Notification.permission === 'granted') {
     new Notification(wait ? 'FerIDE: ajan seni bekliyor' : 'FerIDE: onay gerekiyor', { body: ev.summary });
   }
 }
@@ -933,7 +933,7 @@ async function finishLive(ev) {
   }
   if (stale && !ev.error) setTimeout(() => { if (!running) reloadCurrent(); }, 150);
   else setTimeout(syncInfo, 150);
-  if (document.hidden && 'Notification' in window && Notification.permission === 'granted') new Notification('FerIDE', { body: ev.error ? 'Görev hatayla bitti.' : 'Görev tamamlandı.' });
+  if ((S.hidden || document.hidden) && 'Notification' in window && Notification.permission === 'granted') new Notification('FerIDE', { body: ev.error ? 'Görev hatayla bitti.' : 'Görev tamamlandı.' });
 }
 
 async function send() {

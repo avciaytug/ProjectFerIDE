@@ -198,6 +198,7 @@ pub fn run(
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
+                let _ = webview.evaluate_script("window.FerideShown && window.FerideShown()");
             }
             // X: pencere gizlenir, FerIDE (model, zamanlanmış görevler, Telegram) tepside çalışmayı sürdürür. Simge
             // eklenemediyse pencereye bir daha ulaşılamayacağından FerIDE kapanır.
