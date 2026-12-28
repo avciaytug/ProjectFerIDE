@@ -1,0 +1,14 @@
+# GEÇİCİ: açılışta başlamama nedenleri gerçek Windows oturumunda sınanıyor (main'e alınmayacak).
+name: Gecici Windows denemesi
+on:
+  push:
+    branches: [claude/great-shannon-jogy00]
+    paths: ['.github/deneme/**', '.github/workflows/gecici-baslangic.yml']
+jobs:
+  acilis:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: ./.github/deneme/acilis.ps1
