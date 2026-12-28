@@ -50,6 +50,7 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
                 "shell": shell.display_name(),
                 "needs_setup": needs_setup,
                 "desktop": st.desktop,
+                "hidden": crate::window_hidden(),
                 "memory_count": core.memory.as_ref().map(|m| m.count()).unwrap_or(0),
                 "smart_app_control": feride_core::winsec::smart_app_control(),
                 "sac_blocked": feride_core::winsec::engine_blocked(),
@@ -61,7 +62,10 @@ pub async fn handle(st: &AppState, method: &str, p: Value, conn: &CancellationTo
         }
         // İkinci kez açılan FerIDE sorar: pencere tepside gizliyse o gösterilir (`true`), değilse yeni pencere açılır.
         "app.show" => json!(crate::show_hidden_window()),
-        "app.autostart" => json!({ "enabled": feride_core::autostart::is_enabled() }),
+        "app.autostart" => json!({
+            "enabled": feride_core::autostart::is_enabled(),
+            "last_start": feride_core::autostart::last_start(&core.paths),
+        }),
         "app.autostart_set" => {
             feride_core::autostart::set(p["enabled"].as_bool().ok_or_else(|| anyhow!("'enabled' parametresi eksik"))?)?;
             json!({ "enabled": feride_core::autostart::is_enabled() })

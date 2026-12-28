@@ -33,13 +33,13 @@ pub(crate) type SummonEnabled = Arc<dyn Fn() -> bool + Send + Sync>;
 /// değil) ve ayar açık olduğu halde hiçbir seçeneğin alınamadığı (hepsi başka uygulamalarda) bilgisi.
 pub(crate) static SUMMON_KEY: std::sync::Mutex<(String, bool)> = std::sync::Mutex::new((String::new(), false));
 
-/// Arka planda (`--background`) başlayan FerIDE'nin henüz gösterilmemiş penceresi.
+/// Tepside gizli duran pencere: FerIDE arka planda (`--background`) başladı ya da pencere X ile kapatıldı.
 pub(crate) enum HiddenWindow {
     /// Gizli pencere yok: pencere açık ya da FerIDE penceresiz çalışıyor.
     None,
     /// Pencere hazırlanıyor (bilgisayar açılırken birkaç saniye sürebilir). `true`: bu sırada gösterilmesi istendi.
     Starting(bool),
-    /// Tepside gizli; işlev pencereyi gösterir.
+    /// Gizli; işlev pencereyi gösterir.
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     Ready(Box<dyn Fn() + Send>),
 }
@@ -47,6 +47,11 @@ pub(crate) static HIDDEN_WINDOW: std::sync::Mutex<HiddenWindow> = std::sync::Mut
 
 pub(crate) fn set_hidden_window(w: HiddenWindow) -> HiddenWindow {
     std::mem::replace(&mut *HIDDEN_WINDOW.lock().unwrap_or_else(|e| e.into_inner()), w)
+}
+
+/// Pencere tepside gizli mi? (Arayüz bildirimleri Windows'a gönderir.)
+pub(crate) fn window_hidden() -> bool {
+    !matches!(*HIDDEN_WINDOW.lock().unwrap_or_else(|e| e.into_inner()), HiddenWindow::None)
 }
 
 /// Gizli pencereyi gösterir (hazırlanıyorsa hazır olunca); gizli pencere yoksa `false`.
@@ -353,6 +358,10 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths, background: bool) {
             std::thread::spawn(move || feride_core::install::adopt_legacy(&info));
         }
     }
+    if background {
+        tracing::info!("bilgisayar açılışında başlatıldı ({})", feride_core::autostart::BACKGROUND_FLAG);
+        feride_core::autostart::note_start(&paths);
+    }
     let mut lock = instance_lock(&paths);
     // Kilit dolu ama adres dosyası yok: önceki FerIDE kapanıyor (modelin okuduğu sohbeti diske yazıyor) ya da daha yeni
     // açılıyor. Birincisinde kilidi bırakması, ikincisinde adresini yazması beklenir.
@@ -371,7 +380,7 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths, background: bool) {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
                 if let (Some(port), Some(token)) = (v["port"].as_u64(), v["token"].as_str()) {
                     let url = format!("http://127.0.0.1:{port}/#token={token}");
-                    open_window_or_browser(&paths, url, format!("http://127.0.0.1:{port}"), Tray::None, None, None, Arc::new(tokio::sync::Notify::new()), || {});
+                    open_window_or_browser(&paths, url, format!("http://127.0.0.1:{port}"), None, None, None, Arc::new(tokio::sync::Notify::new()), || {});
                 }
             }
         }
@@ -399,8 +408,9 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths, background: bool) {
     // Pencere döngüsü süreci doğrudan sonlandırır; temizlik burada yapılır.
     let core_hotkey = core.clone();
     let summon: SummonEnabled = Arc::new(move || core_hotkey.settings().voice.summon_hotkey);
-    let tray = if background { Tray::StartHidden } else { Tray::Shown };
-    let used_browser = open_window_or_browser(&paths, url, origin, tray, Some(core.browser.clone()), Some(summon), quit.clone(), move || {
+    let core_close = core.clone();
+    let tray = Tray { start_hidden: background, keep_on_close: Arc::new(move || core_close.settings().window.close_to_tray) };
+    let used_browser = open_window_or_browser(&paths, url, origin, Some(tray), Some(core.browser.clone()), Some(summon), quit.clone(), move || {
         // Adres dosyası önce silinir: bu sırada açılan bir FerIDE kapanmakta olana bağlanmaz, kapanmasını bekler.
         let _ = std::fs::remove_file(&inst);
         core_exit.shutdown();
@@ -421,14 +431,13 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths, background: bool) {
     std::process::exit(0);
 }
 
-/// Sistem tepsisindeki (saatin yanı) simge.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Tray {
-    /// Simge yok: kurulum sihirbazı ve açık FerIDE'ye bağlanan ikinci pencere.
-    None,
-    Shown,
-    /// Simge var, pencere kullanıcı isteyene kadar açılmaz.
-    StartHidden,
+/// Sistem tepsisindeki (saatin yanı) simge. Kurulum sihirbazında ve açık FerIDE'ye bağlanan ikinci pencerede yoktur.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) struct Tray {
+    /// Pencere kullanıcı isteyene kadar açılmaz.
+    pub start_hidden: bool,
+    /// Pencere X ile kapatılınca FerIDE tepside çalışmayı sürdürsün mü (ayardan okunur)?
+    pub keep_on_close: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Pencereyi açar; açamazsa arayüzü tarayıcıda açar ve `true` döner.
@@ -437,7 +446,7 @@ fn open_window_or_browser(
     paths: &Paths,
     url: String,
     origin: String,
-    tray: Tray,
+    tray: Option<Tray>,
     browser: Option<Arc<feride_core::browser::BrowserManager>>,
     summon: Option<SummonEnabled>,
     quit: Arc<tokio::sync::Notify>,
@@ -461,9 +470,9 @@ mod tests {
 
     #[test]
     fn show_request_is_not_lost_while_the_hidden_window_is_starting() {
-        assert!(!show_hidden_window(), "gizli pencere yokken yeni pencere açılmalı");
+        assert!(!window_hidden() && !show_hidden_window(), "gizli pencere yokken yeni pencere açılmalı");
         set_hidden_window(HiddenWindow::Starting(false));
-        assert!(show_hidden_window());
+        assert!(window_hidden() && show_hidden_window());
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(matches!(set_hidden_window(HiddenWindow::Ready(Box::new(move || tx.send(()).unwrap()))), HiddenWindow::Starting(true)));
         assert!(show_hidden_window() && rx.try_recv().is_ok());

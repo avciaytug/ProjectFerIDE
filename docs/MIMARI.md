@@ -81,6 +81,10 @@ Amaç: her işletim sisteminde aynı davranan, kurulumu kendi yapan, çökmeye d
 - **Gizli başlangıç** (`--background`): WebView gizli pencerede oluşturulur, odak verilmez (WebView2 hata döner). Tepsi
   simgesi eklenemezse pencere gösterilir. Bu sırada açılan ikinci FerIDE `app.show` isteği gönderir: pencere gizliyse
   gösterilir ve ikinci süreç kapanır, değilse ikinci süreç eskisi gibi yeni bir pencere açar.
+- **X:** `window.close_to_tray` açıkken (varsayılan) pencere gizlenir, süreç sürer; tepsi simgesi eklenemediyse ya da
+  ayar kapalıysa FerIDE kapanır. Arayüzün "Kapat", güncelleme ve kaldırma istekleri (`app.quit`) her zaman kapatır.
+- **Bildirim** (`tray_notice`): arka planda başlayınca ve pencere ilk kez gizlenince Windows bildirimi gösterilir.
+  Son otomatik başlangıcın zamanı `run/son-otomatik-baslangic`'ta durur.
 - **Logo:** kaynağı `ui/img/logo.svg`, 24 pikselden küçük boylar için `logo-small.svg`. `assets/feride.ico`
   (16–256 piksel) `build.rs` ile `feride.exe`'ye gömülür; Windows'ta pencere ve tepsi simgesi oradan yüklenir. Linux ve
   macOS `feride-core/assets/feride.png`'yi kullanır.

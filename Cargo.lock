@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "feride-app"
-version = "5.4.40-beta"
+version = "5.4.41-beta"
 dependencies = [
  "anyhow",
  "axum",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "feride-core"
-version = "5.4.40-beta"
+version = "5.4.41-beta"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "feride-voiceprint"
-version = "5.4.40-beta"
+version = "5.4.41-beta"
 dependencies = [
  "anyhow",
  "matrixmultiply",
