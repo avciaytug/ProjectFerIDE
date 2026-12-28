@@ -153,3 +153,9 @@ Claude Code ──stdio (satır başına JSON-RPC, MCP)──► feride mcp  (k�
 | **5.4** | Rust çekirdek, yeni arayüz, kurulum sihirbazı, ajan + MCP + skill + hafıza, model merkezi, terminal, ses (Python denetimli). |
 | 5.5 | Ses: sherpa-onnx ile süreç içinde STT/TTS/VAD, yankı engelleme, sesle söz kesme. |
 | 5.6 | İşletim sistemi düzeyinde korumalı alan (AppContainer / bubblewrap / sandbox-exec), imzalı paketler, otomatik güncelleme. |
+
+## Sürüm yayınlama
+
+`main`'e gönderilen `Cargo.toml` sürümünün etiketi yoksa CI, Windows, Linux ve macOS testleri geçince etiketi
+oluşturur ve `release.yml`'yi çağırır: paketler derlenir, `CHANGELOG.md`'deki bölümle yayınlanır ve otomatik
+güncellemesi açık FerIDE'lere gider. Yayınlanması istenmeyen değişiklikte sürüm numarası artırılmaz.
