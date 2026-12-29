@@ -1,5 +1,17 @@
 # Sürüm notları
 
+## v5.4.43 beta — Tepsideyken "Hey Feride", ekranda durum bulutsusu, daha çabuk açılış
+
+- **"Hey Feride" pencere kapalıyken de çalışıyor:** FerIDE tepsideyken ya da simge durumundayken Windows onun arayüzünü
+  yavaşlatmıyor; Feride uyanıyor, dinliyor ve sesli yanıt veriyor. Ayarlar → Ses → "Hey Feride" açık olmalıdır.
+- **Durum bulutsusu (Windows):** pencere açık değilken ekranın üst ortasında, Feride'nin ne yaptığını gösteren, bulutsuya
+  benzeyen bir ışık belirir. Yeşil dinliyor, mor çalışıyor, beyaz konuşuyor, mavi boşta, kırmızı ulaşılamıyor demektir.
+  Sürekli durmaz: konuşma sürerken görünür, boştayken ve uzun işte birkaç saniye sonra solar. Tıklamalar altındaki pencereye
+  geçer. Tam ekran oyun ve sunumda kendiliğinden belirmez. Ayarlar → Genel → **Durum bulutsusu**'ndan kapatılabilir.
+- **Bilgisayar açılınca daha çabuk başlıyor:** FerIDE oturum açılır açılmaz başlıyor. Tepsi simgesi, bildirim ve bulutsu artık
+  arayüzün yüklenmesini beklemiyor; MCP sunucuları da ilk 20 saniyede diski meşgul etmiyor.
+- Ayarlar → Genel, FerIDE'nin oturum açıldıktan kaç saniye sonra başladığını da gösteriyor.
+
 ## v5.4.42 beta — Bilgisayar açılınca başlatma güvenilir hale geldi
 
 - **Ayarlarda etkin olduğu halde FerIDE açılışta başlamıyordu:** Windows, internetten indirilmiş işareti taşıyan ya da

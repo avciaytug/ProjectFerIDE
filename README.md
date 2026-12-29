@@ -59,7 +59,8 @@ Windows, Linux ve macOS'ta aynı davranış.
 - **Hep elinizin altında:** FerIDE çalışırken saatin yanında (sistem tepsisinde) simgesi durur; tıklayınca pencere öne
   gelir. Pencereyi **X** ile kapatınca FerIDE tepside çalışmayı sürdürür (Ayarlar → Genel → **Pencere kapatılınca**);
   tamamen kapatmak için simgeye sağ tıklayıp **Çıkış**'ı seçin. Ayarlar → Genel → **Bilgisayar açılınca başlat**
-  işaretliyse oturum açtığınızda arka planda, pencere açmadan başlar.
+  işaretliyse oturum açtığınızda arka planda, pencere açmadan başlar. Windows'ta pencere açık değilken ekranın üst
+  ortasında beliren renkli bir bulutsu Feride'nin durumunu gösterir (yeşil dinliyor, mor çalışıyor, beyaz konuşuyor).
 - **IDE:** gezgin, git durumu, CodeMirror düzenleyici, gerçek terminal, model günlüğü.
 - **Sohbet:** mesaj kutusunun altında düşünce seviyesi (En az → En yüksek; ayrıca düşünme bütçesi) ve model seçici;
   "hızlı cevap ver", "derin düşün", "maksimum doğruluk" o yanıtın düşünme süresini değiştirir. Her yanıtta girdi/çıktı
