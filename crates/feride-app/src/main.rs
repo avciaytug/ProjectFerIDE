@@ -12,6 +12,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod installer;
+#[cfg(any(all(feature = "desktop", windows), test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod nebula;
 mod rpc;
 mod server;
 #[cfg(feature = "desktop")]
@@ -330,7 +333,7 @@ fn main() {
             std::thread::spawn(feride_core::install::after_update);
             rt.block_on(async move {
                 let core = Core::new(paths.clone());
-                core.start_background();
+                core.start_background(false);
                 let s = server::start(core.clone(), &listen, port, false).await.expect("sunucu başlatılamadı");
                 write_instance(&paths, s.port, &s.token);
                 let url = format!("http://127.0.0.1:{}/#token={}", s.port, s.token);
@@ -391,7 +394,7 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths, background: bool) {
     std::thread::spawn(feride_core::autostart::upgrade);
     let core = rt.block_on(async {
         let core = Core::new(paths.clone());
-        core.start_background();
+        core.start_background(background);
         core
     });
     if background {
@@ -409,8 +412,12 @@ fn run_desktop(rt: tokio::runtime::Runtime, paths: Paths, background: bool) {
     // Pencere döngüsü süreci doğrudan sonlandırır; temizlik burada yapılır.
     let core_hotkey = core.clone();
     let summon: SummonEnabled = Arc::new(move || core_hotkey.settings().voice.summon_hotkey);
-    let core_close = core.clone();
-    let tray = Tray { start_hidden: background, keep_on_close: Arc::new(move || core_close.settings().window.close_to_tray) };
+    let (core_close, core_nebula) = (core.clone(), core.clone());
+    let tray = Tray {
+        start_hidden: background,
+        keep_on_close: Arc::new(move || core_close.settings().window.close_to_tray),
+        nebula: Arc::new(move || core_nebula.settings().window.nebula),
+    };
     let used_browser = open_window_or_browser(&paths, url, origin, Some(tray), Some(core.browser.clone()), Some(summon), quit.clone(), move || {
         // Adres dosyası önce silinir: bu sırada açılan bir FerIDE kapanmakta olana bağlanmaz, kapanmasını bekler.
         let _ = std::fs::remove_file(&inst);
@@ -439,6 +446,8 @@ pub(crate) struct Tray {
     pub start_hidden: bool,
     /// Pencere X ile kapatılınca FerIDE tepside çalışmayı sürdürsün mü (ayardan okunur)?
     pub keep_on_close: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Pencere açık değilken durum bulutsusu gösterilsin mi (ayardan okunur)?
+    pub nebula: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Pencereyi açar; açamazsa arayüzü tarayıcıda açar ve `true` döner.

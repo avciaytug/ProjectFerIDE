@@ -141,7 +141,8 @@ function autostartField() {
   const show = (r) => {
     S.autostart = r;
     input.checked = r.enabled;
-    last.textContent = r.enabled ? ` Son otomatik başlangıç: ${r.last_start ? new Date(r.last_start).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' }) : 'henüz olmadı'}.` : '';
+    const when = r.last_start && new Date(r.last_start).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' });
+    last.textContent = !r.enabled ? '' : ` Son otomatik başlangıç: ${when || 'henüz olmadı'}${when && r.after_logon != null ? ` (oturum açıldıktan ${r.after_logon} sn sonra)` : ''}.`;
     warn.replaceChildren(...(!r.enabled ? [] : r.admin_mark
       ? ['feride.exe "Yönetici olarak çalıştır" işaretli. Windows böyle programları açılışta başlatmaz; FerIDE\'nin yönetici iznine ihtiyacı yok. ',
         h('button', { class: 'btn sm', onclick: () => call('app.autostart_clear_admin') }, 'İşareti kaldır')]
@@ -163,6 +164,8 @@ function general(body) {
     S.info?.desktop ? autostartField() : null,
     S.info?.desktop ? field('Pencere kapatılınca', `İşaretliyken X yalnızca pencereyi gizler; FerIDE sistem tepsisinde çalışmayı sürdürür: yüklü model bellekte kalır, zamanlanmış görevler ve Telegram çalışır. Tamamen kapatmak için tepsideki simgeye sağ tıklayıp Çıkış'ı seçin.`,
       check(S.settings.window?.close_to_tray !== false, (v) => saveSettings({ window: { close_to_tray: v } }), 'Tepside çalışmayı sürdür')) : null,
+    S.info?.desktop && S.info.os === 'windows' ? field('Durum bulutsusu', 'Pencere açık değilken Feride\'nin durumunu ekranın üst ortasında beliren renkli bir ışıkla gösterir: yeşil dinliyor, mor çalışıyor, beyaz konuşuyor, mavi boşta, kırmızı ulaşılamıyor. Sürekli durmaz, tıklamalarınızı engellemez.',
+      check(S.settings.window?.nebula !== false, (v) => saveSettings({ window: { nebula: v } }), 'Göster')) : null,
     field('Yazı boyutu (düzenleyici)', null, select(fs, sizes.map((n) => [n, `${n} px`]), (v) => saveSettings({ editor: { font_size: Number(v) } }))),
     field('Hugging Face jetonu', 'Kapalı (gated) modelleri indirmek için. Şifreli saklanır.', h('div', { class: 'row' }, hf,
       h('button', { class: 'btn sm', onclick: async () => { await S.rpc.call('secrets.set', { key: 'hf_token', value: hf.value }); hf.value = ''; await loadSettings(); render(); toast('Kaydedildi', 'ok'); } }, 'Kaydet'),

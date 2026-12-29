@@ -29,7 +29,8 @@ fn checkpoints(core: &feride_core::Core, id: &str) -> Vec<Value> {
 
 fn autostart_status(paths: &feride_core::paths::Paths) -> Value {
     use feride_core::autostart as a;
-    json!({ "enabled": a::is_enabled(), "last_start": a::last_start(paths), "admin_mark": a::admin_mark(), "last_error": a::last_error() })
+    let (at, after) = a::last_start(paths).unzip();
+    json!({ "enabled": a::is_enabled(), "last_start": at, "after_logon": after.flatten(), "admin_mark": a::admin_mark(), "last_error": a::last_error() })
 }
 
 const SECRET_KEYS: &[&str] = &["provider_api_key", "hf_token", feride_core::telegram::TOKEN_KEY];

@@ -220,6 +220,8 @@ pub struct LogonTask {
     pub enabled: bool,
     /// Son çalıştırmanın sonucu (HRESULT ya da programın çıkış kodu).
     pub last_result: i32,
+    /// Tanım bu sürümün tanımı mı?
+    pub current: bool,
 }
 
 /// Bu kullanıcının güvenlik kimliği (`S-1-5-21-…`).
@@ -255,21 +257,54 @@ fn user_sid() -> std::io::Result<String> {
     }
 }
 
+/// Kullanıcının oturum açmasından bu yana geçen süre.
+pub fn since_logon() -> Option<std::time::Duration> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::Security::Authentication::Identity::{LsaFreeReturnBuffer, LsaGetLogonSessionData};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenStatistics, TOKEN_QUERY, TOKEN_STATISTICS};
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: belirteç kapatılır, Windows'un ayırdığı oturum bilgisi okunduktan sonra serbest bırakılır.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut st: TOKEN_STATISTICS = std::mem::zeroed();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenStatistics, (&mut st as *mut TOKEN_STATISTICS).cast(), std::mem::size_of_val(&st) as u32, &mut len);
+        CloseHandle(token);
+        let mut data = std::ptr::null_mut();
+        if ok == 0 || LsaGetLogonSessionData(&st.AuthenticationId, &mut data) != 0 || data.is_null() {
+            return None;
+        }
+        let logon = (*data).LogonTime;
+        LsaFreeReturnBuffer(data.cast());
+        let mut now: FILETIME = std::mem::zeroed();
+        GetSystemTimeAsFileTime(&mut now);
+        let now = (now.dwHighDateTime as i64) << 32 | now.dwLowDateTime as i64;
+        // 100 nanosaniyelik birimler
+        (logon > 0 && now >= logon).then(|| std::time::Duration::from_micros((now - logon) as u64 / 10))
+    }
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// Görev tanımı değişince artırılır: eski tanımlı görev FerIDE açılınca yenilenir.
+const LOGON_TASK_VERSION: &str = "2";
+
 fn logon_task_xml(sid: &str, exe: &Path, args: &str) -> String {
     let (exe, args) = (xml_escape(&exe.to_string_lossy()), xml_escape(args));
-    // Birkaç saniye beklenir: görev çubuğu ve ses hizmeti hazır olsun. Süre sınırı ve pil koşulu yok; ikinci örneği
-    // FerIDE kendisi engeller.
+    // Oturum açılır açılmaz başlar. Süre sınırı ve pil koşulu yok; ikinci örneği FerIDE kendisi engeller.
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-<RegistrationInfo><Author>FerIDE</Author><Description>Oturum açılınca FerIDE'yi arka planda başlatır (FerIDE: Ayarlar, Genel, Bilgisayar açılınca başlat).</Description></RegistrationInfo>
-<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId><Delay>PT3S</Delay></LogonTrigger></Triggers>
+<RegistrationInfo><Version>{LOGON_TASK_VERSION}</Version><Author>FerIDE</Author><Description>Oturum açılınca FerIDE'yi arka planda başlatır (FerIDE: Ayarlar, Genel, Bilgisayar açılınca başlat).</Description></RegistrationInfo>
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>
 <Principals><Principal id="A"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd></IdleSettings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
+<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd></IdleSettings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>
 <Actions Context="A"><Exec><Command>{exe}</Command><Arguments>{args}</Arguments></Exec></Actions>
 </Task>"#
     )
@@ -339,7 +374,8 @@ pub fn logon_task_read(name: &str) -> Option<LogonTask> {
         }
     });
     let (xml, enabled, last_result) = r.ok()?;
-    Some(LogonTask { exe: logon_task_command(&xml)?, enabled, last_result })
+    let current = xml.contains(&format!("<Version>{LOGON_TASK_VERSION}</Version>"));
+    Some(LogonTask { exe: logon_task_command(&xml)?, enabled, last_result, current })
 }
 
 /// Görevi siler; yoksa bir şey yapmaz.
@@ -668,11 +704,17 @@ mod tests {
         logon_task_delete(&name).unwrap();
         logon_task_write(&name, exe, "--background").unwrap();
         let t = logon_task_read(&name).unwrap();
-        assert!(t.enabled && t.exe == exe, "{t:?}");
+        assert!(t.enabled && t.current && t.exe == exe, "{t:?}");
         logon_task_write(&name, Path::new(r"C:\feride.exe"), "--background").unwrap();
         assert_eq!(logon_task_read(&name).unwrap().exe, Path::new(r"C:\feride.exe"));
         logon_task_delete(&name).unwrap();
         assert!(logon_task_read(&name).is_none());
+    }
+
+    #[test]
+    fn logon_time_is_known() {
+        let d = since_logon().expect("oturum zamanı okunamadı");
+        assert!(d < std::time::Duration::from_secs(400 * 86400), "{d:?}");
     }
 
     #[test]

@@ -1387,5 +1387,56 @@ await scenario('kime: kimse yokken ve sorusuna yanıt verilirken belirsizlik ara
   check(users().length === 4 && sim.log.every((m) => !m.aside), JSON.stringify(sim.log));
 });
 
+// ---------------------------------------------------------------- durum bulutsusu (pencere tepsideyken)
+/** `fn` sürerken bulutsuya bildirilen durumlar, sırasıyla. */
+async function orbs(fn) {
+  const sent = [];
+  window.ipc = { postMessage: (m) => { if (m.startsWith('orb:')) sent.push(m.slice(4)); else sim.levels = (sim.levels || 0) + 1; } };
+  try { await fn(sent); } finally { delete window.ipc; }
+  return sent;
+}
+await scenario('bulutsu: "Hey Feride"den yanıtın sonuna kadar durum bildirilir', async () => {
+  const sent = await orbs(async (list) => {
+    reset({ wake: true });
+    Live.close();
+    await Live.syncStandby();
+    await advance(3000);
+    check(list.at(-1) === 'idle', `beklerken boşta: ${list}`);
+    list.length = 0;
+    await say('hey feride');
+    await advance(3500);
+    check(list.includes('listening'), `uyanınca dinliyor: ${list}`);
+    list.length = 0;
+    await say('bana bir fıkra anlat');
+    await advance(12000);
+    check(list.join(' ').replace(/listening (?=listening)/g, '').match(/working.*speaking.*listening$/), `çalışıyor → konuşuyor → dinliyor: ${list}`);
+    check(sim.levels > 50, `ses düzeyi bildirilmeli: ${sim.levels}`);
+    await advance(30000);
+    check(list.at(-1) === 'idle' && Live.wakeState() === 'standby', `sessizlikte boşa döner: ${list}`);
+  });
+  check(users().length === 1 && !sent.includes('error'), JSON.stringify(users()));
+  S.settings.voice.wake_word = false;
+  await Live.syncStandby();
+});
+await scenario('bulutsu: sohbet kapalıyken çalışan görev mor, hata kırmızı, sonra boşta', async () => {
+  const sent = await orbs(async (list) => {
+    reset();
+    Live.orb(true);
+    Live.orbAgent({ kind: 'start', session: 'a' });
+    Live.orbAgent({ kind: 'start', session: 'b' });
+    Live.orbAgent({ kind: 'content', session: 'a' });
+    Live.orbAgent({ kind: 'done', session: 'a' });
+    check(list.join() === 'idle,working', list.join());
+    Live.orbAgent({ kind: 'done', session: 'b', error: 'model yanıt vermiyor' });
+    await advance(3000);
+    check(list.at(-1) === 'error', list.join());
+    await advance(2000);
+    Live.onModelStatus({ state: 'failed' }, 'starting');
+    Live.onModelStatus({ state: 'failed' }, 'failed');
+    await advance(5000);
+  });
+  check(sent.join() === 'idle,working,error,idle,error,idle', sent.join());
+});
+
 console.log(failed ? `${failed} hata` : `hepsi geçti (${ran} senaryo)`);
 process.exit(failed ? 1 : 0);

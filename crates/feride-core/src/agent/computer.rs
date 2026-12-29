@@ -30,6 +30,14 @@ fn s<'a>(a: &'a Value, k: &str) -> &'a str {
     a.get(k).and_then(|v| v.as_str()).unwrap_or("")
 }
 
+/// Ajan bilgisayarı kullanırken ekranın üstünde beliren panel görünüyor mu?
+pub fn panel_visible() -> bool {
+    #[cfg(windows)]
+    return overlay::visible();
+    #[cfg(not(windows))]
+    false
+}
+
 /// Araç bu sistemde ve ayarlarda açık mı?
 pub fn available(core: &crate::core::Core) -> bool {
     cfg!(windows) && core.settings().computer.enabled

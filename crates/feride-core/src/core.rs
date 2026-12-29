@@ -193,11 +193,21 @@ impl Core {
     }
 
     /// Arka plan işleri: MCP sunucuları, (istenirse) modelin otomatik başlatılması.
-    pub fn start_background(self: &Arc<Self>) {
+    /// `at_logon`: bilgisayar açılırken başlatıldı. Disk o sırada yoğundur: MCP sunucuları (npx, uvx) birkaç saniye bekler,
+    /// FerIDE'nin kendisi ve "Hey Feride" önce hazır olur.
+    pub fn start_background(self: &Arc<Self>, at_logon: bool) {
         if let Some(ws) = self.settings().workspace {
             self.mcp.set_roots(vec![ws]);
         }
-        self.mcp.start_all();
+        if at_logon {
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                me.mcp.start_all();
+            });
+        } else {
+            self.mcp.start_all();
+        }
         let s = self.settings();
         // Güncelleme için yeniden başlatıldıysa o sırada yüklü olan model yeniden yüklenir.
         let resume = self.deps.state().resume_model;
