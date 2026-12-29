@@ -250,11 +250,13 @@ impl Default for Settings {
 pub struct WindowSettings {
     /// Pencere X ile kapatılınca FerIDE sistem tepsisinde çalışmayı sürdürür; kapalıysa tamamen kapanır.
     pub close_to_tray: bool,
+    /// Pencere açık değilken Feride'nin durumunu ekranın üst ortasında beliren renkli bulutsuyla göster (Windows).
+    pub nebula: bool,
 }
 
 impl Default for WindowSettings {
     fn default() -> Self {
-        Self { close_to_tray: true }
+        Self { close_to_tray: true, nebula: true }
     }
 }
 

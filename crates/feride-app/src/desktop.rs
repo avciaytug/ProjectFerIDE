@@ -58,6 +58,7 @@ pub fn run(
     quit: Arc<tokio::sync::Notify>,
     on_exit: impl FnOnce() + 'static,
 ) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     // Arayüzden "Kapat" gelirse pencereyi kapat.
@@ -98,6 +99,20 @@ pub fn run(
     }
     // Gizli pencerede WebView'e odak verilemez: WebView2 hata döner ve arayüz açılmaz. Odak, pencere gösterilince verilir.
     let focus = !offscreen && !start_hidden;
+    // Windows'ta simge, arayüz (WebView2) yüklenmeden önce konur: bilgisayar açılırken o iş uzun sürebilir ve kullanıcı
+    // FerIDE'nin başladığını hemen görmeli. macOS ve Linux'ta simge olay döngüsü başlayınca eklenir.
+    let tray_proxy = event_loop.create_proxy();
+    let mut tray: Option<TrayIcon> = None;
+    #[cfg(windows)]
+    if let Some(t) = &tray_spec {
+        crate::nebula::start(t.nebula.clone());
+        crate::nebula::set_away(start_hidden);
+        if start_hidden {
+            crate::nebula::announce();
+        }
+        tray = add_tray(&tray_proxy, start_hidden);
+        tracing::info!("tepsi simgesi hazır ({} ms)", started.elapsed().as_millis());
+    }
     let window = wb.build(&event_loop)?;
     if offscreen {
         window.set_outer_position(tao::dpi::PhysicalPosition::new(-10000, -10000));
@@ -111,15 +126,19 @@ pub fn run(
     // farklı tarayıcı ayarlarıyla kullanan başka bir FerIDE penceresi açıksa (ör. güncelleme sırasında eski sürüm)
     // WebView2 ortamı kurulamaz: o zaman bu ayar olmadan yeniden denenir.
     // WebView2 açılırken odağı kendisi alır; denemede almaz (önde açık olan oyunun tuşları deneme penceresine gidiyordu).
-    let builder = webview_builder(&mut ctx, &url, &origin, true, event_loop.create_proxy()).with_focused(focus);
-    let webview = match build_webview(&window, builder) {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::warn!("WebView açılamadı ({e}); kendiliğinden ses çalma izni olmadan yeniden deneniyor");
-            let builder = webview_builder(&mut ctx, &url, &origin, false, event_loop.create_proxy()).with_focused(focus);
-            build_webview(&window, builder)?
-        }
+    let webview = {
+        let mut open = |mode| build_webview(&window, webview_builder(&mut ctx, &url, &origin, mode, event_loop.create_proxy()).with_focused(focus));
+        open(WebMode::Awake)
+            .or_else(|e| {
+                tracing::warn!("WebView açılamadı ({e}); eski ayarlarla yeniden deneniyor");
+                open(WebMode::Autoplay)
+            })
+            .or_else(|e| {
+                tracing::warn!("WebView açılamadı ({e}); kendiliğinden ses çalma izni olmadan yeniden deneniyor");
+                open(WebMode::Plain)
+            })?
     };
+    tracing::info!("arayüz penceresi hazır ({} ms)", started.elapsed().as_millis());
     // Mikrofon: FerIDE'nin kendi sayfası için izin sorulmadan verilir (yerel sunucunun bağlantı noktası her açılışta
     // değiştiğinden WebView2 her seferinde yeniden soruyordu; "Hey Feride" pencere görünmezken de başlayabilmeli).
     #[cfg(windows)]
@@ -140,14 +159,13 @@ pub fn run(
     #[cfg(not(windows))]
     drop(browser);
 
-    let tray_proxy = event_loop.create_proxy();
     if start_hidden {
         if let HiddenWindow::Starting(true) = crate::set_hidden_window(hidden_window(&tray_proxy)) {
             let _ = tray_proxy.send_event(UserEvent::Show); // pencere hazırlanırken istenmişti
         }
     }
-    let mut tray: Option<TrayIcon> = None;
     let mut told_hidden = false;
+    let mut away = start_hidden;
 
     let mut on_exit = Some(on_exit);
     event_loop.run(move |event, _, control_flow| {
@@ -155,31 +173,23 @@ pub fn run(
         let _keep = (&webview, &ctx, &window);
         match event {
             // macOS'ta tepsi simgesi ancak olay döngüsü başladıktan sonra oluşturulabilir.
-            Event::NewEvents(StartCause::Init) if tray_spec.is_some() => match build_tray(&tray_proxy) {
-                Ok(t) => {
-                    tray = Some(t);
-                    if start_hidden {
-                        notice_later(&tray_proxy, 10);
-                    }
+            Event::NewEvents(StartCause::Init) if tray_spec.is_some() && tray.is_none() => {
+                tray = add_tray(&tray_proxy, start_hidden);
+                // Simge yoksa gizli pencereye ulaşılamaz.
+                if tray.is_none() && start_hidden {
+                    let _ = tray_proxy.send_event(UserEvent::Show);
                 }
-                Err(e) => {
-                    tracing::warn!("sistem tepsisi simgesi eklenemedi: {e}");
-                    // Simge yoksa gizli pencereye ulaşılamaz.
-                    if start_hidden {
-                        let _ = tray_proxy.send_event(UserEvent::Show);
-                    }
-                }
-            },
+            }
             Event::UserEvent(UserEvent::NoticeStarted(tries)) => {
                 let shown = window.is_visible()
                     || tray.as_ref().is_some_and(|t| {
-                        tray_notice(t, "FerIDE başladı", "Arka planda çalışıyor. Pencereyi açmak için saatin yanındaki FerIDE simgesine tıklayın.")
+                        tray_notice(t, STARTED.0, STARTED.1)
                     });
                 // Oturum yeni açıldı: görev çubuğu henüz hazır olmayabilir.
                 match tries {
                     _ if shown => tracing::info!("arka planda çalıştığı bildirildi"),
                     0 => tracing::warn!("Windows bildirimi gösterilemedi"),
-                    n => notice_later(&tray_proxy, n - 1),
+                    n => notice_later(&tray_proxy, n - 1, 2),
                 }
             }
             #[cfg(windows)]
@@ -228,19 +238,60 @@ pub fn run(
             }
             _ => {}
         }
+        // Pencere tepside ya da simge durumunda mı? Durum bulutsusu yalnızca o zaman belirir.
+        if tray_spec.is_some() {
+            let now = !window.is_visible() || window.is_minimized();
+            if now != away {
+                away = now;
+                #[cfg(windows)]
+                crate::nebula::set_away(away);
+            }
+        }
     });
 }
 
-fn webview_builder<'a>(ctx: &'a mut WebContext, url: &str, origin: &str, autoplay: bool, proxy: EventLoopProxy<UserEvent>) -> WebViewBuilder<'a> {
+/// WebView2'nin açılış ayarları. Aynı veri klasörünü kullanan bütün FerIDE pencerelerinde aynı olmalıdır.
+#[derive(Clone, Copy, PartialEq)]
+enum WebMode {
+    /// Sesler tıklanmadan çalar; pencere tepsideyken de zamanlayıcılar ve sayfa yavaşlatılmaz.
+    Awake,
+    /// v5.4.42 ve öncesinin ayarları.
+    Autoplay,
+    Plain,
+}
+
+/// Pencere görünmezken Chromium sayfayı yavaşlatmasın: "Hey Feride" tepside de hemen duyulmalı, yanıt kesilmeden
+/// okunmalı. (wry'nin kendi ayarları korunur.)
+#[cfg(windows)]
+fn awake_args() -> String {
+    let args = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \
+--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows \
+--autoplay-policy=no-user-gesture-required";
+    // Test kancası (yalnızca hata ayıklama derlemesinde): sahte mikrofon, sayfaya uzaktan bağlanma.
+    match std::env::var("FERIDE_TEST_BROWSER_ARGS") {
+        Ok(extra) if cfg!(debug_assertions) => format!("{args} {extra}"),
+        _ => args.to_string(),
+    }
+}
+
+fn webview_builder<'a>(ctx: &'a mut WebContext, url: &str, origin: &str, mode: WebMode, proxy: EventLoopProxy<UserEvent>) -> WebViewBuilder<'a> {
     let origin_nav = origin.to_string();
     let builder = WebViewBuilder::new_with_web_context(ctx)
         .with_url(url)
         .with_devtools(cfg!(debug_assertions))
-        .with_autoplay(autoplay)
+        .with_autoplay(mode != WebMode::Plain)
         // Arayüzden pencereye kısa istekler (yalnızca FerIDE'nin kendi sayfası bu pencerede açılır).
         .with_ipc_handler(move |req: wry::http::Request<String>| {
-            if req.body() == "show" {
+            let msg = req.body().as_str();
+            if msg == "show" {
                 let _ = proxy.send_event(UserEvent::Show);
+            }
+            // Durum bulutsusu: Feride'nin ne yaptığı ve konuşanın ses düzeyi.
+            #[cfg(windows)]
+            if let Some(s) = msg.strip_prefix("orb:").and_then(crate::nebula::State::parse) {
+                crate::nebula::set_state(s);
+            } else if let Some(v) = msg.strip_prefix("lvl:").and_then(|v| v.parse().ok()) {
+                crate::nebula::set_level(v);
             }
         })
         .with_navigation_handler(move |target: String| {
@@ -266,7 +317,12 @@ fn webview_builder<'a>(ctx: &'a mut WebContext, url: &str, origin: &str, autopla
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
-        builder.with_browser_accelerator_keys(false)
+        let builder = builder.with_browser_accelerator_keys(false);
+        if mode == WebMode::Awake {
+            builder.with_additional_browser_args(awake_args())
+        } else {
+            builder
+        }
     };
     builder
 }
@@ -449,10 +505,29 @@ fn build_tray(proxy: &EventLoopProxy<UserEvent>) -> anyhow::Result<TrayIcon> {
         .build()?)
 }
 
-fn notice_later(proxy: &EventLoopProxy<UserEvent>, tries: u8) {
+/// Arka planda başlayınca gösterilen bildirimin başlığı ve metni.
+const STARTED: (&str, &str) = ("FerIDE başladı", "Arka planda çalışıyor. Pencereyi açmak için saatin yanındaki FerIDE simgesine tıklayın.");
+
+/// Tepsi simgesini ekler; arka planda başlandıysa kullanıcıya bildirir. Eklenemezse `None`.
+fn add_tray(proxy: &EventLoopProxy<UserEvent>, notify: bool) -> Option<TrayIcon> {
+    match build_tray(proxy) {
+        Ok(t) => {
+            if notify && !tray_notice(&t, STARTED.0, STARTED.1) {
+                notice_later(proxy, 15, 1);
+            }
+            Some(t)
+        }
+        Err(e) => {
+            tracing::warn!("sistem tepsisi simgesi eklenemedi: {e}");
+            None
+        }
+    }
+}
+
+fn notice_later(proxy: &EventLoopProxy<UserEvent>, tries: u8, secs: u64) {
     let proxy = proxy.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_secs(secs));
         let _ = proxy.send_event(UserEvent::NoticeStarted(tries));
     });
 }

@@ -20,6 +20,45 @@ let wakeError = '';
 let syncing = null;
 let retry = { n: 0, timer: 0 };
 
+// Durum bulutsusu: pencere tepsideyken ya da simge durumundayken ekranın üstünde beliren renkli ışık (nebula.rs). Arayüz
+// yalnızca durumu bildirir; ne zaman görüneceğine uygulama karar verir.
+const ORB = {
+  preparing: 'working', listening: 'listening', hearing: 'listening', approval: 'listening', transcribing: 'working', thinking: 'working',
+  speaking: 'speaking',
+};
+const TROUBLE_MS = 4000;
+let orbSent = '';
+let troubleUntil = 0;
+/** Şu an çalışan ajan görevleri (Telegram, zamanlanmış görev ve başka sohbetler dahil). */
+const working = new Set();
+
+/** Feride'nin durumunu bildirir. `again`: durum değişmese de bulutsu yeniden belirsin. */
+export function orb(again = false) {
+  const s = performance.now() < troubleUntil ? 'error'
+    : L?.mode === 'active' ? (L.muted && L.state === 'listening' ? 'idle' : ORB[L.state] || 'idle')
+      : working.size ? 'working' : 'idle';
+  if (s === orbSent && !again) return;
+  orbSent = s;
+  window.ipc?.postMessage(`orb:${s}`);
+}
+
+/** Feride'ye ulaşılamıyor (model, mikrofon, ses motoru ya da çekirdek bağlantısı): bulutsu bir süre kırmızı yanar. */
+export function trouble() {
+  troubleUntil = performance.now() + TROUBLE_MS;
+  orb(true);
+  setTimeout(orb, TROUBLE_MS + 50);
+}
+
+/** Herhangi bir sohbetteki ajan olayı. */
+export function orbAgent(ev) {
+  if (ev.kind === 'start') working.add(ev.session);
+  else if (ev.kind === 'done') {
+    working.delete(ev.session);
+    if (ev.error) { trouble(); return; }
+  } else return;
+  orb();
+}
+
 const STATE_LABEL = {
   preparing: 'Hazırlanıyor…',
   standby: '"Hey Feride" bekleniyor',
@@ -274,6 +313,12 @@ export function syncStandby() {
   return syncing.p;
 }
 
+/** "Hey Feride" dinleyicisi açılamadı. Bilgisayar yeni açılırken ilk deneme boşa çıkabilir: ikincisi de olmazsa bulutsu kızarır. */
+function wakeFailed(why) {
+  wakeError = why;
+  if (retry.n === 1) trouble();
+}
+
 /** Dinleyici açılamadı: bir süre sonra kendiliğinden yeniden denenir (eskiden FerIDE yeniden açılana dek sağır kalırdı). */
 function retryStandby() {
   clearTimeout(retry.timer);
@@ -348,7 +393,7 @@ function newState(mode, via) {
     // (auto: kendisi, user: kullanıcı), Feride'nin sesi kısıldı mı.
     foreign: false, probe: newProbe(0), bg: null, mineDb: null, skips: [], strikes: 0, paused: false, ducked: false,
     // Kime söylendi: başkasının, Feride'nin ve Feride'ye söylenmeyen son sözün anı; yanıtın "[bana değil]" olabilecek başı.
-    otherAt: -1e9, herAt: -1e9, asideAt: -1e9, sniff: null,
+    otherAt: -1e9, herAt: -1e9, asideAt: -1e9, sniff: null, lvlN: 0,
   };
 }
 const newProbe = (at) => ({ busy: false, at, tailAt: 0, n: 0, mine: false, others: 0, turn: 0 });
@@ -363,7 +408,7 @@ async function boot(mode, via) {
     await openMic(me);
   } catch (e) {
     if (me.mode === 'active') toast(`Mikrofona erişilemedi: ${e.message}`, 'err', 8000);
-    else wakeError = `Mikrofon açılamadı: ${e.message}`;
+    else wakeFailed(`Mikrofon açılamadı: ${e.message}`);
     if (L === me) teardown();
     return false;
   }
@@ -391,7 +436,7 @@ async function boot(mode, via) {
   } catch (e) {
     if (L !== me) return false;
     if (me.mode === 'active') toast(`Konuşma tanıma başlatılamadı: ${e.message}`, 'err', 10000);
-    else wakeError = `Konuşma tanıma başlatılamadı: ${e.message}`;
+    else wakeFailed(`Konuşma tanıma başlatılamadı: ${e.message}`);
     teardown();
     return false;
   }
@@ -433,7 +478,7 @@ function watchMic(me) {
       const active = me.mode === 'active';
       teardown();
       if (active) toast(`Mikrofon bağlantısı kesildi: ${e.message}`, 'err', 8000);
-      wakeError = `Mikrofon açılamadı: ${e.message}`;
+      wakeFailed(`Mikrofon açılamadı: ${e.message}`);
       renderStatusbar();
       retryStandby();
     }
@@ -452,6 +497,7 @@ function teardown() {
   l.el?.remove();
   if (l.onKey) document.removeEventListener('keydown', l.onKey, true);
   renderStatusbar();
+  orb();
 }
 
 /** Canlı sohbet kapandı: başka sohbetlerdeki işler modeli beklemeden kullanabilir. */
@@ -572,6 +618,7 @@ function setState(s) {
   if (!L) return;
   const prev = L.state;
   L.state = s;
+  orb(prev === 'preparing' && s === 'standby'); // "Hey Feride" dinlemeye hazır
   if (!L.el) { if (prev !== s) renderStatusbar(); return; } // bekleme kipinde ekran yok
   L.el.dataset.state = L.muted && (s === 'listening' || s === 'hearing') ? 'muted' : s;
   L.label.textContent = L.muted && s === 'listening' ? STATE_LABEL.muted
@@ -609,6 +656,7 @@ function toggleMute() {
   L.muteBtn.classList.toggle('off', L.muted);
   L.muteBtn.innerHTML = '';
   L.muteBtn.append(icon(L.muted ? 'micOff' : 'mic'));
+  orb();
   if (L.muted && L.inSpeech) { L.inSpeech = L.foreign = false; L.utt = []; L.spec = null; release(); }
   setState(L.state === 'hearing' ? 'listening' : L.state);
 }
@@ -633,6 +681,7 @@ function onFrame(f) {
   if (L.gate && L.frameAt >= L.speakAt) { L.gate(); L.gate = null; }
   const db = levelDb(f);
   L.micDb = db;
+  if (L.mode === 'active' && ++L.lvlN % 3 === 0) sendLevel(db);
   const ms = L.frameMs;
   // İnsan sesine benzerlik (perdeli titreşim): uğultu, hışırtı ve tıkırtı konuşma sayılmaz, Whisper'a gönderilmez
   // (gürültüde Whisper olmayan sözler uydurabiliyor).
@@ -662,6 +711,12 @@ function onFrame(f) {
     if (L.waitAt || L.work) waitNotice();
     activeFrame(f, db, ms);
   }
+}
+
+/** Konuşanın ses düzeyi: durum bulutsusu sesle birlikte kabarır (saniyede ~15 kez). */
+function sendLevel(db) {
+  const x = L.player.busy ? L.player.level() : L.muted ? -100 : db;
+  window.ipc?.postMessage(`lvl:${Math.max(0, Math.min(1, (x + 60) / 45)).toFixed(2)}`);
 }
 
 /** Çerçevenin konuşma olasılığı (0..1). Sessizlikte hesaplanmaz: "Hey Feride" bütün gün dinler. */
@@ -2057,6 +2112,7 @@ function onPrewarm(ev) {
 
 /** Model yüklendi: açık sohbet (ya da yeni sohbet) hemen hazırlanır; ilk mesaj, istemin baştan okunmasını beklemesin. */
 export function onModelStatus(st, prev) {
+  if (st?.state === 'failed' && prev !== 'failed') trouble();
   if (st?.state === 'ready' && prev !== 'ready' && !Chat.isRunning()) Chat.prepare(L?.mode === 'active');
 }
 

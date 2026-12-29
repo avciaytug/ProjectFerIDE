@@ -81,6 +81,13 @@ Amaç: her işletim sisteminde aynı davranan, kurulumu kendi yapan, çökmeye d
 - **Gizli başlangıç** (`--background`): WebView gizli pencerede oluşturulur, odak verilmez (WebView2 hata döner). Tepsi
   simgesi eklenemezse pencere gösterilir. Bu sırada açılan ikinci FerIDE `app.show` isteği gönderir: pencere gizliyse
   gösterilir ve ikinci süreç kapanır, değilse ikinci süreç eskisi gibi yeni bir pencere açar.
+- **Durum bulutsusu** (`nebula.rs`, Windows): pencere tepside ya da simge durumundayken ekranın üst ortasında çizilen
+  katmanlı, tıklama geçiren pencere (`UpdateLayeredWindow`). Durumu arayüz bildirir (`orb:<durum>`, `lvl:<ses düzeyi>`;
+  `ui/js/views/live.js`), ne zaman görüneceğine `Show` karar verir. Görünmezken pencere yoktur ve hiçbir şey çizilmez. Ajanın
+  bilgisayar kullanma paneli ekrandayken gizlenir.
+- **Tepside dinleme:** WebView2 `awake_args` ile açılır; yoksa Chromium görünmeyen sayfanın zamanlayıcılarını yavaşlatır.
+- **Açılış sırası:** Windows'ta tepsi simgesi ve bulutsu WebView2'den önce konur (`add_tray`). `--background` ile
+  başlayınca MCP sunucuları 20 sn sonra açılır. Oturumun açılış zamanı `winint::since_logon`.
 - **X:** `window.close_to_tray` açıkken (varsayılan) pencere gizlenir, süreç sürer; tepsi simgesi eklenemediyse ya da
   ayar kapalıysa FerIDE kapanır. Arayüzün "Kapat", güncelleme ve kaldırma istekleri (`app.quit`) her zaman kapatır.
 - **Bildirim** (`tray_notice`): arka planda başlayınca ve pencere ilk kez gizlenince Windows bildirimi gösterilir.

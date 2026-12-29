@@ -42,7 +42,17 @@ rfd = { version = "0.15", optional = true }
 tray-icon = { version = "0.24", optional = true, default-features = false, features = ["gtk"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_Console",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  # Durum bulutsusu (nebula.rs).
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_HiDpi",
+] }
 # FerIDE penceresinin içindeki tarayıcı: WebView2'nin DevTools kanalı (wry'nin kullandığı sürümler).
 webview2-com = { version = "0.38", optional = true }
 windows = { version = "0.61", optional = true }

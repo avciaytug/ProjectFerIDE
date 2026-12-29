@@ -122,6 +122,11 @@ pub fn end(hold_ms: u64) {
     refresh();
 }
 
+/// Panel şu an ekranda mı? (Ajan hiç bilgisayar kullanmadıysa katmanı başlatmaz.)
+pub fn visible() -> bool {
+    SH.get().is_some_and(|s| s.visible.load(Ordering::SeqCst))
+}
+
 /// Kullanıcının fareyi ya da klavyeyi en son kullandığı an (`now_ms` ölçeğinde; hiç kullanmadıysa 0).
 pub fn last_user() -> u64 {
     sh().user.load(Ordering::SeqCst)

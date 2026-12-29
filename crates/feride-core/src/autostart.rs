@@ -73,14 +73,31 @@ fn last_start_file(paths: &Paths) -> PathBuf {
     paths.run().join("son-otomatik-baslangic")
 }
 
-/// FerIDE'yi işletim sistemi açılışta başlattı: zamanı saklanır (Ayarlar gösterir).
+/// FerIDE'yi işletim sistemi açılışta başlattı: zamanı ve oturum açıldıktan kaç saniye sonra olduğu saklanır (Ayarlar
+/// gösterir).
 pub fn note_start(paths: &Paths) {
-    let _ = crate::util::write_atomic(&last_start_file(paths), crate::util::now_iso().as_bytes());
+    let after = since_logon().map(|d| d.as_secs());
+    match after {
+        Some(s) => tracing::info!("oturum açıldıktan {s} sn sonra başlatıldı"),
+        None => tracing::info!("oturumun ne zaman açıldığı okunamadı"),
+    }
+    let text = format!("{}\n{}", crate::util::now_iso(), after.map(|s| s.to_string()).unwrap_or_default());
+    let _ = crate::util::write_atomic(&last_start_file(paths), text.as_bytes());
 }
 
-/// Son otomatik başlangıcın zamanı.
-pub fn last_start(paths: &Paths) -> Option<String> {
-    std::fs::read_to_string(last_start_file(paths)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+fn since_logon() -> Option<std::time::Duration> {
+    #[cfg(windows)]
+    return crate::winint::since_logon();
+    #[cfg(not(windows))]
+    None
+}
+
+/// Son otomatik başlangıcın zamanı ve oturum açıldıktan kaç saniye sonra olduğu.
+pub fn last_start(paths: &Paths) -> Option<(String, Option<u64>)> {
+    let text = std::fs::read_to_string(last_start_file(paths)).ok()?;
+    let mut lines = text.lines().map(str::trim);
+    let at = lines.next().filter(|s| !s.is_empty())?.to_string();
+    Some((at, lines.next().and_then(|s| s.parse().ok())))
 }
 
 #[cfg(windows)]
@@ -123,10 +140,11 @@ mod imp {
     }
 
     pub fn upgrade(exe: &Path) {
-        if run_entry_enabled(exe) {
+        let old_task = winint::logon_task_read(&task_name()).is_some_and(|t| t.enabled && !t.current && same_path(&t.exe, exe));
+        if old_task || run_entry_enabled(exe) {
             match enable(exe) {
-                Ok(()) => tracing::info!("otomatik başlatma Görev Zamanlayıcısı'na taşındı"),
-                Err(e) => tracing::warn!("otomatik başlatma taşınamadı: {e}"),
+                Ok(()) => tracing::info!("otomatik başlatma görevi yenilendi"),
+                Err(e) => tracing::warn!("otomatik başlatma görevi yenilenemedi: {e}"),
             }
         }
     }

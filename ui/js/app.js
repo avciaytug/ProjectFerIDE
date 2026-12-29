@@ -288,6 +288,7 @@ async function boot() {
   S.rpc = new Rpc(token);
   S.rpc.on('_connection', ({ connected }) => {
     renderStatusbar();
+    if (!connected) Live.trouble(); // çekirdek yanıt vermiyor
     if (connected && S.info) { refreshInfo(); Chat.reloadCurrent?.(); }
   });
   await S.rpc.connect();
@@ -340,6 +341,7 @@ async function boot() {
   S.rpc.on('agent', (ev) => {
     if (ev.kind === 'usage') { S.usage = ev; renderStatusbar(); }
     if (ev.kind === 'done') refreshGit();
+    Live.orbAgent(ev);
     Chat.onAgentEvent(ev);
     Sessions.onAgentEvent?.(ev);
   });
@@ -359,7 +361,7 @@ async function boot() {
   // kısayolu (Ctrl+Alt+Boşluk ya da yedeği) bu işlevi çağırır.
   window.FerideSummon = () => Live.summon();
   // Pencere X ile tepsiye alındı: açık canlı sohbet kapanır ("Hey Feride" açıksa bekleme kipinde dinlemeyi sürdürür).
-  window.FerideHidden = () => { S.hidden = true; Live.close(); };
+  window.FerideHidden = () => { S.hidden = true; Live.close(); Live.orb(true); };
   window.FerideShown = () => { S.hidden = false; };
   S.hidden = !!S.info.hidden;
   Live.syncStandby();
