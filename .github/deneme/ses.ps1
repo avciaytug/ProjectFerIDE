@@ -29,13 +29,12 @@ node .github/deneme/rpc.mjs $inst app.quit; Start-Sleep 8; Get-Process feride,ll
 # 2) pencere hiç açılmadan
 $env:FERIDE_TEST_BROWSER_ARGS = '--remote-debugging-port=9333 --use-fake-ui-for-media-stream --use-fake-device-for-media-stream --use-file-for-fake-audio-capture=C:\ev\mic.wav --disable-audio-output'
 $orb = Start-ThreadJob { param($src) Add-Type -AssemblyName System.Drawing
-  $t0 = Get-Date; $son = ''; while (((Get-Date)-$t0).TotalSeconds -lt 640) { $o = [W]::Orb(); $s = 'yok'
+  $t0 = Get-Date; $son = ''; while (((Get-Date)-$t0).TotalSeconds -lt 500) { $o = [W]::Orb(); $s = 'yok'
     if ($o) { $q = $o.Split(','); $b = New-Object Drawing.Bitmap 30,30; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen([int]$q[0]+[int]$q[2]/2-15,[int]$q[1]+[int]$q[3]/2-15,0,0,$b.Size); $r=0;$gr=0;$bl=0; foreach($i in 0,7,14,21,28){foreach($j in 0,7,14,21,28){$c=$b.GetPixel($i,$j);$r+=$c.R;$gr+=$c.G;$bl+=$c.B}}; $r=[int]($r/25);$gr=[int]($gr/25);$bl=[int]($bl/25)
       $ad = if ($r -gt 190 -and $gr -gt 190 -and $bl -gt 200 -and ([Math]::Max($r,[Math]::Max($gr,$bl))-[Math]::Min($r,[Math]::Min($gr,$bl))) -lt 40) {'BEYAZ'} elseif ($gr -gt $r*1.12 -and $gr -gt $bl*1.12) {'YESIL'} elseif ($r -gt $bl*1.15 -and $r -gt $gr*1.15) {'KIRMIZI'} elseif ($r -gt $gr*1.08 -and $bl -gt $gr*1.15) {'MOR'} elseif ($bl -gt $r*1.12) {'MAVI'} else {'gecis'}; $s = $ad; $b.Dispose() }
     if ($s -ne $son -and $s -ne 'gecis') { "BULUTSU $([int]((Get-Date)-$t0).TotalSeconds) sn $s $(if($o){"rgb=$r,$gr,$bl konum=$o"})"; $son = $s }; Start-Sleep -Milliseconds 250 } }
 $p = Start-Process $x -ArgumentList '--background' -WorkingDirectory C:\Windows\System32 -PassThru
-for ($i=0; $i -lt 60; $i++) { Start-Sleep 1; try { if ((Invoke-WebRequest http://127.0.0.1:9333/json -TimeoutSec 2).Content -match '127.0.0.1') { break } } catch {} }
-node .github/deneme/izle.mjs 560
+node .github/deneme/izle.mjs 430
 "SES ana pencere gorunur mu: $([W]::Main())  calisiyor=$(-not $p.HasExited)  islemci=$([int]$p.TotalProcessorTime.TotalSeconds) sn"
 node .github/deneme/rpc.mjs $inst app.quit
 Receive-Job $orb -Wait
