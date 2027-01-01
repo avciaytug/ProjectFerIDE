@@ -1,5 +1,15 @@
 # Sürüm notları
 
+## v5.4.45 beta — Linux'ta mikrofon çalışıyor; "Hey Feride" pencere kapatılınca da duyuyor
+
+- **Linux'ta "Mikrofona erişilemedi: The request is not allowed…":** Linux'ta pencereyi çizen WebKitGTK, uygulama açıkça
+  izin vermedikçe mikrofonu sormadan reddediyor. FerIDE artık kendi sayfasına bu izni veriyor. Canlı sohbet, sesle yazma,
+  "Sesini tanıt" ve "Hey Feride" çalışıyor. Kamera ve ekran paylaşımı kapalı kalıyor.
+- **Linux'ta tepsideyken "Hey Feride":** pencere gizlenince ya da küçültülünce WebKitGTK mikrofonu kapatıp sayfayı
+  yavaşlatıyordu; artık arayüz arka planda çalışmayı sürdürüyor (X11 ve Wayland).
+- **Windows ve Linux:** pencere X ile kapatılınca "Hey Feride" dinleyicisi de kapanıyordu (v5.4.41'den beri). Artık dinlemeyi
+  sürdürüyor; yalnızca açık olan canlı sohbet bitiyor.
+
 ## v5.4.44 beta — Linux: llama.cpp, Ubuntu/Kubuntu 26.10'da da kuruluyor
 
 - **"llama-server indirildi ama çalıştırılamadı: çıkış kodu 127 … libssl.so.3":** Ubuntu 26.10 OpenSSL 4'e geçti ve
