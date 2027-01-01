@@ -1,5 +1,14 @@
 # Sürüm notları
 
+## v5.4.44 beta — Linux: llama.cpp, Ubuntu/Kubuntu 26.10'da da kuruluyor
+
+- **"llama-server indirildi ama çalıştırılamadı: çıkış kodu 127 … libssl.so.3":** Ubuntu 26.10 OpenSSL 4'e geçti ve
+  OpenSSL 3'ü artık kendiliğinden kurmuyor; llama.cpp'nin hazır derlemesi ise hâlâ onu istiyor. FerIDE eksik kitaplığı
+  artık Ubuntu'nun kendi deposundan indirip llama.cpp'nin yanına koyuyor. Yönetici parolası gerekmez, sisteme dokunulmaz.
+- Kitaplık böyle alınamazsa (ör. paket listesi hiç indirilmemişse) ve kurulumu siz başlattıysanız, sistem paketi yönetici
+  parolasıyla kurulur. Fedora ve openSUSE'de de bu yol kullanılır. O da olmazsa FerIDE çalıştırılacak komutu yazar.
+- Eksik kitaplık yüzünden eski llama.cpp derlemeleri boş yere indirilmiyor.
+
 ## v5.4.43 beta — Tepsideyken "Hey Feride", ekranda durum bulutsusu, daha çabuk açılış
 
 - **"Hey Feride" pencere kapalıyken de çalışıyor:** FerIDE tepsideyken ya da simge durumundayken Windows onun arayüzünü
