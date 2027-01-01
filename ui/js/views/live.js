@@ -267,6 +267,12 @@ export function close() {
   teardown();
 }
 
+/** Pencere tepsiye alındı: açık canlı sohbet biter. Bekleme kipindeki dinleyiciye dokunulmaz ("Hey Feride" tepside de duyar). */
+export function windowHidden() {
+  if (isActive()) close();
+  orb(true);
+}
+
 /** Her yerden çağırma kısayolu (Ctrl+Alt+Boşluk ya da yedeği): dinlemeye geçer; Feride konuşuyorsa susturur; dinliyorsa kapatır. */
 export function summon() {
   if (L?.mode === 'active') {

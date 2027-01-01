@@ -1,0 +1,19 @@
+# GEÇİCİ: tepsideyken "Hey Feride", durum bulutsusu ve açılış süresi gerçek Windows'ta deneniyor (main'e alınmayacak).
+name: Gecici Windows denemesi
+on:
+  push:
+    branches: [claude/great-shannon-jogy00]
+    paths: ['.github/deneme/**', '.github/workflows/gecici-baslangic.yml']
+jobs:
+  ses:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions: { actions: read, contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p feride-app && mkdir C:\prog && copy target\debug\feride.exe C:\prog\
+        shell: cmd
+      - shell: pwsh
+        run: ./.github/deneme/ses.ps1

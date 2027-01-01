@@ -361,7 +361,7 @@ async function boot() {
   // kısayolu (Ctrl+Alt+Boşluk ya da yedeği) bu işlevi çağırır.
   window.FerideSummon = () => Live.summon();
   // Pencere X ile tepsiye alındı: açık canlı sohbet kapanır ("Hey Feride" açıksa bekleme kipinde dinlemeyi sürdürür).
-  window.FerideHidden = () => { S.hidden = true; Live.close(); Live.orb(true); };
+  window.FerideHidden = () => { S.hidden = true; Live.windowHidden(); };
   window.FerideShown = () => { S.hidden = false; };
   S.hidden = !!S.info.hidden;
   Live.syncStandby();

@@ -1418,6 +1418,24 @@ await scenario('bulutsu: "Hey Feride"den yanıtın sonuna kadar durum bildirilir
   S.settings.voice.wake_word = false;
   await Live.syncStandby();
 });
+await scenario('tepsi: pencere X ile kapatılınca "Hey Feride" duymayı sürdürür, açık sohbet biter', async () => {
+  reset({ wake: true });
+  Live.close();
+  await Live.syncStandby();
+  await advance(3000);
+  check(Live.wakeState() === 'standby', 'önce bekliyor');
+  Live.windowHidden();
+  await advance(1000);
+  check(Live.wakeState() === 'standby' && !!sim.onFrame, `X'ten sonra da bekliyor ve mikrofon açık: ${Live.wakeState()}`);
+  await say('hey feride');
+  await advance(3500);
+  check(Live.isActive(), 'tepside uyanır');
+  Live.windowHidden();
+  await advance(1000);
+  check(!Live.isActive() && Live.wakeState() === 'standby', `açık sohbet beklemeye döner: ${Live.wakeState()}`);
+  S.settings.voice.wake_word = false;
+  await Live.syncStandby();
+});
 await scenario('bulutsu: sohbet kapalıyken çalışan görev mor, hata kırmızı, sonra boşta', async () => {
   const sent = await orbs(async (list) => {
     reset();
