@@ -180,6 +180,9 @@ kendisiyle de yapılabilir: `feride install --yes --dir D:\FerIDE --data D:\FerI
   henüz imzalı değil. **Windows Güvenlik → Uygulama ve tarayıcı denetimi → Akıllı Uygulama Denetimi ayarları →
   Kapalı** yapın ve FerIDE'yi yeniden başlatın. FerIDE bu durumu kendisi de algılayıp açıklar. Windows'un Nisan 2026
   ve sonraki güncellemelerinde bu ayar sonradan yeniden açılabilir.
+- **Linux'ta "llama-server … çıkış kodu 127 … libssl.so.3" hatası (Ubuntu/Kubuntu 26.10):** v5.4.44'ten itibaren FerIDE
+  eksik kitaplığı kendisi tamamlar. Eski sürümde terminalde `sudo apt install libssl3t64` çalıştırıp kurulumu yeniden
+  deneyin.
 - **Kurulum "Uygulama Denetimi ilkesi bu dosyayı engelledi" diyorsa:** Akıllı Uygulama Denetimi, imzasız ve henüz
   tanımadığı yeni FerIDE sürümünü çalıştırmıyor. Kurulum betiği bunu algılayıp açıklar ve Windows Güvenlik'in ilgili
   sayfasını açar: **Akıllı Uygulama Denetimi ayarları → Kapalı** yapıp kurulum komutunu yeniden çalıştırın.

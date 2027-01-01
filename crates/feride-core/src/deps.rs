@@ -94,6 +94,8 @@ pub struct Deps {
     busy: tokio::sync::Mutex<()>,
     /// Bir kurulum dizisi (elle ya da kendi kendine onarım) sürüyor; ikincisi bekler ve durumu yeniden denetler.
     batch: tokio::sync::Mutex<()>,
+    /// Kendi kendine onarım sürüyor (kullanıcı başlatmadı): yönetici parolası sorulmaz.
+    healing: std::sync::atomic::AtomicBool,
     github_api: String,
 }
 
@@ -103,6 +105,8 @@ struct LaunchError {
     code: Option<i32>,
     /// Windows ilkesi engelledi: başka derleme ya da kitaplık denemek işe yaramaz.
     blocked: bool,
+    /// Linux: programın istediği ama bu sistemde bulunmayan kitaplık (ör. `libssl.so.3`).
+    missing: Option<String>,
     message: String,
 }
 
@@ -301,6 +305,7 @@ impl Deps {
             state: Mutex::new(state),
             busy: tokio::sync::Mutex::new(()),
             batch: tokio::sync::Mutex::new(()),
+            healing: std::sync::atomic::AtomicBool::new(false),
             github_api: "https://api.github.com".into(),
         }
     }
@@ -729,7 +734,9 @@ impl Deps {
             fixed = self.try_llama_server(p).await.is_ok();
         }
         if !fixed && (!need_vc || server.is_none() || vcruntime_installed()) {
+            self.healing.store(true, std::sync::atomic::Ordering::SeqCst);
             results.extend(self.install_batch(settings, &["llama".to_string()], broken.is_some()).await);
+            self.healing.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         let ok = results.iter().all(|(_, r)| r.is_ok());
         self.events.emit("setup.finished", json!({"auto": true, "results": results_json(&results)}));
@@ -1012,6 +1019,19 @@ impl Deps {
                 Err(e) => tracing::warn!("Visual C++ çalışma zamanı yenilenemedi: {e}"),
             }
         }
+        // Linux: dağıtımda bulunmayan kitaplıklar (ör. OpenSSL 4'e geçen Ubuntu 26.10'da libssl.so.3) tamamlanır.
+        let mut tried: Vec<String> = vec![];
+        while let Some(lib) = launched.as_ref().err().and_then(|e| e.missing.clone()).filter(|l| !tried.contains(l)) {
+            tracing::warn!("llama-server {lib} kitaplığını istiyor; bu sistemde yok");
+            if let Err(e) = self.provide_library(&lib, &server_dir).await {
+                tracing::warn!("{lib} sağlanamadı: {e}");
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                // Önceki derlemeler de aynı kitaplığı ister: boşuna indirilmez.
+                anyhow::bail!("{}", missing_library_help(&lib));
+            }
+            tried.push(lib);
+            launched = self.try_llama_server(&server).await;
+        }
         if let Err(e) = launched {
             let _ = tokio::fs::remove_dir_all(&staging).await;
             return Err(e.into());
@@ -1046,10 +1066,67 @@ impl Deps {
         Ok(format!("llama.cpp {label} kuruldu."))
     }
 
+    /// Eksik bir kitaplığı dağıtımın kendi deposundan sağlar. Debian/Ubuntu'da paket yönetici izni olmadan indirilir
+    /// (apt imzasını ve özetini doğrular) ve kitaplıkları programın yanına konur; sisteme dokunulmaz. Olmazsa paket,
+    /// kullanıcı kurulumu kendisi başlattıysa, yönetici parolasıyla sisteme kurulur.
+    async fn provide_library(&self, lib: &str, dir: &Path) -> anyhow::Result<()> {
+        self.progress("llama", &format!("Eksik kitaplık tamamlanıyor ({lib})"), 0, 0);
+        let Err(e) = self.fetch_deb_library(lib, dir).await else { return Ok(()) };
+        tracing::info!("{lib} depodan indirilemedi: {e}");
+        if self.healing.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("açılışta yönetici parolası istenmez");
+        }
+        let cmd = library_install_command(lib).ok_or_else(|| anyhow::anyhow!("{lib} için paket bilinmiyor"))?;
+        self.progress("llama", "Yönetici parolası isteniyor (eksik sistem kitaplığı)", 0, 0);
+        let mut c = crate::proc::command(&self.paths, "pkexec", &["sh".into(), "-c".into(), cmd]);
+        let (code, out, err, _) = crate::proc::run_capture(&mut c, Duration::from_secs(900)).await?;
+        anyhow::ensure!(code == Some(0), "paket kurulamadı ({code:?}): {}", crate::util::truncate_end(format!("{out}{err}").trim(), 300));
+        Ok(())
+    }
+
+    async fn fetch_deb_library(&self, lib: &str, dir: &Path) -> anyhow::Result<()> {
+        let pkgs = deb_packages(lib).ok_or_else(|| anyhow::anyhow!("paketi bilinmiyor"))?;
+        let tmp = self.paths.cache().join(format!("kitaplik-{}", uuid::Uuid::new_v4().simple()));
+        tokio::fs::create_dir_all(&tmp).await?;
+        let r = self.fetch_deb_into(lib, pkgs, &tmp, dir).await;
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        r
+    }
+
+    async fn fetch_deb_into(&self, lib: &str, pkgs: &[&str], tmp: &Path, dir: &Path) -> anyhow::Result<()> {
+        let mut last = String::new();
+        for pkg in pkgs {
+            let mut c = crate::proc::command(&self.paths, "apt-get", &["download".into(), pkg.to_string()]);
+            c.current_dir(tmp);
+            let (code, out, err, _) = crate::proc::run_capture(&mut c, Duration::from_secs(300)).await?;
+            if code == Some(0) {
+                last.clear();
+                break;
+            }
+            last = crate::util::truncate_end(format!("{out}{err}").trim(), 200);
+        }
+        let deb = std::fs::read_dir(tmp)?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "deb"));
+        let deb = deb.ok_or_else(|| anyhow::anyhow!("{last}"))?;
+        let files = tmp.join("dosyalar");
+        let mut c = crate::proc::command(&self.paths, "dpkg-deb", &["-x".into(), deb.to_string_lossy().into(), files.to_string_lossy().into()]);
+        let (code, _, err, _) = crate::proc::run_capture(&mut c, Duration::from_secs(120)).await?;
+        anyhow::ensure!(code == Some(0), "paket açılamadı: {}", err.trim());
+        // Aynı paketteki kardeş kitaplıklar da (libssl ile libcrypto) aynı klasördedir ve birbirini ister.
+        let found = find_file(&files, lib).ok_or_else(|| anyhow::anyhow!("pakette {lib} yok"))?;
+        for e in std::fs::read_dir(found.parent().unwrap_or(&files))?.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("lib") && name.contains(".so.") {
+                std::fs::copy(e.path(), dir.join(&name))?; // kısayolların gösterdiği dosya kopyalanır
+            }
+        }
+        tracing::info!("{lib} dağıtımın deposundan alındı: {}", deb.file_name().unwrap_or_default().to_string_lossy());
+        Ok(())
+    }
+
     /// Yeni açılmış llama-server çalışıyor mu? Çalışmıyorsa nedenini söyler.
     async fn try_llama_server(&self, server: &Path) -> Result<(), LaunchError> {
-        let fail = |code, message: String| Err(LaunchError { code, blocked: false, message });
-        let blocked = |code| Err(LaunchError { code, blocked: true, message: crate::winsec::SAC_HELP.to_string() });
+        let fail = |code, message: String| Err(LaunchError { code, blocked: false, missing: None, message });
+        let blocked = |code| Err(LaunchError { code, blocked: true, missing: None, message: crate::winsec::SAC_HELP.to_string() });
         let mut cmd = crate::proc::command(&self.paths, &server.to_string_lossy(), &["--version".to_string()]);
         // Süre uzun: virüs tarayıcısı yeni dosyaları ilk açılışta tarar.
         match crate::proc::run_capture(&mut cmd, Duration::from_secs(120)).await {
@@ -1062,7 +1139,8 @@ impl Deps {
                 if crate::winsec::note_engine_result(code, &all) {
                     return blocked(code);
                 }
-                fail(code, launch_failure(code, &all))
+                let missing = missing_library(&all).map(str::to_string);
+                Err(LaunchError { code, blocked: false, missing, message: launch_failure(code, &all) })
             }
             Err(e) if crate::winsec::is_policy_block(&e) => blocked(None),
             Err(e) => fail(None, format!("llama-server başlatılamadı: {e}")),
@@ -1752,6 +1830,50 @@ fn admin_first(admin_ids: &[String]) -> bool {
     admin_ids.iter().any(|i| i == "vcredist")
 }
 
+/// Linux'un "kitaplık yok" iletisindeki kitaplığın adı.
+fn missing_library(output: &str) -> Option<&str> {
+    let rest = output.split("error while loading shared libraries:").nth(1)?;
+    let name = rest.split(':').next()?.trim();
+    (name.starts_with("lib") && name.contains(".so") && rest.contains("cannot open shared object file")).then_some(name)
+}
+
+/// Kitaplığı içeren Debian/Ubuntu paketleri (yeni ad önce).
+fn deb_packages(lib: &str) -> Option<&'static [&'static str]> {
+    Some(match lib {
+        "libssl.so.3" | "libcrypto.so.3" => &["libssl3t64", "libssl3"],
+        "libgomp.so.1" => &["libgomp1"],
+        "libstdc++.so.6" => &["libstdc++6"],
+        _ => return None,
+    })
+}
+
+/// Kitaplığı sisteme kuran komut (yönetici olarak çalışır). dnf ve zypper paketi kitaplığın adından bulur.
+fn library_install_command(lib: &str) -> Option<String> {
+    let has = |p: &str| Path::new(p).exists();
+    // Ad komuta yazılır: yalnızca beklenen karakterler.
+    if !lib.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c)) {
+        return None;
+    }
+    if has("/usr/bin/apt-get") {
+        let tries: Vec<String> = deb_packages(lib)?.iter().map(|p| format!("apt-get install -y {p}")).collect();
+        Some(format!("apt-get update && ({})", tries.join(" || ")))
+    } else if has("/usr/bin/dnf") {
+        Some(format!("dnf install -y '{lib}()(64bit)'"))
+    } else if has("/usr/bin/zypper") {
+        Some(format!("zypper --non-interactive install --capability '{lib}()(64bit)'"))
+    } else {
+        None
+    }
+}
+
+fn missing_library_help(lib: &str) -> String {
+    let how = match deb_packages(lib) {
+        Some(p) if Path::new("/usr/bin/apt-get").exists() => format!("Terminalde şunu çalıştırıp yeniden deneyin: sudo apt install {}", p[0]),
+        _ => format!("Dağıtımınızın {lib} içeren paketini kurup yeniden deneyin."),
+    };
+    format!("llama.cpp'nin istediği {lib} kitaplığı bu sistemde yok ve kendiliğinden kurulamadı. {how}")
+}
+
 /// Yeni kurulan llama-server açılamadıysa çıkış kodundan anlaşılır neden.
 fn launch_failure(code: Option<i32>, output: &str) -> String {
     let why = match code.map(|c| c as u32) {
@@ -1916,6 +2038,71 @@ mod tests {
         assert!(deps.state().llama_failed.is_none());
     }
 
+    /// Gerçek llama-server gibi: iki kitaplık yanında yoksa Linux'un iletisiyle 127 döner.
+    #[cfg(target_os = "linux")]
+    const NEEDS_SSL: &str = "#!/bin/sh\nd=$(dirname \"$0\")\nfor l in libssl.so.3 libcrypto.so.3; do\n  [ -f \"$d/$l\" ] || { \
+echo \"$0: error while loading shared libraries: $l: cannot open shared object file: No such file or directory\" >&2; exit 127; }\ndone\n\
+echo version: 1\n";
+
+    /// Sahte `apt-get`, `dpkg-deb` ve `pkexec`; çağrılar `cagrilar` dosyasına yazılır.
+    #[cfg(target_os = "linux")]
+    fn fake_apt(deps: &Deps, apt: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = deps.paths.tools().join("uv"); // PATH'te sistem klasörlerinden önce
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = bin.join("cagrilar");
+        let unpack = "mkdir -p \"$3/usr/lib/x\" && for l in libssl.so.3 libcrypto.so.3; do echo x > \"$3/usr/lib/x/$l\"; done";
+        for (name, body) in [("apt-get", apt), ("dpkg-deb", unpack), ("pkexec", "exit 126")] {
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\necho {name} \"$@\" >> '{}'\n{body}\n", log.display())).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        log
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn missing_system_library_comes_from_the_distribution() {
+        // Ubuntu 26.10: yalnızca OpenSSL 4 kurulu; libssl.so.3 depodaki libssl3t64 paketinde.
+        let (base, _) = fake_github(&[("b30", NEEDS_SSL)], false).await;
+        let (_d, deps, s) = heal_setup(base);
+        let log = fake_apt(&deps, "[ \"$2\" = libssl3t64 ] && echo deb > libssl3t64_3_amd64.deb");
+        assert!(deps.heal_once(&s).await);
+        let server = find_llama_server(&deps.paths, &s).unwrap();
+        assert!(deps.try_llama_server(&server).await.is_ok(), "{server:?}");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.starts_with("apt-get download libssl3t64\ndpkg-deb -x "), "{calls}");
+        assert!(!calls.contains("pkexec") && calls.lines().count() == 2, "{calls}");
+        assert!(!std::fs::read_dir(deps.paths.cache()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("kitaplik-")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn missing_library_asks_for_password_only_when_the_user_installs() {
+        let (base, seen) = fake_github(&[("b30", NEEDS_SSL), ("b20", NEEDS_SSL)], false).await;
+        let (_d, deps, s) = heal_setup(base);
+        let log = fake_apt(&deps, "echo 'Unable to locate package' >&2; exit 100");
+        assert!(deps.heal_once(&s).await);
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("pkexec"), "açılışta parola sorulmaz");
+        assert_eq!(seen.lock().unwrap().iter().filter(|p| p.ends_with(".tar.gz")).count(), 1, "eski derleme boşuna indirilmez");
+        let r = deps.install_batch(&s, &["llama".to_string()], true).await;
+        let e = r[0].1.as_ref().unwrap_err();
+        assert!(e.contains("libssl.so.3") && e.contains("yeniden deneyin"), "{e}");
+        if library_install_command("libssl.so.3").is_some() {
+            assert!(std::fs::read_to_string(&log).unwrap().contains("pkexec sh -c"), "kullanıcı kurarken sorulur");
+        }
+    }
+
+    #[test]
+    fn missing_library_is_read_from_the_loader_message() {
+        let m = "/home/a/llama-server: error while loading shared libraries: libssl.so.3: cannot open shared object file: No such file or directory";
+        assert_eq!(missing_library(m), Some("libssl.so.3"));
+        assert_eq!(missing_library("error while loading shared libraries: libc.so.6: version `GLIBC_2.99' not found"), None);
+        assert_eq!(missing_library("version: 1"), None);
+        assert!(library_install_command("x'; rm -rf /").is_none());
+        assert!(missing_library_help("libssl.so.3").contains("libssl"));
+    }
+
     #[test]
     fn heal_failure_expires() {
         let now = chrono::Utc::now();
@@ -1932,7 +2119,7 @@ mod tests {
 
     #[test]
     fn runtime_codes_trigger_repair() {
-        let e = |code: u32, blocked| LaunchError { code: Some(code as i32), blocked, message: String::new() };
+        let e = |code: u32, blocked| LaunchError { code: Some(code as i32), blocked, missing: None, message: String::new() };
         assert!(e(0xC000_0135, false).runtime_suspect() && e(0xC000_0005, false).runtime_suspect());
         assert!(!e(1, false).runtime_suspect() && !e(0xC000_0135, true).runtime_suspect());
     }
