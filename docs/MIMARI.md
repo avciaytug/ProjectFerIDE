@@ -86,6 +86,10 @@ Amaç: her işletim sisteminde aynı davranan, kurulumu kendi yapan, çökmeye d
   `ui/js/views/live.js`), ne zaman görüneceğine `Show` karar verir. Görünmezken pencere yoktur ve hiçbir şey çizilmez. Ajanın
   bilgisayar kullanma paneli ekrandayken gizlenir.
 - **Tepside dinleme:** WebView2 `awake_args` ile açılır; yoksa Chromium görünmeyen sayfanın zamanlayıcılarını yavaşlatır.
+  Linux'ta pencere gizlenirken yalnızca ekrandaki yüzeyi kaldırılır (`show_window`) ve gizlenme/küçültme olayı WebKitGTK'ya
+  iletilmez (`keep_page_awake`): WebKit görünmeyen sayfada mikrofonu açmaz.
+- **Mikrofon izni:** iki sistemde de yalnızca FerIDE'nin kendi sayfasına, sorulmadan verilir (`allow_microphone`). WebKitGTK
+  yanıtlanmayan izin isteğini reddeder.
 - **Açılış sırası:** Windows'ta tepsi simgesi ve bulutsu WebView2'den önce konur (`add_tray`). `--background` ile
   başlayınca MCP sunucuları 20 sn sonra açılır. Oturumun açılış zamanı `winint::since_logon`.
 - **X:** `window.close_to_tray` açıkken (varsayılan) pencere gizlenir, süreç sürer; tepsi simgesi eklenemediyse ya da

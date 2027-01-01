@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 default = ["desktop"]
 # Masaüstü penceresi (WebView). Başsız sunucu derlemesi için: --no-default-features
-desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:tray-icon", "dep:png", "dep:libc", "dep:webview2-com", "dep:windows"]
+desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:tray-icon", "dep:png", "dep:libc", "dep:webkit2gtk", "dep:gtk", "dep:webview2-com", "dep:windows"]
 
 [dependencies]
 feride-core = { path = "../feride-core" }
@@ -63,6 +63,10 @@ png = { version = "0.18", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }
+# Pencerenin izin istekleri (mikrofon); wry'nin kullandığı sürüm.
+webkit2gtk = { version = "2.0", optional = true, features = ["v2_38"] }
+# Pencere tepsideyken arayüzün çalışır tutulması (desktop::show_window).
+gtk = { version = "0.18", optional = true }
 
 [build-dependencies]
 # feride.exe'nin simgesi ve sürüm bilgisi (yalnızca Windows için derlenirken kullanılır; bkz. build.rs).

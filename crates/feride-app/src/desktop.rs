@@ -114,6 +114,8 @@ pub fn run(
         tracing::info!("tepsi simgesi hazır ({} ms)", started.elapsed().as_millis());
     }
     let window = wb.build(&event_loop)?;
+    #[cfg(target_os = "linux")]
+    keep_page_awake(&window);
     if offscreen {
         window.set_outer_position(tao::dpi::PhysicalPosition::new(-10000, -10000));
         window.set_visible(true);
@@ -141,8 +143,12 @@ pub fn run(
     tracing::info!("arayüz penceresi hazır ({} ms)", started.elapsed().as_millis());
     // Mikrofon: FerIDE'nin kendi sayfası için izin sorulmadan verilir (yerel sunucunun bağlantı noktası her açılışta
     // değiştiğinden WebView2 her seferinde yeniden soruyordu; "Hey Feride" pencere görünmezken de başlayabilmeli).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     allow_microphone(&webview, &origin);
+    #[cfg(target_os = "linux")]
+    if start_hidden {
+        show_window(&window, false);
+    }
     #[cfg(windows)]
     if let Some(enabled) = summon {
         summon_hotkey(event_loop.create_proxy(), enabled);
@@ -205,7 +211,7 @@ pub fn run(
             // `Reopen`: macOS'ta Dock simgesine tıklandı.
             Event::UserEvent(UserEvent::Show) | Event::Reopen { .. } if !offscreen => {
                 crate::set_hidden_window(HiddenWindow::None);
-                window.set_visible(true);
+                show_window(&window, true);
                 window.set_minimized(false);
                 window.set_focus();
                 let _ = webview.evaluate_script("window.FerideShown && window.FerideShown()");
@@ -216,7 +222,7 @@ pub fn run(
                 if tray.is_some() && tray_spec.as_ref().is_some_and(|t| (t.keep_on_close)()) =>
             {
                 crate::set_hidden_window(hidden_window(&tray_proxy));
-                window.set_visible(false);
+                show_window(&window, false);
                 let _ = webview.evaluate_script("window.FerideHidden && window.FerideHidden()");
                 if let Some(t) = tray.as_ref().filter(|_| !told_hidden) {
                     told_hidden = tray_notice(t, "FerIDE çalışmayı sürdürüyor", "Tamamen kapatmak için saatin yanındaki simgeye sağ tıklayıp Çıkış'ı seçin.");
@@ -389,6 +395,88 @@ fn allow_microphone(webview: &WebView, origin: &str) {
     if let Err(e) = r {
         tracing::warn!("mikrofon izni ayarlanamadı: {e}");
     }
+}
+
+/// WebKitGTK, penceresi gizlenen ya da simge durumuna küçültülen sayfada mikrofonu açmaz ve zamanlayıcıları saniyede bire
+/// indirir; "Hey Feride" tepside duyulmuyordu. Bu iki durum değişikliği sayfaya ulaştırılmaz. WebView'den önce
+/// çağrılmalıdır: olaylar bağlanma sırasıyla iletilir.
+#[cfg(target_os = "linux")]
+fn keep_page_awake(window: &Window) {
+    use gtk::gdk::WindowState;
+    use gtk::prelude::*;
+    use tao::platform::unix::WindowExtUnix;
+    window.gtk_window().connect_window_state_event(|_, e| {
+        if e.new_window_state().intersects(WindowState::ICONIFIED | WindowState::WITHDRAWN) {
+            gtk::glib::Propagation::Stop
+        } else {
+            gtk::glib::Propagation::Proceed
+        }
+    });
+}
+
+/// Pencereyi gösterir ya da tepsiye alır. Linux'ta gizlerken yalnızca ekrandaki yüzeyi kaldırılır: GTK ve sayfa pencereyi
+/// açık bilir, arayüz çalışmayı sürdürür (bkz. `keep_page_awake`).
+fn show_window(window: &Window, shown: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        let w = window.gtk_window();
+        if !shown && !w.is_visible() {
+            // Gizli başlangıç: pencere bir an için, saydam olarak açılır.
+            w.set_opacity(0.0);
+            w.show_all();
+        }
+        if let Some(surface) = w.window() {
+            if shown {
+                w.set_opacity(1.0);
+                surface.show();
+            } else {
+                surface.hide();
+            }
+            if w.is_visible() {
+                return;
+            }
+        }
+    }
+    window.set_visible(shown);
+}
+
+/// WebKitGTK izin isteklerini, uygulama yanıtlamazsa sormadan reddeder ("Hey Feride" ve sesle yazma mikrofona
+/// ulaşamıyordu). FerIDE'nin kendi sayfasının mikrofon, aygıt adı ve bildirim isteğine izin verilir; kamera, ekran ve
+/// başka adresler reddedilir.
+#[cfg(target_os = "linux")]
+fn allow_microphone(webview: &WebView, origin: &str) {
+    use webkit2gtk::glib::prelude::{Cast, ObjectExt};
+    use webkit2gtk::{
+        DeviceInfoPermissionRequest, NotificationPermissionRequest, PermissionRequestExt, SettingsExt, UserMediaPermissionRequest,
+        UserMediaPermissionRequestExt, WebViewExt,
+    };
+    use wry::WebViewExtUnix;
+    let view = webview.webview();
+    if let Some(s) = WebViewExt::settings(&view) {
+        s.set_enable_media_stream(true);
+        // Test kancası: sayfanın konsolu uygulamanın çıktısına yazılır.
+        if cfg!(debug_assertions) && std::env::var_os("FERIDE_TEST_CONSOLE").is_some() {
+            s.set_enable_write_console_messages_to_stdout(true);
+        }
+    }
+    let origin = origin.to_string();
+    view.connect_permission_request(move |view, req| {
+        let own = view.uri().is_some_and(|u| u == origin.as_str() || u.starts_with(&format!("{origin}/")));
+        let ok = own
+            && match req.downcast_ref::<UserMediaPermissionRequest>() {
+                Some(r) => r.is_for_audio_device() && !r.is_for_video_device(),
+                None => req.is::<DeviceInfoPermissionRequest>() || req.is::<NotificationPermissionRequest>(),
+            };
+        if ok {
+            req.allow();
+        } else {
+            tracing::info!("pencerenin izin isteği reddedildi: {}", req.type_());
+            req.deny();
+        }
+        true
+    });
 }
 
 /// Her yerden çağırma kısayolu. Seçenekler sırayla denenir ve ilk boştaki kullanılır (Ctrl+Alt+Boşluk başka bir
